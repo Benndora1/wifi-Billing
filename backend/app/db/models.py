@@ -2,6 +2,7 @@
 
 from app.db.base import Base
 from app.modules.audit.models import AuditLog
+from app.modules.customers.models import Customer, CustomerContact, NetworkAccount
 from app.modules.identity.models import (
     AuthActionToken,
     AuthSession,
@@ -14,6 +15,8 @@ from app.modules.identity.models import (
     User,
     UserRole,
 )
+from app.modules.network.models import NetworkSite
+from app.modules.packages.models import BandwidthProfile, InternetPackage, PackageSnapshot
 from app.modules.tenants.models import (
     SaasPlan,
     Tenant,
@@ -26,7 +29,14 @@ __all__ = [
     "AuditLog",
     "AuthActionToken",
     "AuthSession",
+    "BandwidthProfile",
     "Base",
+    "Customer",
+    "CustomerContact",
+    "InternetPackage",
+    "NetworkAccount",
+    "NetworkSite",
+    "PackageSnapshot",
     "Permission",
     "RefreshToken",
     "Role",
