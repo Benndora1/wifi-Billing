@@ -14,7 +14,13 @@ from app.modules.identity.models import (
     User,
     UserRole,
 )
-from app.modules.tenants.models import Tenant
+from app.modules.tenants.models import (
+    SaasPlan,
+    Tenant,
+    TenantDomain,
+    TenantSettings,
+    TenantSubscription,
+)
 
 __all__ = [
     "AuditLog",
@@ -25,9 +31,13 @@ __all__ = [
     "RefreshToken",
     "Role",
     "RolePermission",
+    "SaasPlan",
     "Tenant",
+    "TenantDomain",
     "TenantInvitation",
     "TenantMembership",
+    "TenantSettings",
+    "TenantSubscription",
     "User",
     "UserRole",
 ]

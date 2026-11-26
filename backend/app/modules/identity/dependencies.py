@@ -23,7 +23,7 @@ from app.modules.identity.service import (
     _internal_auth_system_tx,
     resolve_tenant_permissions,
 )
-from app.modules.tenants.models import Tenant
+from app.modules.tenants.models import Tenant, TenantSubscription
 
 STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -162,6 +162,25 @@ def require_verified_tenant_context(
                 detail={
                     "code": "TENANT_MEMBERSHIP_INACTIVE",
                     "message": "Active membership in the selected tenant is required.",
+                },
+            )
+
+        # Enforce SaaS subscription status when a tenant has a subscription record.
+        latest_sub = session.scalar(
+            select(TenantSubscription)
+            .where(TenantSubscription.tenant_id == membership.tenant_id)
+            .order_by(TenantSubscription.created_at.desc())
+            .limit(1)
+        )
+        if latest_sub is not None and latest_sub.status not in ("TRIAL", "ACTIVE"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "TENANT_SUBSCRIPTION_INACTIVE",
+                    "message": (
+                        f"Tenant SaaS subscription is currently {latest_sub.status}. "
+                        "Access is restricted."
+                    ),
                 },
             )
 
