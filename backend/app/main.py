@@ -1,0 +1,50 @@
+import uuid
+from collections.abc import Awaitable, Callable
+
+from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.v1.health import router as health_router
+from app.core.config import Settings, get_settings
+from app.core.logging import configure_logging
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    app_settings = settings or get_settings()
+    configure_logging(app_settings.log_level)
+
+    app = FastAPI(
+        title=app_settings.app_name,
+        version=app_settings.app_version,
+        openapi_url=f"{app_settings.api_v1_prefix}/openapi.json",
+        docs_url=f"{app_settings.api_v1_prefix}/docs",
+        redoc_url=f"{app_settings.api_v1_prefix}/redoc",
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=app_settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
+    )
+
+    @app.middleware("http")
+    async def request_id_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+    app.include_router(health_router, prefix=app_settings.api_v1_prefix)
+
+    if settings is not None:
+        app.dependency_overrides[get_settings] = lambda: app_settings
+
+    return app
+
+
+app = create_app()
