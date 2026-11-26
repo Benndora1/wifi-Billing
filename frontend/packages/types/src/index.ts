@@ -100,3 +100,42 @@ export interface TenantWorkspace {
   settings: TenantSettings;
   subscription: TenantSubscription | null;
 }
+
+export interface PublicPortalPackage {
+  id: string;
+  code: string;
+  name: string;
+  description: string | null;
+  package_type: string;
+  price: string;
+  currency_code: string;
+  validity_minutes: number | null;
+  data_allowance_mb: number | null;
+  is_unlimited: boolean;
+  fair_usage_policy: string | null;
+  concurrent_session_limit: number;
+  download_kbps: number;
+  upload_kbps: number;
+}
+
+export interface PublicPortalConfig {
+  tenant_slug: string;
+  brand_name: string;
+  primary_color: string;
+  logo_url: string | null;
+  portal_welcome_message: string | null;
+  support_email: string | null;
+  support_phone_e164: string | null;
+  currency_code: string;
+  packages: PublicPortalPackage[];
+}
+
+export interface VoucherRedeemResponse {
+  hotspot_username: string;
+  hotspot_password: string;
+  package_name: string;
+  rate_limit: string;
+  session_timeout_seconds: number | null;
+  expires_at: string | null;
+  message: string;
+}
