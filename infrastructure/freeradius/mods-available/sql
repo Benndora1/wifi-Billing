@@ -1,0 +1,40 @@
+# WiFiFlow FreeRADIUS 3.2.x PostgreSQL module configuration
+# Connects using the least-privilege `wiflow_radius` role scoped strictly to the `radius` schema.
+
+sql {
+    dialect = "postgresql"
+    driver = "rlm_sql_${dialect}"
+
+    server = "$ENV{RADIUS_DB_HOST}"
+    port = "$ENV{RADIUS_DB_PORT}"
+    login = "$ENV{RADIUS_DB_USER}"
+    password = "$ENV{RADIUS_DB_PASSWORD}"
+    radius_db = "$ENV{RADIUS_DB_NAME}"
+
+    acct_table1 = "radius.radacct"
+    acct_table2 = "radius.radacct"
+    postauth_table = "radius.radpostauth"
+    authcheck_table = "radius.radcheck"
+    groupcheck_table = "radius.radgroupcheck"
+    authreply_table = "radius.radreply"
+    groupreply_table = "radius.radgroupreply"
+    usergroup_table = "radius.radusergroup"
+    client_table = "radius.nas"
+
+    read_clients = yes
+    read_groups = yes
+    delete_stale_sessions = yes
+
+    pool {
+        start = 2
+        min = 2
+        max = 10
+        spare = 3
+        uses = 0
+        retry_delay = 30
+        lifetime = 0
+        idle_timeout = 60
+    }
+
+    $INCLUDE ${modconfdir}/${.:name}/main/${dialect}/queries.conf
+}

@@ -16,12 +16,24 @@ from app.modules.identity.models import (
     UserRole,
 )
 from app.modules.network.models import (
+    NetworkSession,
     NetworkSite,
     Router,
     RouterCredential,
     RouterHealthMetric,
+    UsageAggregate,
 )
 from app.modules.packages.models import BandwidthProfile, InternetPackage, PackageSnapshot
+from app.modules.radius.models import (
+    RadAcct,
+    RadCheck,
+    RadGroupCheck,
+    RadGroupReply,
+    RadiusNas,
+    RadPostAuth,
+    RadReply,
+    RadUserGroup,
+)
 from app.modules.tenants.models import (
     SaasPlan,
     Tenant,
@@ -40,9 +52,18 @@ __all__ = [
     "CustomerContact",
     "InternetPackage",
     "NetworkAccount",
+    "NetworkSession",
     "NetworkSite",
     "PackageSnapshot",
     "Permission",
+    "RadAcct",
+    "RadCheck",
+    "RadGroupCheck",
+    "RadGroupReply",
+    "RadPostAuth",
+    "RadReply",
+    "RadUserGroup",
+    "RadiusNas",
     "RefreshToken",
     "Role",
     "RolePermission",
@@ -56,6 +77,7 @@ __all__ = [
     "TenantMembership",
     "TenantSettings",
     "TenantSubscription",
+    "UsageAggregate",
     "User",
     "UserRole",
 ]

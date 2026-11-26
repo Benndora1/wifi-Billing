@@ -66,6 +66,25 @@ services:
       backend:
         condition: service_healthy
 
+  freeradius:
+    image: freeradius/freeradius-server:3.2-alpine
+    restart: unless-stopped
+    environment:
+      RADIUS_DB_HOST: postgres
+      RADIUS_DB_PORT: 5432
+      RADIUS_DB_NAME: ${POSTGRES_DB:-wiflow}
+      RADIUS_DB_USER: ${RADIUS_DB_USER:-wiflow_radius}
+      RADIUS_DB_PASSWORD: ${RADIUS_DB_PASSWORD:-change_me_radius_password}
+    ports:
+      - "127.0.0.1:1812:1812/udp"
+      - "127.0.0.1:1813:1813/udp"
+    volumes:
+      - ./infrastructure/freeradius/mods-available/sql:/etc/freeradius/mods-enabled/sql:ro
+      - ./infrastructure/freeradius/sites-available/default:/etc/freeradius/sites-enabled/default:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   postgres_data:
   redis_data:

@@ -1,10 +1,11 @@
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -211,4 +212,118 @@ class RouterHealthMetric(UUIDPrimaryKeyMixin, Base):
         nullable=False,
         server_default=func.now(),
         index=True,
+    )
+
+
+class NetworkSession(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Normalized tenant-scoped network session derived from RADIUS accounting (RLS-enforced)."""
+
+    __tablename__ = "network_sessions"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "acct_unique_id", name="uq_network_sessions_tenant_acct"),
+        ForeignKeyConstraint(
+            ["tenant_id", "router_id"],
+            ["network.routers.tenant_id", "network.routers.id"],
+            ondelete="RESTRICT",
+            name="fk_network_sessions_tenant_router",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "network_account_id"],
+            ["network_accounts.tenant_id", "network_accounts.id"],
+            ondelete="SET NULL",
+            name="fk_network_sessions_tenant_account",
+        ),
+        CheckConstraint("status IN ('ACTIVE', 'CLOSED')", name="network_session_status_valid"),
+        CheckConstraint("input_octets >= 0", name="network_session_in_non_negative"),
+        CheckConstraint("output_octets >= 0", name="network_session_out_non_negative"),
+        CheckConstraint("session_duration_seconds >= 0", name="network_session_dur_non_negative"),
+        {"schema": "network"},
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    router_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        nullable=False,
+        index=True,
+    )
+    network_account_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        nullable=True,
+        index=True,
+    )
+    acct_unique_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    acct_session_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    username: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    nas_ip_address: Mapped[str] = mapped_column(INET, nullable=False)
+    framed_ip_address: Mapped[str | None] = mapped_column(INET, nullable=True)
+    mac_address: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="ACTIVE", index=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_interim_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    session_duration_seconds: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    input_octets: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    output_octets: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    termination_cause: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class UsageAggregate(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Idempotent daily usage rollup per tenant & network account (RLS-enforced)."""
+
+    __tablename__ = "usage_aggregates"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "network_account_id",
+            "period_date",
+            name="uq_usage_aggregates_tenant_acct_day",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "network_account_id"],
+            ["network_accounts.tenant_id", "network_accounts.id"],
+            ondelete="CASCADE",
+            name="fk_usage_aggregates_tenant_account",
+        ),
+        CheckConstraint("total_input_octets >= 0", name="usage_agg_in_non_negative"),
+        CheckConstraint("total_output_octets >= 0", name="usage_agg_out_non_negative"),
+        CheckConstraint("total_session_seconds >= 0", name="usage_agg_dur_non_negative"),
+        {"schema": "network"},
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    network_account_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        nullable=False,
+        index=True,
+    )
+    period_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    total_input_octets: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    total_output_octets: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    total_session_seconds: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    session_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
     )
