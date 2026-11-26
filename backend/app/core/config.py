@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     account_lockout_minutes: int = 15
     auth_expose_dev_tokens: bool = False
 
+    # Router / Integration Credential Encryption (AES-256-GCM)
+    credential_encryption_key: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    credential_key_version: int = 1
+    router_healthcheck_timeout_seconds: float = 5.0
+
     @field_validator("api_v1_prefix")
     @classmethod
     def validate_prefix(cls, value: str) -> str:

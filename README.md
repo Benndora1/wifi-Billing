@@ -2,7 +2,7 @@
 
 Multi-tenant Wi-Fi Billing and ISP Management SaaS.
 
-See [documentation/ANTIGRAVITY_GUIDE.md](documentation/ANTIGRAVITY_GUIDE.md) for the product and architecture baseline.
+See [documentation/ANTIGRAVITY_GUIDE.md](documentation/ANTIGRAVITY_GUIDE.md) for the product and architecture baseline, and [documentation/ROUTER_SECURITY_AND_OPERATIONS.md](documentation/ROUTER_SECURITY_AND_OPERATIONS.md) for router credential encryption and pre-production MikroTik lab requirements.
 
 ## Repository Structure
 
