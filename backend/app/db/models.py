@@ -41,6 +41,7 @@ from app.modules.tenants.models import (
     TenantSettings,
     TenantSubscription,
 )
+from app.modules.vouchers.models import Voucher, VoucherBatch
 
 __all__ = [
     "AuditLog",
@@ -80,4 +81,6 @@ __all__ = [
     "UsageAggregate",
     "User",
     "UserRole",
+    "Voucher",
+    "VoucherBatch",
 ]

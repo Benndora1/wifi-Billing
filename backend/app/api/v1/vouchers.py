@@ -1,0 +1,269 @@
+import ipaddress
+from functools import lru_cache
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import get_settings
+from app.db.tenant_context import VerifiedTenantContext
+from app.modules.identity.dependencies import (
+    get_db_session_factory,
+    require_tenant_permission,
+)
+from app.modules.identity.service import AuthError
+from app.modules.vouchers.models import Voucher, VoucherBatch
+from app.modules.vouchers.schemas import (
+    PublicPortalConfigResponse,
+    PublicPortalPackageResponse,
+    VoucherBatchCreateRequest,
+    VoucherBatchCreateResponse,
+    VoucherBatchResponse,
+    VoucherRedeemRequest,
+    VoucherRedeemResponse,
+    VoucherSummaryResponse,
+)
+from app.modules.vouchers.service import (
+    create_voucher_batch,
+    get_public_portal_config,
+    list_batch_vouchers,
+    list_voucher_batches,
+    redeem_voucher_public,
+    revoke_voucher,
+)
+from app.modules.vouchers.throttling import PortalRedeemThrottler
+
+vouchers_router = APIRouter(prefix="/vouchers", tags=["vouchers"])
+portal_router = APIRouter(prefix="/portal", tags=["captive-portal"])
+
+
+@lru_cache
+def _default_portal_throttler() -> PortalRedeemThrottler:
+    return PortalRedeemThrottler(get_settings())
+
+
+def get_portal_throttler() -> PortalRedeemThrottler:
+    return _default_portal_throttler()
+
+
+def _raise_http(exc: AuthError) -> None:
+    raise HTTPException(
+        status_code=exc.status_code,
+        detail={"code": exc.code, "message": exc.message},
+    ) from exc
+
+
+def _client_ip(request: Request) -> str | None:
+    raw = request.client.host if request.client else None
+    if not raw:
+        return None
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        return None
+
+
+def _to_batch(b: VoucherBatch) -> VoucherBatchResponse:
+    return VoucherBatchResponse(
+        id=b.id,
+        tenant_id=b.tenant_id,
+        internet_package_id=b.internet_package_id,
+        package_snapshot_id=b.package_snapshot_id,
+        name=b.name,
+        code_prefix=b.code_prefix,
+        quantity=b.quantity,
+        code_length=b.code_length,
+        expires_at=b.expires_at,
+        status=b.status,
+        created_at=b.created_at,
+    )
+
+
+def _to_voucher(v: Voucher) -> VoucherSummaryResponse:
+    return VoucherSummaryResponse(
+        id=v.id,
+        batch_id=v.batch_id,
+        code_hint=v.code_hint,
+        status=v.status,
+        expires_at=v.expires_at,
+        redeemed_at=v.redeemed_at,
+        redeemed_network_account_id=v.redeemed_network_account_id,
+        created_at=v.created_at,
+    )
+
+
+# --- Authenticated ISP Voucher Management Endpoints ---
+@vouchers_router.post(
+    "/batches",
+    response_model=VoucherBatchCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_batch_endpoint(
+    payload: VoucherBatchCreateRequest,
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext,
+        Depends(require_tenant_permission("vouchers.manage")),
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> VoucherBatchCreateResponse:
+    try:
+        batch, codes = create_voucher_batch(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            internet_package_id=payload.internet_package_id,
+            name=payload.name,
+            code_prefix=payload.code_prefix,
+            quantity=payload.quantity,
+            code_length=payload.code_length,
+            expires_at=payload.expires_at,
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    return VoucherBatchCreateResponse(batch=_to_batch(batch), printable_codes=codes)
+
+
+@vouchers_router.get("/batches", response_model=list[VoucherBatchResponse])
+def list_batches_endpoint(
+    tenant_ctx: Annotated[
+        VerifiedTenantContext,
+        Depends(require_tenant_permission("vouchers.read")),
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> list[VoucherBatchResponse]:
+    return [_to_batch(b) for b in list_voucher_batches(session_factory, tenant_ctx=tenant_ctx)]
+
+
+@vouchers_router.get("/batches/{batch_id}/vouchers", response_model=list[VoucherSummaryResponse])
+def list_vouchers_endpoint(
+    batch_id: UUID,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext,
+        Depends(require_tenant_permission("vouchers.read")),
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> list[VoucherSummaryResponse]:
+    try:
+        rows = list_batch_vouchers(session_factory, tenant_ctx=tenant_ctx, batch_id=batch_id)
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+    return [_to_voucher(v) for v in rows]
+
+
+@vouchers_router.post("/{voucher_id}/revoke", response_model=VoucherSummaryResponse)
+def revoke_voucher_endpoint(
+    voucher_id: UUID,
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext,
+        Depends(require_tenant_permission("vouchers.manage")),
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> VoucherSummaryResponse:
+    try:
+        voucher = revoke_voucher(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            voucher_id=voucher_id,
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+    return _to_voucher(voucher)
+
+
+# --- Public Unauthenticated Captive Portal Endpoints ---
+@portal_router.get("/{tenant_slug}/config", response_model=PublicPortalConfigResponse)
+def portal_config_endpoint(
+    tenant_slug: str,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> PublicPortalConfigResponse:
+    try:
+        tenant, settings, pkg_rows = get_public_portal_config(
+            session_factory,
+            tenant_slug=tenant_slug,
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    return PublicPortalConfigResponse(
+        tenant_slug=tenant.slug,
+        brand_name=(settings.brand_name if settings and settings.brand_name else tenant.name),
+        primary_color=(
+            settings.primary_color if settings and settings.primary_color else "#0284C7"
+        ),
+        logo_url=settings.logo_url if settings else None,
+        portal_welcome_message=settings.portal_welcome_message if settings else None,
+        support_email=settings.support_email if settings else None,
+        support_phone_e164=settings.support_phone_e164 if settings else None,
+        currency_code=tenant.currency_code,
+        packages=[
+            PublicPortalPackageResponse(
+                id=pkg.id,
+                code=pkg.code,
+                name=pkg.name,
+                description=pkg.description,
+                package_type=pkg.package_type,
+                price=pkg.price,
+                currency_code=pkg.currency_code,
+                validity_minutes=pkg.validity_minutes,
+                data_allowance_mb=pkg.data_allowance_mb,
+                is_unlimited=pkg.is_unlimited,
+                fair_usage_policy=pkg.fair_usage_policy,
+                concurrent_session_limit=pkg.concurrent_session_limit,
+                download_kbps=bw.download_kbps,
+                upload_kbps=bw.upload_kbps,
+            )
+            for pkg, bw in pkg_rows
+        ],
+    )
+
+
+@portal_router.post("/{tenant_slug}/vouchers/redeem", response_model=VoucherRedeemResponse)
+def portal_redeem_voucher_endpoint(
+    tenant_slug: str,
+    payload: VoucherRedeemRequest,
+    request: Request,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    throttler: Annotated[PortalRedeemThrottler, Depends(get_portal_throttler)],
+) -> VoucherRedeemResponse:
+    throttle_ip = _client_ip(request) or (request.client.host if request.client else "unknown")
+    if throttler.is_throttled(client_ip=throttle_ip, tenant_slug=tenant_slug):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "PORTAL_RATE_LIMITED",
+                "message": "Too many voucher redemption attempts. Please wait and try again.",
+            },
+        )
+
+    try:
+        username, password, snapshot, rate_limit, timeout_sec, expires_at = redeem_voucher_public(
+            session_factory,
+            tenant_slug=tenant_slug,
+            raw_code=payload.code,
+            phone_e164=payload.phone_e164,
+            mac_address=payload.mac_address,
+            request_id=request.headers.get("X-Request-ID"),
+            ip_address=_client_ip(request),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    return VoucherRedeemResponse(
+        hotspot_username=username,
+        hotspot_password=password,
+        package_name=snapshot.package_name,
+        rate_limit=rate_limit,
+        session_timeout_seconds=timeout_sec,
+        expires_at=expires_at,
+        message="Voucher redeemed. Completing Wi-Fi hotspot login...",
+    )
