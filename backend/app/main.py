@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.auth import platform_router, rbac_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.health import router as health_router
+from app.api.v1.tenants import platform_tenants_router, tenants_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 
@@ -51,6 +52,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth_router, prefix=app_settings.api_v1_prefix)
     app.include_router(rbac_router, prefix=app_settings.api_v1_prefix)
     app.include_router(platform_router, prefix=app_settings.api_v1_prefix)
+    app.include_router(tenants_router, prefix=app_settings.api_v1_prefix)
+    app.include_router(platform_tenants_router, prefix=app_settings.api_v1_prefix)
 
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: app_settings
