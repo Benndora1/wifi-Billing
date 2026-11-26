@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -28,6 +29,23 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     healthcheck_timeout_seconds: float = 2.0
 
+    # Authentication & Security
+    app_secret_key: str = "dev-only-insecure-secret-key-change-me-32bytes"
+    jwt_issuer: str = "wiflow-api"
+    jwt_audience: str = "wiflow-clients"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 7
+    email_verify_token_expire_hours: int = 24
+    password_reset_token_expire_minutes: int = 30
+    invitation_token_expire_days: int = 7
+    cookie_secure: bool = False
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    cookie_domain: str | None = None
+    login_max_attempts_per_window: int = 5
+    login_window_seconds: int = 300
+    account_lockout_minutes: int = 15
+    auth_expose_dev_tokens: bool = False
+
     @field_validator("api_v1_prefix")
     @classmethod
     def validate_prefix(cls, value: str) -> str:
@@ -35,9 +53,20 @@ class Settings(BaseSettings):
             return f"/{value}"
         return value.rstrip("/")
 
+    @field_validator("cookie_domain")
+    @classmethod
+    def empty_str_to_none(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            return None
+        return value
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.lower() == "production"
 
 
 @lru_cache
