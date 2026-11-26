@@ -15,7 +15,12 @@ from app.modules.identity.models import (
     User,
     UserRole,
 )
-from app.modules.network.models import NetworkSite
+from app.modules.network.models import (
+    NetworkSite,
+    Router,
+    RouterCredential,
+    RouterHealthMetric,
+)
 from app.modules.packages.models import BandwidthProfile, InternetPackage, PackageSnapshot
 from app.modules.tenants.models import (
     SaasPlan,
@@ -41,6 +46,9 @@ __all__ = [
     "RefreshToken",
     "Role",
     "RolePermission",
+    "Router",
+    "RouterCredential",
+    "RouterHealthMetric",
     "SaasPlan",
     "Tenant",
     "TenantDomain",
