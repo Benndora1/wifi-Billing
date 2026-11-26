@@ -1,4 +1,5 @@
 import type { HealthResponse } from "@wiflow/types";
+import Link from "next/link";
 
 export const dynamic = "force-dynamic";
 
@@ -109,6 +110,21 @@ export default async function HomePage() {
             </div>
           </dl>
         )}
+
+        <div className="mt-6 flex items-center gap-3 border-t border-slate-100 pt-6">
+          <Link
+            href="/login"
+            className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700"
+          >
+            Sign in
+          </Link>
+          <Link
+            href="/dashboard"
+            className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Open Dashboard
+          </Link>
+        </div>
       </div>
     </main>
   );
