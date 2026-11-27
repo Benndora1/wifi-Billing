@@ -1494,6 +1494,10 @@ def approve_dead_letter_job_replay(
         raise RecoveryPolicyRejectedError("A non-empty approval reason is required for replay.")
     actor_type, actor_uid = _actor_fields(tenant_ctx, actor_type=actor_type)
 
+    rejection_message: str | None = None
+    op_id: UUID | None = None
+    created_op: RecoveryOperation | None = None
+
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
         _set_recovery_tx_timeouts(session)
         job = session.scalar(
@@ -1523,11 +1527,10 @@ def approve_dead_letter_job_replay(
                 request_id=request_id,
             )
             session.flush()
-            raise RecoveryPolicyRejectedError(
+            rejection_message = (
                 f"Provisioning job {job_id} is NETWORK_BLOCKED and may never be replayed."
             )
-
-        if job.job_type == "COA_UPDATE":
+        elif job.job_type == "COA_UPDATE":
             _append_recovery_event(
                 session,
                 tenant_id=tenant_ctx.tenant_id,
@@ -1542,14 +1545,12 @@ def approve_dead_letter_job_replay(
                 request_id=request_id,
             )
             session.flush()
-            raise RecoveryPolicyRejectedError("COA_UPDATE jobs cannot be replayed.")
-
-        if job.status != "DEAD_LETTER":
+            rejection_message = "COA_UPDATE jobs cannot be replayed."
+        elif job.status != "DEAD_LETTER":
             raise RecoveryConflictError(
                 f"Only DEAD_LETTER jobs can be replayed; job {job_id} is '{job.status}'."
             )
-
-        if job.replay_generation >= settings.recovery_max_replay_generations:
+        elif job.replay_generation >= settings.recovery_max_replay_generations:
             _append_recovery_event(
                 session,
                 tenant_id=tenant_ctx.tenant_id,
@@ -1568,73 +1569,78 @@ def approve_dead_letter_job_replay(
                 request_id=request_id,
             )
             session.flush()
-            raise RecoveryPolicyRejectedError(
+            rejection_message = (
                 f"Provisioning job {job_id} reached max replay generations "
                 f"({settings.recovery_max_replay_generations})."
             )
+        else:
+            db_now = _db_clock_now(session)
+            # Grant one bounded replay slot without touching original attempts or max_attempts.
+            job.replay_generation += 1
+            job.replay_budget_max += 1
+            new_gen = job.replay_generation
 
-        db_now = _db_clock_now(session)
-        # Grant one bounded replay slot without touching original attempts or max_attempts.
-        job.replay_generation += 1
-        job.replay_budget_max += 1
-        new_gen = job.replay_generation
+            op = RecoveryOperation(
+                tenant_id=tenant_ctx.tenant_id,
+                action_type="REPLAY_DEAD_LETTER_JOB",
+                target_resource_type="provisioning_job",
+                target_resource_id=job.id,
+                status="PENDING",
+                trigger_source=trigger_source,
+                idempotency_key=f"replay:prov:{job.id}:gen:{new_gen}",
+                max_attempts=1,
+                replay_generation=new_gen,
+                requested_by_user_id=actor_uid,
+                approved_by_user_id=actor_uid,
+                approved_at=db_now,
+                reason=clean_reason,
+                request_id=request_id,
+            )
+            session.add(op)
+            session.flush()
+            op_id = op.id
 
-        op = RecoveryOperation(
-            tenant_id=tenant_ctx.tenant_id,
-            action_type="REPLAY_DEAD_LETTER_JOB",
-            target_resource_type="provisioning_job",
-            target_resource_id=job.id,
-            status="PENDING",
-            trigger_source=trigger_source,
-            idempotency_key=f"replay:prov:{job.id}:gen:{new_gen}",
-            max_attempts=1,
-            replay_generation=new_gen,
-            requested_by_user_id=actor_uid,
-            approved_by_user_id=actor_uid,
-            approved_at=db_now,
-            reason=clean_reason,
-            request_id=request_id,
-        )
-        session.add(op)
-        session.flush()
-        op_id = op.id
+            _append_recovery_event(
+                session,
+                tenant_id=tenant_ctx.tenant_id,
+                recovery_operation_id=op_id,
+                action_type="REPLAY_DEAD_LETTER_JOB",
+                target_resource_type="provisioning_job",
+                target_resource_id=job.id,
+                event_type="APPROVED",
+                actor_type=actor_type,
+                actor_user_id=actor_uid,
+                status_before=None,
+                status_after="PENDING",
+                replay_generation=new_gen,
+                details_json={"reason": clean_reason, "original_attempts": job.attempts},
+                request_id=request_id,
+            )
+            _append_recovery_event(
+                session,
+                tenant_id=tenant_ctx.tenant_id,
+                recovery_operation_id=op_id,
+                action_type="REPLAY_DEAD_LETTER_JOB",
+                target_resource_type="provisioning_job",
+                target_resource_id=job.id,
+                event_type="REPLAY_CREATED",
+                actor_type=actor_type,
+                actor_user_id=actor_uid,
+                status_before="PENDING",
+                status_after="PENDING",
+                replay_generation=new_gen,
+                request_id=request_id,
+            )
+            session.flush()
+            session.refresh(op)
+            created_op = op
 
-        _append_recovery_event(
-            session,
-            tenant_id=tenant_ctx.tenant_id,
-            recovery_operation_id=op_id,
-            action_type="REPLAY_DEAD_LETTER_JOB",
-            target_resource_type="provisioning_job",
-            target_resource_id=job.id,
-            event_type="APPROVED",
-            actor_type=actor_type,
-            actor_user_id=actor_uid,
-            status_before=None,
-            status_after="PENDING",
-            replay_generation=new_gen,
-            details_json={"reason": clean_reason, "original_attempts": job.attempts},
-            request_id=request_id,
-        )
-        _append_recovery_event(
-            session,
-            tenant_id=tenant_ctx.tenant_id,
-            recovery_operation_id=op_id,
-            action_type="REPLAY_DEAD_LETTER_JOB",
-            target_resource_type="provisioning_job",
-            target_resource_id=job.id,
-            event_type="REPLAY_CREATED",
-            actor_type=actor_type,
-            actor_user_id=actor_uid,
-            status_before="PENDING",
-            status_after="PENDING",
-            replay_generation=new_gen,
-            request_id=request_id,
-        )
-        session.flush()
-        session.refresh(op)
+    if rejection_message is not None:
+        raise RecoveryPolicyRejectedError(rejection_message)
 
+    assert created_op is not None and op_id is not None
     if not execute_now:
-        return op
+        return created_op
 
     return execute_recovery_operation(
         session_factory,
