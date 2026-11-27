@@ -4,16 +4,21 @@ Strict architectural boundaries:
 - Consumes existing M11.2–M11.6 signals read-only; NEVER triggers M11.6 recovery execution.
 - Tenant detection runs strictly inside `tenant_scoped_transaction`.
 - Platform detection runs strictly inside `platform_worker_transaction` (zero tenant access).
-- Auto-resolves LOW/MEDIUM infrastructure incidents only after 2 consecutive healthy observations;
-  HIGH/CRITICAL and all RECONCILIATION/RECOVERY incidents require explicit human resolution.
+- Serializes per-dedup_key creation/recurrence via transaction-scoped PostgreSQL advisory locks
+  (`pg_advisory_xact_lock`) with savepoint conflict fallback so concurrent sweeps never crash.
+- Auto-resolves LOW/MEDIUM infrastructure incidents ONLY after 2 distinct positive healthy
+  observations separated by at least `min_clear_interval_seconds`, never on missing/truncated
+  probes, maintenance routers, or incidents that previously reached HIGH/CRITICAL severity.
 """
 
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
@@ -23,6 +28,7 @@ from app.db.tenant_context import (
     platform_worker_transaction,
     tenant_scoped_transaction,
 )
+from app.modules.identity.models import TenantMembership
 from app.modules.identity.service import AuthError
 from app.modules.monitoring.health_service import ComponentHealth
 from app.modules.monitoring.models import (
@@ -50,9 +56,19 @@ AUTO_RESOLVABLE_SUBSYSTEMS: frozenset[str] = frozenset(
     {"HEALTH", "WORKER", "QUEUE", "NETWORK", "RADIUS"}
 )
 AUTO_RESOLVABLE_SEVERITIES: frozenset[str] = frozenset({"LOW", "MEDIUM"})
+_HIGH_SEVERITIES: tuple[str, str] = ("HIGH", "CRITICAL")
 _SEVERITY_RANK: dict[str, int] = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 _ACK_SLA_MINUTES: dict[str, int] = {"CRITICAL": 15, "HIGH": 30, "MEDIUM": 120, "LOW": 480}
 _RESOLVE_SLA_HOURS: dict[str, int] = {"CRITICAL": 4, "HIGH": 8, "MEDIUM": 24, "LOW": 72}
+
+# Router resource-pressure thresholds (evaluated on existing RouterHealthMetric rows only)
+ROUTER_CPU_WARN_PCT: int = 80
+ROUTER_CPU_HIGH_PCT: int = 90
+ROUTER_MEMORY_WARN_PCT: int = 80
+ROUTER_MEMORY_HIGH_PCT: int = 90
+
+# Default minimum elapsed seconds between two distinct healthy observations for hysteresis
+DEFAULT_MIN_CLEAR_INTERVAL_SECONDS: int = 30
 
 
 class IncidentError(RuntimeError):
@@ -60,7 +76,7 @@ class IncidentError(RuntimeError):
 
 
 class IncidentTransitionError(IncidentError):
-    """Raised on invalid lifecycle transition or missing mandatory reason."""
+    """Raised on invalid lifecycle transition, missing reason, or invalid assignment."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +104,22 @@ def _compute_sla_deadlines(severity: str, now: datetime) -> tuple[datetime, date
     ack_due = now + timedelta(minutes=_ACK_SLA_MINUTES.get(severity, 120))
     resolve_due = now + timedelta(hours=_RESOLVE_SLA_HOURS.get(severity, 24))
     return ack_due, resolve_due
+
+
+def _acquire_dedup_advisory_lock(
+    session: Session,
+    *,
+    scope: str,
+    owner_key: UUID,
+    dedup_key: str,
+) -> None:
+    """Serialize concurrent creation/reopen for one (scope, owner_key, dedup_key) inside the TX."""
+    digest = hashlib.blake2b(
+        f"wiflow:incident:{scope}:{owner_key}:{dedup_key}".encode(),
+        digest_size=8,
+    ).digest()
+    lock_key = int.from_bytes(digest, byteorder="big", signed=True)
+    session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock_key})
 
 
 def _resolve_actor(
@@ -131,9 +163,99 @@ def _append_incident_event(
         reason=reason[:500] if reason else None,
         details_json=details_json or {},
         request_id=request_id,
+        created_at=_db_clock_now(session),
     )
     session.add(evt)
     return evt
+
+
+def _update_active_incident_in_tx(
+    session: Session,
+    *,
+    active: OperationalIncident,
+    draft: SignalDraft,
+    db_now: datetime,
+    actor_type: str,
+    actor_user_id: UUID | None,
+    request_id: str | None,
+) -> tuple[OperationalIncident, str]:
+    prior_status = active.status
+    prior_severity = active.severity
+    active.last_seen_at = db_now
+    active.occurrence_count += 1
+    # Reset healthy hysteresis counter immediately on recurrence.
+    active.clear_observation_count = 0
+    active.last_clear_observed_at = None
+    active.title = draft.title[:240]
+    active.summary = draft.summary[:1000]
+    active.evidence_json = draft.evidence_json
+
+    unsuppressed = False
+    if (
+        active.status == "SUPPRESSED"
+        and active.suppressed_until is not None
+        and active.suppressed_until <= db_now
+    ):
+        active.status = "OPEN"
+        active.suppressed_until = None
+        _append_incident_event(
+            session,
+            incident=active,
+            event_type="REOPENED",
+            actor_type=actor_type,
+            actor_user_id=actor_user_id,
+            status_before=prior_status,
+            status_after="OPEN",
+            reason="Suppression window expired while signal remained active.",
+            details_json={"occurrence_count": active.occurrence_count},
+            request_id=request_id,
+        )
+        # Advance prior_status so any subsequent event in this sweep reflects OPEN accurately.
+        prior_status = "OPEN"
+        unsuppressed = True
+
+    if prior_severity != draft.severity:
+        active.severity = draft.severity
+        if _SEVERITY_RANK.get(draft.severity, 0) > _SEVERITY_RANK.get(prior_severity, 0):
+            ack_due, res_due = _compute_sla_deadlines(draft.severity, db_now)
+            if active.acknowledged_at is None:
+                active.ack_sla_due_at = ack_due
+            active.resolve_sla_due_at = res_due
+        _append_incident_event(
+            session,
+            incident=active,
+            event_type="SEVERITY_CHANGED",
+            actor_type=actor_type,
+            actor_user_id=actor_user_id,
+            status_before=prior_status,
+            status_after=active.status,
+            details_json={
+                "severity_before": prior_severity,
+                "severity_after": draft.severity,
+                "occurrence_count": active.occurrence_count,
+            },
+            request_id=request_id,
+        )
+        session.flush()
+        return active, "SEVERITY_CHANGED"
+
+    if unsuppressed:
+        session.flush()
+        return active, "REOPENED"
+
+    _append_incident_event(
+        session,
+        incident=active,
+        event_type="REOCCURRED",
+        actor_type=actor_type,
+        actor_user_id=actor_user_id,
+        status_before=prior_status,
+        status_after=active.status,
+        details_json={"occurrence_count": active.occurrence_count},
+        request_id=request_id,
+    )
+    session.flush()
+    return active, "UPDATED"
 
 
 def upsert_incident_from_signal_in_tx(
@@ -146,11 +268,19 @@ def upsert_incident_from_signal_in_tx(
 ) -> tuple[OperationalIncident, str]:
     """Correlate one operational signal into a deduplicated incident inside the active TX.
 
+    Serializes per `(scope, owner_scope_key, dedup_key)` via `pg_advisory_xact_lock` and wraps
+    creation in a savepoint so concurrent sweeps never crash on `uq_incidents_active_dedup`.
     Returns `(incident, action)` where `action` is one of:
     `'CREATED'`, `'UPDATED'`, `'SEVERITY_CHANGED'`, `'REOPENED'`.
     """
-    db_now = _db_clock_now(session)
     owner_key = draft.tenant_id or UUID(int=0)
+    _acquire_dedup_advisory_lock(
+        session,
+        scope=draft.scope,
+        owner_key=owner_key,
+        dedup_key=draft.dedup_key,
+    )
+    db_now = _db_clock_now(session)
 
     active = session.scalar(
         select(OperationalIncident)
@@ -163,76 +293,15 @@ def upsert_incident_from_signal_in_tx(
         .with_for_update()
     )
     if active is not None:
-        prior_status = active.status
-        prior_severity = active.severity
-        active.last_seen_at = db_now
-        active.occurrence_count += 1
-        # Reset healthy hysteresis counter immediately on recurrence.
-        active.clear_observation_count = 0
-        active.last_clear_observed_at = None
-        active.title = draft.title[:240]
-        active.summary = draft.summary[:1000]
-        active.evidence_json = draft.evidence_json
-
-        # Unsuppress if suppression window has elapsed.
-        if (
-            active.status == "SUPPRESSED"
-            and active.suppressed_until is not None
-            and active.suppressed_until <= db_now
-        ):
-            active.status = "OPEN"
-            active.suppressed_until = None
-            _append_incident_event(
-                session,
-                incident=active,
-                event_type="REOPENED",
-                actor_type=actor_type,
-                actor_user_id=actor_user_id,
-                status_before=prior_status,
-                status_after="OPEN",
-                reason="Suppression window expired while signal remained active.",
-                details_json={"occurrence_count": active.occurrence_count},
-                request_id=request_id,
-            )
-
-        if prior_severity != draft.severity:
-            active.severity = draft.severity
-            if _SEVERITY_RANK.get(draft.severity, 0) > _SEVERITY_RANK.get(prior_severity, 0):
-                ack_due, res_due = _compute_sla_deadlines(draft.severity, db_now)
-                if active.acknowledged_at is None:
-                    active.ack_sla_due_at = ack_due
-                active.resolve_sla_due_at = res_due
-            _append_incident_event(
-                session,
-                incident=active,
-                event_type="SEVERITY_CHANGED",
-                actor_type=actor_type,
-                actor_user_id=actor_user_id,
-                status_before=prior_status,
-                status_after=active.status,
-                details_json={
-                    "severity_before": prior_severity,
-                    "severity_after": draft.severity,
-                    "occurrence_count": active.occurrence_count,
-                },
-                request_id=request_id,
-            )
-            session.flush()
-            return active, "SEVERITY_CHANGED"
-
-        _append_incident_event(
+        return _update_active_incident_in_tx(
             session,
-            incident=active,
-            event_type="REOCCURRED",
+            active=active,
+            draft=draft,
+            db_now=db_now,
             actor_type=actor_type,
             actor_user_id=actor_user_id,
-            status_before=prior_status,
-            status_after=active.status,
-            details_json={"occurrence_count": active.occurrence_count},
             request_id=request_id,
         )
-        session.flush()
-        return active, "UPDATED"
 
     # Check latest historical incident for this dedup_key (RESOLVED -> reopen; CLOSED -> new child).
     latest_prior = session.scalar(
@@ -243,7 +312,7 @@ def upsert_incident_from_signal_in_tx(
             OperationalIncident.dedup_key == draft.dedup_key,
             OperationalIncident.status.in_(("RESOLVED", "CLOSED")),
         )
-        .order_by(OperationalIncident.updated_at.desc())
+        .order_by(OperationalIncident.updated_at.desc(), OperationalIncident.id.desc())
         .limit(1)
         .with_for_update()
     )
@@ -274,13 +343,17 @@ def upsert_incident_from_signal_in_tx(
             status_before="RESOLVED",
             status_after="OPEN",
             reason="Operational signal recurred after resolution.",
-            details_json={"occurrence_count": latest_prior.occurrence_count},
+            details_json={
+                "occurrence_count": latest_prior.occurrence_count,
+                "severity": draft.severity,
+            },
             request_id=request_id,
         )
         session.flush()
         return latest_prior, "REOPENED"
 
     # No active or RESOLVED incident -> open a brand-new incident (linking CLOSED parent if any).
+    # Use a savepoint as defense-in-depth if an external writer raced on uq_incidents_active_dedup.
     ack_due, res_due = _compute_sla_deadlines(draft.severity, db_now)
     inc = OperationalIncident(
         scope=draft.scope,
@@ -304,21 +377,71 @@ def upsert_incident_from_signal_in_tx(
         resolve_sla_due_at=res_due,
         parent_incident_id=latest_prior.id if latest_prior is not None else None,
     )
-    session.add(inc)
-    session.flush()
-    _append_incident_event(
-        session,
-        incident=inc,
-        event_type="DETECTED",
-        actor_type=actor_type,
-        actor_user_id=actor_user_id,
-        status_before=None,
-        status_after="OPEN",
-        details_json={"severity": draft.severity, "source_subsystem": draft.source_subsystem},
-        request_id=request_id,
+    try:
+        with session.begin_nested():
+            session.add(inc)
+            session.flush()
+            _append_incident_event(
+                session,
+                incident=inc,
+                event_type="DETECTED",
+                actor_type=actor_type,
+                actor_user_id=actor_user_id,
+                status_before=None,
+                status_after="OPEN",
+                details_json={
+                    "severity": draft.severity,
+                    "source_subsystem": draft.source_subsystem,
+                },
+                request_id=request_id,
+            )
+            session.flush()
+        return inc, "CREATED"
+    except IntegrityError:
+        winner = session.scalar(
+            select(OperationalIncident)
+            .where(
+                OperationalIncident.scope == draft.scope,
+                OperationalIncident.owner_scope_key == owner_key,
+                OperationalIncident.dedup_key == draft.dedup_key,
+                OperationalIncident.status.in_(ACTIVE_INCIDENT_STATUSES),
+            )
+            .with_for_update()
+        )
+        if winner is None:
+            raise
+        return _update_active_incident_in_tx(
+            session,
+            active=winner,
+            draft=draft,
+            db_now=_db_clock_now(session),
+            actor_type=actor_type,
+            actor_user_id=actor_user_id,
+            request_id=request_id,
+        )
+
+
+def _incident_ever_reached_high_severity(
+    session: Session, *, incident: OperationalIncident
+) -> bool:
+    """Return True if the incident currently has or previously recorded HIGH/CRITICAL severity."""
+    if incident.severity in _HIGH_SEVERITIES:
+        return True
+    prior_high = session.scalar(
+        select(IncidentEvent.id)
+        .where(
+            IncidentEvent.scope == incident.scope,
+            IncidentEvent.owner_scope_key == incident.owner_scope_key,
+            IncidentEvent.incident_id == incident.id,
+            or_(
+                IncidentEvent.details_json["severity"].astext.in_(_HIGH_SEVERITIES),
+                IncidentEvent.details_json["severity_before"].astext.in_(_HIGH_SEVERITIES),
+                IncidentEvent.details_json["severity_after"].astext.in_(_HIGH_SEVERITIES),
+            ),
+        )
+        .limit(1)
     )
-    session.flush()
-    return inc, "CREATED"
+    return prior_high is not None
 
 
 def _process_healthy_observations_in_tx(
@@ -326,32 +449,74 @@ def _process_healthy_observations_in_tx(
     *,
     scope: str,
     owner_key: UUID,
-    evaluated_subsystems: tuple[str, ...],
+    positive_healthy_keys: set[str],
+    complete_absence_subsystems: set[str],
     active_signal_keys: set[str],
+    min_clear_interval_seconds: int = DEFAULT_MIN_CLEAR_INTERVAL_SECONDS,
     request_id: str | None = None,
 ) -> int:
-    """Increment durable clear_observation_count and auto-resolve eligible LOW/MEDIUM incidents."""
+    """Increment durable clear_observation_count and auto-resolve eligible LOW/MEDIUM incidents.
+
+    Strictly enforces:
+    - Positive healthy evidence per dedup_key for probe/router/worker subsystems.
+    - Complete (non-truncated) query evidence for set-based subsystems (e.g. QUEUE).
+    - Minimum elapsed interval since `last_clear_observed_at` so concurrent or back-to-back
+      sweeps cannot double-increment hysteresis within the same observation window.
+    - Never auto-resolves incidents that are HIGH/CRITICAL or ever reached HIGH/CRITICAL severity,
+      nor any RECONCILIATION/RECOVERY incidents.
+    """
+    if not positive_healthy_keys and not complete_absence_subsystems:
+        return 0
+
     db_now = _db_clock_now(session)
+    eff_min_interval = max(0, min_clear_interval_seconds)
     auto_resolved = 0
+
+    candidates_filter = []
+    if positive_healthy_keys:
+        candidates_filter.append(OperationalIncident.dedup_key.in_(positive_healthy_keys))
+    if complete_absence_subsystems:
+        candidates_filter.append(
+            OperationalIncident.source_subsystem.in_(complete_absence_subsystems)
+        )
+
     open_incidents = session.scalars(
         select(OperationalIncident)
         .where(
             OperationalIncident.scope == scope,
             OperationalIncident.owner_scope_key == owner_key,
-            OperationalIncident.source_subsystem.in_(evaluated_subsystems),
             OperationalIncident.status.in_(ACTIVE_INCIDENT_STATUSES),
+            or_(*candidates_filter),
         )
+        .order_by(OperationalIncident.id.asc())
         .with_for_update()
     ).all()
+
     for inc in open_incidents:
         if inc.dedup_key in active_signal_keys:
             continue
+        is_positively_healthy = (
+            inc.dedup_key in positive_healthy_keys
+            or inc.source_subsystem in complete_absence_subsystems
+        )
+        if not is_positively_healthy:
+            continue
+
+        # Enforce minimum distinct observation interval so rapid/concurrent sweeps cannot
+        # satisfy the 2-observation hysteresis threshold within a single window.
+        if inc.last_clear_observed_at is not None and eff_min_interval > 0:
+            elapsed = (db_now - inc.last_clear_observed_at).total_seconds()
+            if elapsed < eff_min_interval:
+                continue
+
         inc.clear_observation_count += 1
         inc.last_clear_observed_at = db_now
+
         if (
             inc.source_subsystem in AUTO_RESOLVABLE_SUBSYSTEMS
             and inc.severity in AUTO_RESOLVABLE_SEVERITIES
             and inc.clear_observation_count >= 2
+            and not _incident_ever_reached_high_severity(session, incident=inc)
         ):
             prior = inc.status
             inc.status = "RESOLVED"
@@ -370,6 +535,7 @@ def _process_healthy_observations_in_tx(
                 request_id=request_id,
             )
             auto_resolved += 1
+
     session.flush()
     return auto_resolved
 
@@ -380,6 +546,7 @@ def detect_tenant_incidents(
     settings: Settings,
     tenant_ctx: VerifiedTenantContext,
     max_items: int = 100,
+    min_clear_interval_seconds: int = DEFAULT_MIN_CLEAR_INTERVAL_SECONDS,
     actor_type: str | None = None,
     request_id: str | None = None,
 ) -> dict[str, Any]:
@@ -404,25 +571,37 @@ def detect_tenant_incidents(
 
         db_now = _db_clock_now(session)
         drafts: list[SignalDraft] = []
+        positive_healthy_keys: set[str] = set()
+        complete_absence_subsystems: set[str] = set()
 
         # 1. NETWORK: Router connectivity & resource pressure (skip MAINTENANCE, require hysteresis)
-        routers = list(
+        router_rows = list(
             session.scalars(
                 select(Router)
                 .where(
                     Router.tenant_id == tenant_ctx.tenant_id,
                     Router.status != "MAINTENANCE",
                 )
-                .limit(eff_limit)
+                .order_by(Router.id.asc())
+                .limit(eff_limit + 1)
             ).all()
         )
-        nas_by_router = {
-            nas.router_id: nas
-            for nas in session.scalars(
-                select(RadiusNas).where(RadiusNas.tenant_id == tenant_ctx.tenant_id)
-            ).all()
-            if nas.router_id is not None
-        }
+        routers = router_rows[:eff_limit]
+        router_ids = [r.id for r in routers]
+
+        nas_by_router: dict[UUID, RadiusNas] = {}
+        if router_ids:
+            nas_by_router = {
+                nas.router_id: nas
+                for nas in session.scalars(
+                    select(RadiusNas).where(
+                        RadiusNas.tenant_id == tenant_ctx.tenant_id,
+                        RadiusNas.router_id.in_(router_ids),
+                    )
+                ).all()
+                if nas.router_id is not None
+            }
+
         for router in routers:
             recent_metrics = list(
                 session.scalars(
@@ -431,7 +610,7 @@ def detect_tenant_incidents(
                         RouterHealthMetric.tenant_id == tenant_ctx.tenant_id,
                         RouterHealthMetric.router_id == router.id,
                     )
-                    .order_by(RouterHealthMetric.checked_at.desc())
+                    .order_by(RouterHealthMetric.checked_at.desc(), RouterHealthMetric.id.desc())
                     .limit(3)
                 ).all()
             )
@@ -446,12 +625,13 @@ def detect_tenant_incidents(
                 else:
                     break
 
+            conn_key = f"router:{router.id}:connectivity"
             if consec_offline >= 2:
                 drafts.append(
                     SignalDraft(
                         scope="TENANT",
                         tenant_id=tenant_ctx.tenant_id,
-                        dedup_key=f"router:{router.id}:connectivity",
+                        dedup_key=conn_key,
                         source_subsystem="NETWORK",
                         category="router_connectivity",
                         resource_type="router",
@@ -474,7 +654,7 @@ def detect_tenant_incidents(
                     SignalDraft(
                         scope="TENANT",
                         tenant_id=tenant_ctx.tenant_id,
-                        dedup_key=f"router:{router.id}:connectivity",
+                        dedup_key=conn_key,
                         source_subsystem="NETWORK",
                         category="router_connectivity",
                         resource_type="router",
@@ -492,14 +672,105 @@ def detect_tenant_incidents(
                         },
                     )
                 )
+            elif recent_metrics and recent_metrics[0].status == "ONLINE":
+                # Only an explicit ONLINE metric counts as a positive healthy observation.
+                positive_healthy_keys.add(conn_key)
+
+            # 1b. NETWORK: Router CPU / memory resource pressure (existing RouterHealthMetric rows)
+            consec_res_high = 0
+            consec_res_warn = 0
+            for m in recent_metrics:
+                cpu = m.cpu_load_pct
+                mem = m.memory_used_pct
+                if (cpu is not None and cpu >= ROUTER_CPU_HIGH_PCT) or (
+                    mem is not None and mem >= ROUTER_MEMORY_HIGH_PCT
+                ):
+                    consec_res_high += 1
+                    consec_res_warn += 1
+                elif (cpu is not None and cpu >= ROUTER_CPU_WARN_PCT) or (
+                    mem is not None and mem >= ROUTER_MEMORY_WARN_PCT
+                ):
+                    consec_res_warn += 1
+                else:
+                    break
+
+            res_key = f"router:{router.id}:resource_pressure"
+            if consec_res_high >= 2:
+                latest_m = recent_metrics[0]
+                drafts.append(
+                    SignalDraft(
+                        scope="TENANT",
+                        tenant_id=tenant_ctx.tenant_id,
+                        dedup_key=res_key,
+                        source_subsystem="NETWORK",
+                        category="router_resource_pressure",
+                        resource_type="router",
+                        resource_id=str(router.id),
+                        severity="HIGH",
+                        title=f"Router '{router.name}' under severe resource pressure",
+                        summary=(
+                            f"Router exceeded {ROUTER_CPU_HIGH_PCT}% CPU or "
+                            f"{ROUTER_MEMORY_HIGH_PCT}% memory for {consec_res_high} "
+                            f"consecutive checks."
+                        ),
+                        evidence_json={
+                            "router_id": str(router.id),
+                            "cpu_load_pct": latest_m.cpu_load_pct,
+                            "memory_used_pct": latest_m.memory_used_pct,
+                            "consecutive_high": consec_res_high,
+                        },
+                    )
+                )
+            elif consec_res_warn >= 2:
+                latest_m = recent_metrics[0]
+                drafts.append(
+                    SignalDraft(
+                        scope="TENANT",
+                        tenant_id=tenant_ctx.tenant_id,
+                        dedup_key=res_key,
+                        source_subsystem="NETWORK",
+                        category="router_resource_pressure",
+                        resource_type="router",
+                        resource_id=str(router.id),
+                        severity="MEDIUM",
+                        title=f"Router '{router.name}' under elevated resource pressure",
+                        summary=(
+                            f"Router exceeded {ROUTER_CPU_WARN_PCT}% CPU or "
+                            f"{ROUTER_MEMORY_WARN_PCT}% memory for {consec_res_warn} "
+                            f"consecutive checks."
+                        ),
+                        evidence_json={
+                            "router_id": str(router.id),
+                            "cpu_load_pct": latest_m.cpu_load_pct,
+                            "memory_used_pct": latest_m.memory_used_pct,
+                            "consecutive_warn": consec_res_warn,
+                        },
+                    )
+                )
+            elif recent_metrics:
+                latest_m = recent_metrics[0]
+                has_telemetry = (
+                    latest_m.cpu_load_pct is not None or latest_m.memory_used_pct is not None
+                )
+                cpu_ok = (
+                    latest_m.cpu_load_pct is None
+                    or latest_m.cpu_load_pct < ROUTER_CPU_WARN_PCT
+                )
+                mem_ok = (
+                    latest_m.memory_used_pct is None
+                    or latest_m.memory_used_pct < ROUTER_MEMORY_WARN_PCT
+                )
+                if has_telemetry and cpu_ok and mem_ok:
+                    positive_healthy_keys.add(res_key)
 
             # 2. RADIUS: NAS sync drift (router registered with nas_ip but missing NAS entry)
+            nas_key = f"radius:nas_sync:{router.id}"
             if router.nas_ip_address and router.id not in nas_by_router:
                 drafts.append(
                     SignalDraft(
                         scope="TENANT",
                         tenant_id=tenant_ctx.tenant_id,
-                        dedup_key=f"radius:nas_sync:{router.id}",
+                        dedup_key=nas_key,
                         source_subsystem="RADIUS",
                         category="nas_sync_drift",
                         resource_type="router",
@@ -512,19 +783,25 @@ def detect_tenant_incidents(
                         evidence_json={"router_id": str(router.id)},
                     )
                 )
+            elif router.nas_ip_address and router.id in nas_by_router:
+                positive_healthy_keys.add(nas_key)
 
         # 3. QUEUE: Stuck RUNNING provisioning jobs (OBSERVE_ONLY) & delayed PENDING outbox
         stuck_cutoff = db_now - timedelta(seconds=settings.stuck_job_threshold_seconds)
-        stuck_jobs = session.scalars(
-            select(ProvisioningJob)
-            .where(
-                ProvisioningJob.tenant_id == tenant_ctx.tenant_id,
-                ProvisioningJob.status == "RUNNING",
-                ProvisioningJob.updated_at <= stuck_cutoff,
-            )
-            .limit(eff_limit)
-        ).all()
-        for job in stuck_jobs:
+        stuck_rows = list(
+            session.scalars(
+                select(ProvisioningJob)
+                .where(
+                    ProvisioningJob.tenant_id == tenant_ctx.tenant_id,
+                    ProvisioningJob.status == "RUNNING",
+                    ProvisioningJob.updated_at <= stuck_cutoff,
+                )
+                .order_by(ProvisioningJob.id.asc())
+                .limit(eff_limit + 1)
+            ).all()
+        )
+        stuck_truncated = len(stuck_rows) > eff_limit
+        for job in stuck_rows[:eff_limit]:
             drafts.append(
                 SignalDraft(
                     scope="TENANT",
@@ -549,16 +826,20 @@ def detect_tenant_incidents(
             )
 
         outbox_cutoff = db_now - timedelta(seconds=settings.outbox_delay_threshold_seconds)
-        delayed_outbox = session.scalars(
-            select(OutboxEvent)
-            .where(
-                OutboxEvent.tenant_id == tenant_ctx.tenant_id,
-                OutboxEvent.status == "PENDING",
-                OutboxEvent.created_at <= outbox_cutoff,
-            )
-            .limit(eff_limit)
-        ).all()
-        for evt in delayed_outbox:
+        outbox_rows = list(
+            session.scalars(
+                select(OutboxEvent)
+                .where(
+                    OutboxEvent.tenant_id == tenant_ctx.tenant_id,
+                    OutboxEvent.status == "PENDING",
+                    OutboxEvent.created_at <= outbox_cutoff,
+                )
+                .order_by(OutboxEvent.id.asc())
+                .limit(eff_limit + 1)
+            ).all()
+        )
+        outbox_truncated = len(outbox_rows) > eff_limit
+        for evt in outbox_rows[:eff_limit]:
             drafts.append(
                 SignalDraft(
                     scope="TENANT",
@@ -586,6 +867,7 @@ def detect_tenant_incidents(
                     ("DETERMINISTIC", "REQUIRES_MANUAL_REVIEW")
                 ),
             )
+            .order_by(ReconciliationFinding.id.asc())
             .limit(eff_limit)
         ).all()
         for finding in recon_findings:
@@ -616,6 +898,7 @@ def detect_tenant_incidents(
                 RecoveryOperation.tenant_id == tenant_ctx.tenant_id,
                 RecoveryOperation.status.in_(("EXHAUSTED", "MANUAL_REVIEW")),
             )
+            .order_by(RecoveryOperation.id.asc())
             .limit(eff_limit)
         ).all()
         for op in failed_ops:
@@ -692,9 +975,13 @@ def detect_tenant_incidents(
                 )
             )
 
-        active_keys: set[str] = set()
+        # Sort drafts deterministically by dedup_key so advisory locks are acquired in canonical
+        # order across concurrent sweeps (preventing deadlocks).
+        drafts.sort(key=lambda d: d.dedup_key)
+        drafts_truncated = len(drafts) > eff_limit
+        all_active_keys: set[str] = {d.dedup_key for d in drafts}
+
         for draft in drafts[:eff_limit]:
-            active_keys.add(draft.dedup_key)
             _inc, action = upsert_incident_from_signal_in_tx(
                 session,
                 draft=draft,
@@ -711,12 +998,19 @@ def detect_tenant_incidents(
             elif action == "REOPENED":
                 counts["reopened"] += 1
 
+        # QUEUE is only eligible for absence-based healthy evaluation when BOTH queue queries
+        # AND the overall draft batch were complete (non-truncated).
+        if not stuck_truncated and not outbox_truncated and not drafts_truncated:
+            complete_absence_subsystems.add("QUEUE")
+
         counts["auto_resolved"] = _process_healthy_observations_in_tx(
             session,
             scope="TENANT",
             owner_key=tenant_ctx.tenant_id,
-            evaluated_subsystems=("NETWORK", "RADIUS", "QUEUE"),
-            active_signal_keys=active_keys,
+            positive_healthy_keys=positive_healthy_keys - all_active_keys,
+            complete_absence_subsystems=complete_absence_subsystems,
+            active_signal_keys=all_active_keys,
+            min_clear_interval_seconds=min_clear_interval_seconds,
             request_id=request_id,
         )
 
@@ -730,6 +1024,7 @@ def detect_platform_incidents(
     worker_ctx: VerifiedPlatformWorkerContext,
     component_health: list[ComponentHealth] | None = None,
     max_items: int = 100,
+    min_clear_interval_seconds: int = DEFAULT_MIN_CLEAR_INTERVAL_SECONDS,
 ) -> dict[str, Any]:
     """Detect platform-scoped incidents (DB/Redis health & worker heartbeats) under worker RLS.
 
@@ -748,16 +1043,19 @@ def detect_platform_incidents(
     with platform_worker_transaction(session_factory, worker_ctx) as session:
         db_now = _db_clock_now(session)
         drafts: list[SignalDraft] = []
+        positive_healthy_keys: set[str] = set()
 
-        # 1. HEALTH: External DB/Redis probes passed in (probed strictly outside DB TX)
+        # 1. HEALTH: External DB/Redis probes passed in (probed strictly outside DB TX).
+        # Missing/omitted or failed/UNKNOWN probes NEVER count as healthy.
         for comp in component_health or []:
+            health_key = f"health:{comp.name}:availability"
             if comp.status in ("UNAVAILABLE", "DEGRADED"):
                 sev = "CRITICAL" if comp.status == "UNAVAILABLE" else "HIGH"
                 drafts.append(
                     SignalDraft(
                         scope="PLATFORM",
                         tenant_id=None,
-                        dedup_key=f"health:{comp.name}:availability",
+                        dedup_key=health_key,
                         source_subsystem="HEALTH",
                         category="dependency_health",
                         resource_type="dependency",
@@ -772,19 +1070,26 @@ def detect_platform_incidents(
                         },
                     )
                 )
+            elif comp.status in ("HEALTHY", "OK"):
+                positive_healthy_keys.add(health_key)
 
         # 2. WORKER: Stale or degraded worker heartbeat instances (keyed by WorkerHeartbeat.id)
-        heartbeats = list(
-            session.scalars(select(WorkerHeartbeat).limit(eff_limit)).all()
+        hb_rows = list(
+            session.scalars(
+                select(WorkerHeartbeat)
+                .order_by(WorkerHeartbeat.id.asc())
+                .limit(eff_limit + 1)
+            ).all()
         )
-        for hb in heartbeats:
+        for hb in hb_rows[:eff_limit]:
             ev = evaluate_worker_health(hb, settings=settings, now=db_now)
+            worker_key = f"worker:{hb.id}:liveness"
             if ev.liveness_status == "STALE":
                 drafts.append(
                     SignalDraft(
                         scope="PLATFORM",
                         tenant_id=None,
-                        dedup_key=f"worker:{hb.id}:liveness",
+                        dedup_key=worker_key,
                         source_subsystem="WORKER",
                         category="worker_stale",
                         resource_type="worker_heartbeat",
@@ -808,7 +1113,7 @@ def detect_platform_incidents(
                     SignalDraft(
                         scope="PLATFORM",
                         tenant_id=None,
-                        dedup_key=f"worker:{hb.id}:liveness",
+                        dedup_key=worker_key,
                         source_subsystem="WORKER",
                         category="worker_degraded",
                         resource_type="worker_heartbeat",
@@ -826,10 +1131,13 @@ def detect_platform_incidents(
                         },
                     )
                 )
+            elif ev.liveness_status == "ALIVE" and ev.execution_health == "HEALTHY":
+                positive_healthy_keys.add(worker_key)
 
-        active_keys: set[str] = set()
+        drafts.sort(key=lambda d: d.dedup_key)
+        all_active_keys: set[str] = {d.dedup_key for d in drafts}
+
         for draft in drafts[:eff_limit]:
-            active_keys.add(draft.dedup_key)
             _inc, action = upsert_incident_from_signal_in_tx(
                 session,
                 draft=draft,
@@ -850,8 +1158,10 @@ def detect_platform_incidents(
             session,
             scope="PLATFORM",
             owner_key=UUID(int=0),
-            evaluated_subsystems=("HEALTH", "WORKER"),
-            active_signal_keys=active_keys,
+            positive_healthy_keys=positive_healthy_keys - all_active_keys,
+            complete_absence_subsystems=set(),
+            active_signal_keys=all_active_keys,
+            min_clear_interval_seconds=min_clear_interval_seconds,
             request_id=worker_ctx.request_id,
         )
 
@@ -868,10 +1178,19 @@ def _require_non_empty_reason(reason: str | None, action: str) -> str:
     return clean
 
 
-def _load_incident_for_update(session: Session, *, incident_id: UUID) -> OperationalIncident:
+def _load_incident_for_update(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    incident_id: UUID,
+) -> OperationalIncident:
     inc = session.scalar(
         select(OperationalIncident)
-        .where(OperationalIncident.id == incident_id)
+        .where(
+            OperationalIncident.scope == "TENANT",
+            OperationalIncident.tenant_id == tenant_id,
+            OperationalIncident.id == incident_id,
+        )
         .with_for_update()
     )
     if inc is None:
@@ -890,7 +1209,9 @@ def acknowledge_incident(
 ) -> OperationalIncident:
     eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
-        inc = _load_incident_for_update(session, incident_id=incident_id)
+        inc = _load_incident_for_update(
+            session, tenant_id=tenant_ctx.tenant_id, incident_id=incident_id
+        )
         if inc.status != "OPEN":
             raise IncidentTransitionError(
                 f"Cannot acknowledge incident in status '{inc.status}'; expected 'OPEN'."
@@ -927,11 +1248,25 @@ def start_investigating_incident(
 ) -> OperationalIncident:
     eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
-        inc = _load_incident_for_update(session, incident_id=incident_id)
+        inc = _load_incident_for_update(
+            session, tenant_id=tenant_ctx.tenant_id, incident_id=incident_id
+        )
         if inc.status not in ("OPEN", "ACKNOWLEDGED"):
             raise IncidentTransitionError(
                 f"Cannot move incident from '{inc.status}' to 'INVESTIGATING'."
             )
+        if assigned_to_user_id is not None:
+            active_member = session.scalar(
+                select(TenantMembership.id).where(
+                    TenantMembership.tenant_id == tenant_ctx.tenant_id,
+                    TenantMembership.user_id == assigned_to_user_id,
+                    TenantMembership.status == "ACTIVE",
+                )
+            )
+            if active_member is None:
+                raise IncidentTransitionError(
+                    "Assigned user must be an active member of this tenant."
+                )
         db_now = _db_clock_now(session)
         prior = inc.status
         inc.status = "INVESTIGATING"
@@ -972,9 +1307,13 @@ def suppress_incident(
     request_id: str | None = None,
 ) -> OperationalIncident:
     clean_reason = _require_non_empty_reason(reason, "suppress")
+    if suppressed_until.tzinfo is None or suppressed_until.utcoffset() is None:
+        raise IncidentTransitionError("suppressed_until must be timezone-aware.")
     eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
-        inc = _load_incident_for_update(session, incident_id=incident_id)
+        inc = _load_incident_for_update(
+            session, tenant_id=tenant_ctx.tenant_id, incident_id=incident_id
+        )
         if inc.status not in ("OPEN", "ACKNOWLEDGED", "INVESTIGATING"):
             raise IncidentTransitionError(
                 f"Cannot suppress incident in status '{inc.status}'."
@@ -1014,7 +1353,9 @@ def resolve_incident(
     clean_reason = _require_non_empty_reason(reason, "resolve")
     eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
-        inc = _load_incident_for_update(session, incident_id=incident_id)
+        inc = _load_incident_for_update(
+            session, tenant_id=tenant_ctx.tenant_id, incident_id=incident_id
+        )
         if inc.status not in ACTIVE_INCIDENT_STATUSES:
             raise IncidentTransitionError(
                 f"Cannot resolve incident in status '{inc.status}'."
@@ -1054,7 +1395,9 @@ def reopen_incident(
     clean_reason = _require_non_empty_reason(reason, "reopen")
     eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
-        inc = _load_incident_for_update(session, incident_id=incident_id)
+        inc = _load_incident_for_update(
+            session, tenant_id=tenant_ctx.tenant_id, incident_id=incident_id
+        )
         if inc.status != "RESOLVED":
             raise IncidentTransitionError(
                 f"Only RESOLVED incidents can be reopened; status is '{inc.status}'."
@@ -1099,7 +1442,9 @@ def close_incident(
     clean_reason = _require_non_empty_reason(reason, "close")
     eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
-        inc = _load_incident_for_update(session, incident_id=incident_id)
+        inc = _load_incident_for_update(
+            session, tenant_id=tenant_ctx.tenant_id, incident_id=incident_id
+        )
         if inc.status != "RESOLVED":
             raise IncidentTransitionError(
                 f"Only RESOLVED incidents can be closed; status is '{inc.status}'."
@@ -1136,7 +1481,9 @@ def add_incident_comment(
     clean_comment = _require_non_empty_reason(comment, "comment on")
     eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
-        inc = _load_incident_for_update(session, incident_id=incident_id)
+        inc = _load_incident_for_update(
+            session, tenant_id=tenant_ctx.tenant_id, incident_id=incident_id
+        )
         if inc.status == "CLOSED":
             raise IncidentTransitionError("Cannot comment on a CLOSED incident.")
         evt = _append_incident_event(
@@ -1179,7 +1526,7 @@ def list_tenant_incidents(
         if source_subsystem is not None:
             stmt = stmt.where(OperationalIncident.source_subsystem == source_subsystem)
         stmt = (
-            stmt.order_by(OperationalIncident.last_seen_at.desc())
+            stmt.order_by(OperationalIncident.last_seen_at.desc(), OperationalIncident.id.desc())
             .limit(eff_limit)
             .offset(eff_offset)
         )
@@ -1223,7 +1570,7 @@ def list_tenant_incident_events(
                 IncidentEvent.tenant_id == tenant_ctx.tenant_id,
                 IncidentEvent.incident_id == incident_id,
             )
-            .order_by(IncidentEvent.created_at.asc())
+            .order_by(IncidentEvent.created_at.asc(), IncidentEvent.id.asc())
             .limit(eff_limit)
             .offset(eff_offset)
         )
