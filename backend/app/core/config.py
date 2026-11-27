@@ -1,3 +1,4 @@
+import math
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -74,6 +75,27 @@ class Settings(BaseSettings):
     router_poll_max_routers_per_invocation: int = 100
     router_poll_max_concurrency: int = 4
     router_poll_lock_ttl_seconds: int = 60
+
+    # Milestone 11.6: Bounded Automated Recovery & Provisioning Fencing
+    recovery_max_replay_generations: int = 2
+    recovery_max_operations_per_sweep: int = 25
+    recovery_default_max_attempts: int = 3
+    recovery_target_cooldown_seconds: int = 300
+    recovery_circuit_breaker_failure_threshold: int = 5
+    recovery_circuit_breaker_window_seconds: int = 900
+    recovery_operation_lease_ttl_seconds: int = 60
+    recovery_outbox_dispatch_grace_seconds: int = 60
+
+    @field_validator("recovery_max_replay_generations")
+    @classmethod
+    def validate_recovery_max_replay_generations(cls, value: int) -> int:
+        if value < 1 or value > 3:
+            raise ValueError("recovery_max_replay_generations must be between 1 and 3 inclusive.")
+        return value
+
+    @property
+    def provisioning_job_lease_ttl_seconds(self) -> int:
+        return max(30, math.ceil(self.coa_timeout_seconds * 3) + 10)
 
     @property
     def coa_allowed_cidr_list(self) -> list[str]:

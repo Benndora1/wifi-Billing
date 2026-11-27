@@ -3,6 +3,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -246,4 +247,214 @@ class ReconciliationFinding(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     last_run_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
     occurrence_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default="1"
+    )
+
+
+class RecoveryOperation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Tenant-scoped durable recovery operation state with DB-level fencing and replay lineage."""
+
+    __tablename__ = "recovery_operations"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="uq_recovery_operations_tenant_id_id"),
+        UniqueConstraint(
+            "tenant_id", "idempotency_key", name="uq_recovery_operations_tenant_idem"
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "parent_operation_id"],
+            ["recovery_operations.tenant_id", "recovery_operations.id"],
+            ondelete="RESTRICT",
+            name="fk_recovery_operations_tenant_parent",
+        ),
+        Index(
+            "uq_recovery_ops_active_target",
+            "tenant_id",
+            "target_resource_type",
+            "target_resource_id",
+            "action_type",
+            unique=True,
+            postgresql_where=text("status IN ('PENDING', 'RUNNING')"),
+        ),
+        Index(
+            "ix_recovery_operations_tenant_status_retry",
+            "tenant_id",
+            "status",
+            "next_retry_at",
+        ),
+        Index(
+            "ix_recovery_operations_tenant_status_lease",
+            "tenant_id",
+            "status",
+            "lease_expires_at",
+        ),
+        Index(
+            "ix_recovery_operations_tenant_target_created",
+            "tenant_id",
+            "target_resource_type",
+            "target_resource_id",
+            "created_at",
+        ),
+        CheckConstraint(
+            "action_type IN ('RETRY_PROVISIONING_JOB', 'DISPATCH_ORPHANED_OUTBOX', "
+            "'RECHECK_ROUTER_HEALTH', 'REPLAY_DEAD_LETTER_JOB', 'REPLAY_FAILED_OUTBOX')",
+            name="ro_action_type_valid",
+        ),
+        CheckConstraint(
+            "target_resource_type IN ('provisioning_job', 'outbox_event', 'router')",
+            name="ro_target_type_valid",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', "
+            "'EXHAUSTED', 'CANCELLED', 'MANUAL_REVIEW')",
+            name="ro_status_valid",
+        ),
+        CheckConstraint(
+            "trigger_source IN ('AUTO_SWEEP', 'TENANT_API', 'PLATFORM_API')",
+            name="ro_trigger_source_valid",
+        ),
+        CheckConstraint("execution_epoch >= 0", name="ro_epoch_non_neg"),
+        CheckConstraint("attempts >= 0", name="ro_attempts_non_neg"),
+        CheckConstraint("max_attempts >= 1", name="ro_max_attempts_pos"),
+        CheckConstraint("replay_generation >= 0", name="ro_replay_gen_non_neg"),
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    action_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    target_resource_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    target_resource_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING", index=True)
+    trigger_source: Mapped[str] = mapped_column(String(24), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    execution_epoch: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    lease_token: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_progress_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=3, server_default="3"
+    )
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    replay_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    parent_operation_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    requested_by_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    approved_by_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    result_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default="{}"
+    )
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+class RecoveryEvent(UUIDPrimaryKeyMixin, Base):
+    """Strictly append-only tenant-scoped recovery action history.
+
+    Protected by FORCE RLS (SELECT/INSERT only), REVOKE UPDATE/DELETE/TRUNCATE,
+    and ROW/STATEMENT immutability triggers. Uses immutable historical `actor_user_id`
+    (no cascading FK) so user deletion never mutates historical rows.
+    """
+
+    __tablename__ = "recovery_events"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "recovery_operation_id"],
+            ["recovery_operations.tenant_id", "recovery_operations.id"],
+            ondelete="RESTRICT",
+            name="fk_recovery_events_tenant_operation",
+        ),
+        Index(
+            "ix_recovery_events_tenant_op_created",
+            "tenant_id",
+            "recovery_operation_id",
+            "created_at",
+        ),
+        Index(
+            "ix_recovery_events_tenant_target_created",
+            "tenant_id",
+            "target_resource_type",
+            "target_resource_id",
+            "created_at",
+        ),
+        Index(
+            "ix_recovery_events_tenant_event_created",
+            "tenant_id",
+            "event_type",
+            "created_at",
+        ),
+        CheckConstraint(
+            "action_type IN ('RETRY_PROVISIONING_JOB', 'DISPATCH_ORPHANED_OUTBOX', "
+            "'RECHECK_ROUTER_HEALTH', 'REPLAY_DEAD_LETTER_JOB', 'REPLAY_FAILED_OUTBOX')",
+            name="re_action_type_valid",
+        ),
+        CheckConstraint(
+            "target_resource_type IN ('provisioning_job', 'outbox_event', 'router')",
+            name="re_target_type_valid",
+        ),
+        CheckConstraint(
+            "event_type IN ('CREATED', 'CLAIMED', 'REVALIDATED', 'EXECUTION_STARTED', "
+            "'EXECUTION_SUCCEEDED', 'EXECUTION_FAILED', 'RETRY_SCHEDULED', 'EXHAUSTED', "
+            "'CANCELLED', 'MANUAL_REVIEW_REQUIRED', 'APPROVED', 'REPLAY_CREATED', "
+            "'SKIPPED_INELIGIBLE', 'SKIPPED_COOLDOWN', 'SKIPPED_CIRCUIT_OPEN', "
+            "'SKIPPED_LOCKED', 'REJECTED_POLICY', 'LEASE_LOST')",
+            name="re_event_type_valid",
+        ),
+        CheckConstraint(
+            "actor_type IN ('SYSTEM_WORKER', 'TENANT_USER', 'PLATFORM_ADMIN')",
+            name="re_actor_type_valid",
+        ),
+        CheckConstraint("execution_epoch >= 0", name="re_epoch_non_neg"),
+        CheckConstraint("attempt_number >= 0", name="re_attempt_non_neg"),
+        CheckConstraint("replay_generation >= 0", name="re_replay_gen_non_neg"),
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    recovery_operation_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), nullable=True
+    )
+    action_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    target_resource_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    target_resource_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    status_before: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    status_after: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    execution_epoch: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    attempt_number: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    replay_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    actor_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    actor_user_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    details_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default="{}"
+    )
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )

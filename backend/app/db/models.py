@@ -18,6 +18,8 @@ from app.modules.identity.models import (
 from app.modules.monitoring.models import (
     ReconciliationFinding,
     ReconciliationRun,
+    RecoveryEvent,
+    RecoveryOperation,
     WorkerHeartbeat,
 )
 from app.modules.network.models import (
@@ -130,5 +132,7 @@ __all__ = [
     "VoucherBatch",
     "ReconciliationFinding",
     "ReconciliationRun",
+    "RecoveryEvent",
+    "RecoveryOperation",
     "WorkerHeartbeat",
 ]
