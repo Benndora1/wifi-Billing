@@ -476,3 +476,107 @@ def test_m11_3_tenant_queues_stuck_jobs_dead_letter_and_isolation(
     }
     assert q_b["outbox_events"]["pending"] == 0
     assert q_b["coa_disconnect"]["dead_letter"] == 0
+
+
+def test_m11_3_process_level_worker_lifecycle_all_8_scenarios(
+    m11_3_session_factory: sessionmaker[Session],
+    m11_3_env: dict[str, object],
+) -> None:
+    """Verify independent process-level heartbeats across all 8 lifecycle scenarios."""
+    import time
+
+    from app.modules.monitoring.worker_lifecycle import WorkerLifecycleManager
+    from app.modules.monitoring.worker_service import get_worker
+
+    settings = m11_3_env["settings"]
+    wids = m11_3_env["created_worker_ids"]
+    assert isinstance(settings, Settings) and isinstance(wids, list)
+
+    fast_settings = settings.model_copy(update={"worker_heartbeat_stale_seconds": 1})
+
+    # Scenario 1 & 6: Two instances of same worker_name register unique UUIDs independently
+    mgr_1 = WorkerLifecycleManager(
+        m11_3_session_factory,
+        worker_name="outbox-dispatcher",
+        worker_type="OUTBOX",
+        heartbeat_interval_seconds=0.1,
+        hostname="node-alpha",
+        pid=5001,
+    )
+    mgr_2 = WorkerLifecycleManager(
+        m11_3_session_factory,
+        worker_name="outbox-dispatcher",
+        worker_type="OUTBOX",
+        heartbeat_interval_seconds=0.1,
+        hostname="node-beta",
+        pid=5002,
+    )
+    id_1 = mgr_1.start()
+    id_2 = mgr_2.start()
+    wids.extend([id_1, id_2])
+    assert id_1 != id_2
+
+    try:
+        # Scenario 2: Idle worker periodically refreshes its heartbeat independently
+        hb_before = get_worker(m11_3_session_factory, settings=fast_settings, worker_id=id_1)
+        assert hb_before.heartbeat.status == "IDLE"
+        assert hb_before.liveness_status == "ALIVE"
+        time.sleep(0.28)
+        hb_after_idle = get_worker(m11_3_session_factory, settings=fast_settings, worker_id=id_1)
+        assert hb_after_idle.heartbeat.last_heartbeat_at > hb_before.heartbeat.last_heartbeat_at
+        assert hb_after_idle.liveness_status == "ALIVE"
+
+        # Scenario 3 & 8: Long-running task (> stale_seconds=1s) keeps refreshing heartbeat
+        # and is classified LONG_RUNNING + HEALTHY (NOT STALE/dead)!
+        observed_during_task: list[tuple[str, str]] = []
+
+        def _long_running_work() -> int:
+            time.sleep(1.25)
+            snap = get_worker(m11_3_session_factory, settings=fast_settings, worker_id=id_1)
+            observed_during_task.append((snap.liveness_status, snap.execution_health))
+            return 4
+
+        result = mgr_1.run_task(
+            "long_sync_job", _long_running_work, processed_count_extractor=lambda n: n
+        )
+        assert result == 4
+        assert observed_during_task == [("LONG_RUNNING", "HEALTHY")]
+
+        after_task = get_worker(m11_3_session_factory, settings=fast_settings, worker_id=id_1)
+        assert after_task.heartbeat.status == "IDLE"
+        assert after_task.heartbeat.last_processed_count == 4
+        assert after_task.liveness_status == "ALIVE"
+        assert after_task.execution_health == "HEALTHY"
+
+        # Scenario 7: Task failure does NOT mark worker process STOPPED (remains ALIVE)
+        with pytest.raises(RuntimeError, match="transient task failure"):
+            mgr_1.run_task(
+                "failing_job", lambda: (_ for _ in ()).throw(RuntimeError("transient task failure"))
+            )
+        after_fail = get_worker(m11_3_session_factory, settings=fast_settings, worker_id=id_1)
+        assert after_fail.heartbeat.status == "DEGRADED"
+        assert after_fail.heartbeat.status != "STOPPED"
+        assert after_fail.liveness_status == "ALIVE"
+        assert after_fail.execution_health == "DEGRADED"
+        assert after_fail.heartbeat.consecutive_failures == 1
+
+        # Scenario 4: Graceful shutdown records STOPPED state
+        mgr_1.stop()
+        stopped_ev = get_worker(m11_3_session_factory, settings=fast_settings, worker_id=id_1)
+        assert stopped_ev.heartbeat.status == "STOPPED"
+        assert stopped_ev.liveness_status == "STOPPED"
+
+        # Scenario 5: Unexpected crash (no stop call) -> eventually becomes STALE / UNHEALTHY
+        mgr_2.simulate_crash()
+        crashed_ev = get_worker(
+            m11_3_session_factory,
+            settings=fast_settings,
+            worker_id=id_2,
+            now=datetime.now(UTC) + timedelta(seconds=5),
+        )
+        assert crashed_ev.heartbeat.status == "IDLE"
+        assert crashed_ev.liveness_status == "STALE"
+        assert crashed_ev.execution_health == "UNHEALTHY"
+    finally:
+        mgr_1.simulate_crash()
+        mgr_2.simulate_crash()

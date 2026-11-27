@@ -100,10 +100,16 @@ def _run_bounded(
             _HEALTH_PROBE_SEMAPHORE.release()
 
     started = time.monotonic()
-    future = _HEALTH_PROBE_EXECUTOR.submit(_wrapped)
+    try:
+        future = _HEALTH_PROBE_EXECUTOR.submit(_wrapped)
+    except Exception:
+        _HEALTH_PROBE_SEMAPHORE.release()
+        raise
     try:
         return future.result(timeout=timeout_seconds)
     except FuturesTimeoutError:
+        # Intentionally do NOT release `_HEALTH_PROBE_SEMAPHORE` here: the permit stays held
+        # until `_wrapped()` actually finishes, preventing unbounded queue/thread growth.
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
         logger.warning("Health check timed out for component=%s after %.1fms", name, elapsed_ms)
         return ComponentHealth(
@@ -142,7 +148,12 @@ def probe_postgresql(settings: Settings, *, engine: Engine | None = None) -> Com
             connect_args={"connect_timeout": int(max(1, settings.healthcheck_timeout_seconds))},
         )
         try:
-            with active_engine.connect() as conn:
+            stmt_timeout_ms = int(max(500, settings.healthcheck_timeout_seconds * 1000))
+            with active_engine.connect() as conn, conn.begin():
+                conn.execute(
+                    text("SELECT set_config('statement_timeout', :ms, true)"),
+                    {"ms": str(stmt_timeout_ms)},
+                )
                 conn.execute(text("SELECT 1"))
             latency_ms = round((time.monotonic() - started) * 1000.0, 2)
             now = datetime.now(UTC)

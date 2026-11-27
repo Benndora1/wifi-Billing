@@ -125,6 +125,26 @@ def mark_worker_stopped(
     )
 
 
+def refresh_worker_heartbeat_tick(
+    session_factory: sessionmaker[Session],
+    *,
+    worker_id: UUID,
+    now: datetime | None = None,
+) -> WorkerHeartbeat | None:
+    """Refresh only `last_heartbeat_at` without clobbering active status or current task."""
+    eff_now = now or datetime.now(UTC)
+    with session_factory() as session, session.begin():
+        hb = session.scalar(
+            select(WorkerHeartbeat).where(WorkerHeartbeat.id == worker_id).with_for_update()
+        )
+        if hb is None or hb.status == "STOPPED":
+            return hb
+        hb.last_heartbeat_at = eff_now
+        session.flush()
+        session.refresh(hb)
+        return hb
+
+
 def evaluate_worker_health(
     hb: WorkerHeartbeat,
     *,

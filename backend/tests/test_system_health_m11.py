@@ -245,21 +245,35 @@ def test_m11_2_dependency_timeout_pool_exhaustion_and_error_sanitization() -> No
     base = get_settings()
 
     # 1. Dependency timeout: slow check is bounded by timeout_seconds and does not hang
-    def _hung_probe() -> health_service.ComponentHealth:
-        time.sleep(2.0)
-        return health_service.ComponentHealth(
-            name="redis",
-            status="HEALTHY",
-            latency_ms=2000.0,
-            last_successful_check=datetime.now(UTC),
-        )
+    import threading
 
-    started = time.monotonic()
-    timed_out = health_service._run_bounded(_hung_probe, timeout_seconds=0.15, name="redis")
-    elapsed = time.monotonic() - started
-    assert elapsed < 1.0
-    assert timed_out.status == "UNAVAILABLE"
-    assert timed_out.error == "redis check timed out."
+    unblock_hung = threading.Event()
+    hung_done = threading.Event()
+
+    def _hung_probe() -> health_service.ComponentHealth:
+        try:
+            unblock_hung.wait(timeout=2.0)
+            return health_service.ComponentHealth(
+                name="redis",
+                status="HEALTHY",
+                latency_ms=2000.0,
+                last_successful_check=datetime.now(UTC),
+            )
+        finally:
+            hung_done.set()
+
+    try:
+        started = time.monotonic()
+        timed_out = health_service._run_bounded(_hung_probe, timeout_seconds=0.15, name="redis")
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+        assert timed_out.status == "UNAVAILABLE"
+        assert timed_out.error == "redis check timed out."
+    finally:
+        unblock_hung.set()
+        assert hung_done.wait(timeout=2.0)
+        # Allow _wrapped's finally block to release the semaphore permit before next test
+        time.sleep(0.05)
 
     # 2. Connection pool exhaustion: small QueuePool(1, max_overflow=0) with 1 checked-out conn
     tiny_engine = create_db_engine(base.database_url, pool_size=1, max_overflow=0)
@@ -295,3 +309,68 @@ def test_m11_2_dependency_timeout_pool_exhaustion_and_error_sanitization() -> No
     assert "MY_REDIS_SECRET" not in sanitized_str
     assert "192.168.1.50" not in sanitized_str
     assert "[REDACTED_URI]" in sanitized_str
+
+
+def test_m11_2_bounded_probe_executor_retains_permits_until_underlying_futures_complete() -> None:
+    """Prove timed-out probes keep semaphore permits until completion & bound submission queue."""
+    import threading
+
+    release_event = threading.Event()
+    entered_lock = threading.Lock()
+    entered_count = 0
+    all_four_entered = threading.Event()
+
+    def _blocking_probe() -> health_service.ComponentHealth:
+        nonlocal entered_count
+        with entered_lock:
+            entered_count += 1
+            if entered_count == health_service._MAX_CONCURRENT_PROBES:
+                all_four_entered.set()
+        release_event.wait(timeout=5.0)
+        return health_service.ComponentHealth(
+            name="redis",
+            status="HEALTHY",
+            latency_ms=10.0,
+            last_successful_check=datetime.now(UTC),
+        )
+
+    try:
+        # Fire 4 probes that time out at 0.08s while underlying futures remain blocked
+        for _ in range(health_service._MAX_CONCURRENT_PROBES):
+            res = health_service._run_bounded(_blocking_probe, timeout_seconds=0.08, name="redis")
+            assert res.status == "UNAVAILABLE"
+            assert res.error == "redis check timed out."
+
+        assert all_four_entered.wait(timeout=2.0)
+
+        # 5th probe MUST be immediately rejected (permit NOT prematurely released on timeout!)
+        fifth_started = time.monotonic()
+        fifth = health_service._run_bounded(_blocking_probe, timeout_seconds=0.5, name="redis")
+        fifth_elapsed = time.monotonic() - fifth_started
+        assert fifth.status == "UNAVAILABLE"
+        assert fifth.error == "redis probe skipped (probe pool saturated)."
+        assert fifth_elapsed < 0.1
+        assert entered_count == health_service._MAX_CONCURRENT_PROBES
+    finally:
+        release_event.set()
+
+    # Wait briefly for the 4 underlying futures to finish and release their permits
+    deadline = time.monotonic() + 2.0
+    recovered: health_service.ComponentHealth | None = None
+    while time.monotonic() < deadline:
+        candidate = health_service._run_bounded(
+            lambda: health_service.ComponentHealth(
+                name="redis",
+                status="HEALTHY",
+                latency_ms=1.0,
+                last_successful_check=datetime.now(UTC),
+            ),
+            timeout_seconds=1.0,
+            name="redis",
+        )
+        if candidate.status == "HEALTHY":
+            recovered = candidate
+            break
+        time.sleep(0.05)
+
+    assert recovered is not None and recovered.status == "HEALTHY"
