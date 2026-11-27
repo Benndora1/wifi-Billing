@@ -12,14 +12,15 @@ Architecture guarantees:
 - Never mutates source financial records, never auto-allocates, auto-refunds, or requeues jobs.
 """
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -43,8 +44,13 @@ from app.modules.subscriptions.models import (
     SubscriptionAllocation,
 )
 
+logger = logging.getLogger(__name__)
 ALL_RULE_GROUPS: tuple[str, ...] = ("payments", "refunds", "subscriptions", "provisioning")
 ZERO = Decimal("0.00")
+
+
+class RunLeaseLostError(RuntimeError):
+    """Raised when a reconciliation worker loses RUNNING lease ownership of its run."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,15 +83,50 @@ def _q(val: Decimal | None) -> Decimal:
     return (val or ZERO).quantize(Decimal("0.01"))
 
 
+def _refresh_run_lease_in_tx(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    run_id: UUID,
+    lease_token: UUID,
+) -> None:
+    """Atomically verify RUNNING + lease_token ownership and refresh last_progress_at.
+
+    Raises RunLeaseLostError if the run was marked FAILED (stale recovery) or otherwise
+    lost ownership, preventing a zombie task from continuing to write findings.
+    """
+    result = session.execute(
+        update(ReconciliationRun)
+        .where(
+            ReconciliationRun.tenant_id == tenant_id,
+            ReconciliationRun.id == run_id,
+            ReconciliationRun.status == "RUNNING",
+            ReconciliationRun.lease_token == lease_token,
+        )
+        .values(last_progress_at=datetime.now(UTC))
+    )
+    if result.rowcount != 1:
+        raise RunLeaseLostError(
+            f"Reconciliation run {run_id} lost RUNNING lease ownership; aborting batch."
+        )
+
+
 def _upsert_findings_in_tx(
     session: Session,
     *,
     tenant_id: UUID,
     run_id: UUID,
+    lease_token: UUID,
     drafts: list[FindingDraft],
     now: datetime,
 ) -> tuple[int, int, int]:
-    """Idempotently persist findings by `(tenant_id, dedup_key)` without duplicates."""
+    """Verify run lease ownership, refresh progress, and idempotently persist findings."""
+    _refresh_run_lease_in_tx(
+        session,
+        tenant_id=tenant_id,
+        run_id=run_id,
+        lease_token=lease_token,
+    )
     if not drafts:
         return 0, 0, 0
 
@@ -163,6 +204,7 @@ def _evaluate_payment_rules(
     *,
     tenant_ctx: VerifiedTenantContext,
     run_id: UUID,
+    lease_token: UUID,
     batch_size: int,
     settings: Settings,
     now: datetime,
@@ -223,7 +265,12 @@ def _evaluate_payment_rules(
                         )
                     )
             c, u, r = _upsert_findings_in_tx(
-                session, tenant_id=tenant_ctx.tenant_id, run_id=run_id, drafts=drafts, now=now
+                session,
+                tenant_id=tenant_ctx.tenant_id,
+                run_id=run_id,
+                lease_token=lease_token,
+                drafts=drafts,
+                now=now,
             )
             stats.findings_created += c
             stats.findings_updated += u
@@ -536,7 +583,12 @@ def _evaluate_payment_rules(
                     )
 
             c, u, r = _upsert_findings_in_tx(
-                session, tenant_id=tenant_ctx.tenant_id, run_id=run_id, drafts=drafts, now=now
+                session,
+                tenant_id=tenant_ctx.tenant_id,
+                run_id=run_id,
+                lease_token=lease_token,
+                drafts=drafts,
+                now=now,
             )
             stats.findings_created += c
             stats.findings_updated += u
@@ -555,6 +607,7 @@ def _evaluate_refund_rules(
     *,
     tenant_ctx: VerifiedTenantContext,
     run_id: UUID,
+    lease_token: UUID,
     batch_size: int,
     settings: Settings,
     now: datetime,
@@ -690,7 +743,12 @@ def _evaluate_refund_rules(
                     )
 
             c, u, r = _upsert_findings_in_tx(
-                session, tenant_id=tenant_ctx.tenant_id, run_id=run_id, drafts=drafts, now=now
+                session,
+                tenant_id=tenant_ctx.tenant_id,
+                run_id=run_id,
+                lease_token=lease_token,
+                drafts=drafts,
+                now=now,
             )
             stats.findings_created += c
             stats.findings_updated += u
@@ -766,7 +824,12 @@ def _evaluate_refund_rules(
                     )
 
             c, u, r = _upsert_findings_in_tx(
-                session, tenant_id=tenant_ctx.tenant_id, run_id=run_id, drafts=drafts, now=now
+                session,
+                tenant_id=tenant_ctx.tenant_id,
+                run_id=run_id,
+                lease_token=lease_token,
+                drafts=drafts,
+                now=now,
             )
             stats.findings_created += c
             stats.findings_updated += u
@@ -785,6 +848,7 @@ def _evaluate_subscription_rules(
     *,
     tenant_ctx: VerifiedTenantContext,
     run_id: UUID,
+    lease_token: UUID,
     batch_size: int,
     settings: Settings,
     now: datetime,
@@ -1128,7 +1192,12 @@ def _evaluate_subscription_rules(
                     )
 
             c, u, r = _upsert_findings_in_tx(
-                session, tenant_id=tenant_ctx.tenant_id, run_id=run_id, drafts=drafts, now=now
+                session,
+                tenant_id=tenant_ctx.tenant_id,
+                run_id=run_id,
+                lease_token=lease_token,
+                drafts=drafts,
+                now=now,
             )
             stats.findings_created += c
             stats.findings_updated += u
@@ -1170,7 +1239,12 @@ def _evaluate_subscription_rules(
                 )
             )
         c, u, r = _upsert_findings_in_tx(
-            session, tenant_id=tenant_ctx.tenant_id, run_id=run_id, drafts=drafts, now=now
+            session,
+            tenant_id=tenant_ctx.tenant_id,
+            run_id=run_id,
+            lease_token=lease_token,
+            drafts=drafts,
+            now=now,
         )
         stats.findings_created += c
         stats.findings_updated += u
@@ -1187,6 +1261,7 @@ def _evaluate_provisioning_rules(
     *,
     tenant_ctx: VerifiedTenantContext,
     run_id: UUID,
+    lease_token: UUID,
     batch_size: int,
     settings: Settings,
     now: datetime,
@@ -1276,7 +1351,12 @@ def _evaluate_provisioning_rules(
                     )
 
             c, u, r = _upsert_findings_in_tx(
-                session, tenant_id=tenant_ctx.tenant_id, run_id=run_id, drafts=drafts, now=now
+                session,
+                tenant_id=tenant_ctx.tenant_id,
+                run_id=run_id,
+                lease_token=lease_token,
+                drafts=drafts,
+                now=now,
             )
             stats.findings_created += c
             stats.findings_updated += u
@@ -1369,7 +1449,12 @@ def _evaluate_provisioning_rules(
                         )
 
             c, u, r = _upsert_findings_in_tx(
-                session, tenant_id=tenant_ctx.tenant_id, run_id=run_id, drafts=drafts, now=now
+                session,
+                tenant_id=tenant_ctx.tenant_id,
+                run_id=run_id,
+                lease_token=lease_token,
+                drafts=drafts,
+                now=now,
             )
             stats.findings_created += c
             stats.findings_updated += u
@@ -1432,7 +1517,12 @@ def _evaluate_provisioning_rules(
                         )
                     )
             c, u, r = _upsert_findings_in_tx(
-                session, tenant_id=tenant_ctx.tenant_id, run_id=run_id, drafts=drafts, now=now
+                session,
+                tenant_id=tenant_ctx.tenant_id,
+                run_id=run_id,
+                lease_token=lease_token,
+                drafts=drafts,
+                now=now,
             )
             stats.findings_created += c
             stats.findings_updated += u
@@ -1477,9 +1567,11 @@ def run_tenant_reconciliation(
         if g not in _RULE_EVALUATORS:
             raise AuthError(f"Unknown reconciliation rule group: {g}", status_code=422)
 
-    # Transaction 0: Detect any stale orphaned RUNNING run (e.g., from a crashed worker),
-    # then create a new RUNNING run record (partial unique index prevents active overlap).
+    # Transaction 0: Detect any genuinely abandoned RUNNING run (last_progress_at older than
+    # stale_run_timeout_seconds), then create a new RUNNING run with a unique lease_token.
+    # Legitimately slow but active runs refresh last_progress_at on every batch and are NOT stale.
     stale_cutoff = eff_now - timedelta(seconds=max(1, stale_run_timeout_seconds))
+    lease_token = uuid4()
     try:
         with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
             stale_runs = session.scalars(
@@ -1487,7 +1579,7 @@ def run_tenant_reconciliation(
                 .where(
                     ReconciliationRun.tenant_id == tenant_ctx.tenant_id,
                     ReconciliationRun.status == "RUNNING",
-                    ReconciliationRun.started_at < stale_cutoff,
+                    ReconciliationRun.last_progress_at < stale_cutoff,
                 )
                 .with_for_update()
             ).all()
@@ -1495,8 +1587,8 @@ def run_tenant_reconciliation(
                 stale.status = "FAILED"
                 stale.finished_at = eff_now
                 stale.error_summary = (
-                    "Previous reconciliation run exceeded stale running threshold "
-                    "(worker crashed or terminated)."
+                    "Previous reconciliation run exceeded stale progress threshold "
+                    "(no batch progress recorded; worker crashed or terminated)."
                 )
             if stale_runs:
                 session.flush()
@@ -1510,6 +1602,8 @@ def run_tenant_reconciliation(
                 ),
                 batch_size=bounded_batch,
                 started_at=eff_now,
+                last_progress_at=eff_now,
+                lease_token=lease_token,
                 rules_evaluated_json=[],
                 rules_failed_json=[],
             )
@@ -1526,6 +1620,7 @@ def run_tenant_reconciliation(
     total_created = 0
     total_updated = 0
     total_reopened = 0
+    lease_lost = False
 
     try:
         for group_name in selected_groups:
@@ -1535,6 +1630,7 @@ def run_tenant_reconciliation(
                     session_factory,
                     tenant_ctx=tenant_ctx,
                     run_id=run_id,
+                    lease_token=lease_token,
                     batch_size=bounded_batch,
                     settings=settings,
                     now=eff_now,
@@ -1544,6 +1640,14 @@ def run_tenant_reconciliation(
                 total_created += g_stats.findings_created
                 total_updated += g_stats.findings_updated
                 total_reopened += g_stats.findings_reopened
+            except RunLeaseLostError:
+                lease_lost = True
+                logger.warning(
+                    "Reconciliation run %s for tenant %s lost lease ownership; stopping.",
+                    run_id,
+                    tenant_ctx.tenant_id,
+                )
+                break
             except Exception as exc:
                 failed.append(group_name)
                 error_messages.append(f"{group_name}: {type(exc).__name__}")
@@ -1559,12 +1663,23 @@ def run_tenant_reconciliation(
         summary_err = "; ".join(error_messages)[:500] if error_messages else None
 
         with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
-            persisted_run = session.scalar(
-                select(ReconciliationRun).where(ReconciliationRun.id == run_id).with_for_update()
-            )
+            persisted_run = None
+            if not lease_lost:
+                # Fenced finalization: ONLY transition if this execution STILL owns RUNNING + lease.
+                persisted_run = session.scalar(
+                    select(ReconciliationRun)
+                    .where(
+                        ReconciliationRun.tenant_id == tenant_ctx.tenant_id,
+                        ReconciliationRun.id == run_id,
+                        ReconciliationRun.status == "RUNNING",
+                        ReconciliationRun.lease_token == lease_token,
+                    )
+                    .with_for_update()
+                )
             if persisted_run is not None:
                 persisted_run.status = final_status
                 persisted_run.finished_at = finished_at
+                persisted_run.last_progress_at = finished_at
                 persisted_run.rules_evaluated_json = evaluated
                 persisted_run.rules_failed_json = failed
                 persisted_run.records_inspected = total_inspected
@@ -1597,6 +1712,23 @@ def run_tenant_reconciliation(
                 session.flush()
                 session.refresh(persisted_run)
                 result_run = persisted_run
+            else:
+                # Lease was lost (e.g., marked FAILED by stale recovery); NEVER overwrite status!
+                logger.warning(
+                    "Skipping finalization for reconciliation run %s: lease ownership lost.",
+                    run_id,
+                )
+                existing_run = session.scalar(
+                    select(ReconciliationRun).where(
+                        ReconciliationRun.tenant_id == tenant_ctx.tenant_id,
+                        ReconciliationRun.id == run_id,
+                    )
+                )
+                if existing_run is None:
+                    raise AuthError(
+                        "Reconciliation run disappeared during execution.", status_code=500
+                    )
+                result_run = existing_run
 
     return result_run
 

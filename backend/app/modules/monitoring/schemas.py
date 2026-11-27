@@ -105,6 +105,7 @@ class ReconciliationRunResponse(BaseModel):
     triggered_by_user_id: UUID | None
     batch_size: int
     started_at: datetime
+    last_progress_at: datetime
     finished_at: datetime | None
     rules_evaluated_json: list[str]
     rules_failed_json: list[str]

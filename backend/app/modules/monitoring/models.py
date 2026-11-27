@@ -104,6 +104,12 @@ class ReconciliationRun(UUIDPrimaryKeyMixin, Base):
             postgresql_where=text("status = 'RUNNING'"),
         ),
         Index("ix_reconciliation_runs_tenant_started", "tenant_id", "started_at"),
+        Index(
+            "ix_reconciliation_runs_tenant_status_progress",
+            "tenant_id",
+            "status",
+            "last_progress_at",
+        ),
         CheckConstraint(
             "status IN ('RUNNING', 'COMPLETED', 'PARTIAL_FAILURE', 'FAILED')",
             name="rr_status_valid",
@@ -134,6 +140,10 @@ class ReconciliationRun(UUIDPrimaryKeyMixin, Base):
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    last_progress_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    lease_token: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     rules_evaluated_json: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=list, server_default="[]"

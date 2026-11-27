@@ -1018,6 +1018,7 @@ def test_m11_4_celery_task_e2e_tenant_isolation_failure_and_consistency(
 
     # 7. Orphaned stale RUNNING run (simulated crashed worker) is detected & marked FAILED
     stale_run_id = uuid4()
+    stale_ts = datetime.now(UTC) - timedelta(hours=2)
     with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
         session.add(
             ReconciliationRun(
@@ -1026,7 +1027,9 @@ def test_m11_4_celery_task_e2e_tenant_isolation_failure_and_consistency(
                 status="RUNNING",
                 trigger_source="CELERY_SCHEDULED",
                 batch_size=50,
-                started_at=datetime.now(UTC) - timedelta(hours=2),
+                started_at=stale_ts,
+                last_progress_at=stale_ts,
+                lease_token=uuid4(),
             )
         )
     res_recover = celery_mod.reconcile_tenant_task.apply(
@@ -1059,3 +1062,158 @@ def test_m11_4_celery_task_e2e_tenant_isolation_failure_and_consistency(
         runs_after = session.scalars(select(ReconciliationRun)).all()
         assert len(runs_after) == runs_before
         assert all(r.status != "RUNNING" for r in runs_after)
+
+
+def test_m11_4_stale_run_progress_lease_fencing_and_race_protection(
+    m11_4_session_factory: sessionmaker[Session],
+    m11_4_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify progress-based stale detection, lease fencing, and zombie-task race protection."""
+    settings = m11_4_env["settings"]
+    tenant_a_id = m11_4_env["tenant_a_id"]
+    gw_id = m11_4_env["gw_id"]
+    cust_id = m11_4_env["cust_id"]
+    snap_id = m11_4_env["snap_id"]
+    ctx_a = m11_4_env["ctx_a"]
+    assert isinstance(settings, Settings) and isinstance(ctx_a, VerifiedTenantContext)
+    assert isinstance(tenant_a_id, UUID) and isinstance(gw_id, UUID)
+    assert isinstance(cust_id, UUID) and isinstance(snap_id, UUID)
+
+    now = datetime.now(UTC)
+
+    # 1. Slow but ACTIVE run (started 2h ago, last_progress_at 5s ago) MUST NOT be marked FAILED!
+    slow_active_id = uuid4()
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        session.add(
+            ReconciliationRun(
+                id=slow_active_id,
+                tenant_id=tenant_a_id,
+                status="RUNNING",
+                trigger_source="CELERY_SCHEDULED",
+                batch_size=50,
+                started_at=now - timedelta(hours=2),
+                last_progress_at=now - timedelta(seconds=5),
+                lease_token=uuid4(),
+            )
+        )
+
+    with pytest.raises(ConflictError):
+        run_tenant_reconciliation(
+            m11_4_session_factory,
+            tenant_ctx=ctx_a,
+            settings=settings,
+            stale_run_timeout_seconds=60,
+        )
+
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        still_running = session.scalar(
+            select(ReconciliationRun).where(ReconciliationRun.id == slow_active_id)
+        )
+        assert still_running is not None
+        assert still_running.status == "RUNNING"
+
+    # 2. Genuinely abandoned run (last_progress_at > timeout) IS recovered to FAILED & unblocks
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        session.execute(
+            text(
+                "UPDATE public.reconciliation_runs SET last_progress_at = :ts WHERE id = :rid"
+            ),
+            {"ts": now - timedelta(hours=2), "rid": slow_active_id},
+        )
+
+    recovered_run = run_tenant_reconciliation(
+        m11_4_session_factory,
+        tenant_ctx=ctx_a,
+        settings=settings,
+        stale_run_timeout_seconds=60,
+    )
+    assert recovered_run.status == "COMPLETED"
+    assert recovered_run.last_progress_at >= recovered_run.started_at
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        abandoned = session.scalar(
+            select(ReconciliationRun).where(ReconciliationRun.id == slow_active_id)
+        )
+        assert abandoned is not None
+        assert abandoned.status == "FAILED"
+        assert abandoned.finished_at is not None
+
+    # 3. Zombie task loses lease mid-run: MUST NOT write findings & MUST NOT overwrite FAILED!
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        intent = _make_intent(tenant_a_id, gw_id, cust_id, snap_id, tag="zombie")
+        session.add(intent)
+        session.flush()
+        session.add(
+            Payment(
+                tenant_id=tenant_a_id,
+                payment_intent_id=intent.id,
+                gateway_account_id=gw_id,
+                customer_id=cust_id,
+                provider_code="MPESA_DARAJA",
+                provider_transaction_ref=f"ws_zombie_{uuid4().hex[:6]}",
+                amount=Decimal("100.00"),
+                currency_code="KES",
+                settlement_status="CONFIRMED",
+            )
+        )
+
+    real_pay_eval = recon_mod._RULE_EVALUATORS["payments"]
+    zombie_run_ids: list[UUID] = []
+
+    def _zombie_pay_eval(*args: object, **kwargs: object) -> object:
+        rid = kwargs["run_id"]
+        assert isinstance(rid, UUID)
+        zombie_run_ids.append(rid)
+        # Simulate another worker marking this run FAILED as stale right before batch writes
+        with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as s:
+            row = s.scalar(select(ReconciliationRun).where(ReconciliationRun.id == rid))
+            assert row is not None
+            row.status = "FAILED"
+            row.finished_at = datetime.now(UTC)
+            row.error_summary = "Recovered as stale externally"
+        return real_pay_eval(*args, **kwargs)
+
+    monkeypatch.setitem(recon_mod._RULE_EVALUATORS, "payments", _zombie_pay_eval)
+    zombie_result = run_tenant_reconciliation(
+        m11_4_session_factory,
+        tenant_ctx=ctx_a,
+        settings=settings,
+    )
+    monkeypatch.undo()
+
+    assert zombie_result.status == "FAILED"
+    assert zombie_result.error_summary == "Recovered as stale externally"
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        # Zero findings written after lease loss!
+        zombie_findings = session.scalars(
+            select(ReconciliationFinding).where(
+                ReconciliationFinding.last_run_id == zombie_run_ids[0]
+            )
+        ).all()
+        assert zombie_findings == []
+
+    # 4. Lease lost right before finalization: fenced finalization preserves FAILED
+    real_prov_eval = recon_mod._RULE_EVALUATORS["provisioning"]
+
+    def _post_batch_stolen_eval(*args: object, **kwargs: object) -> object:
+        res = real_prov_eval(*args, **kwargs)
+        rid = kwargs["run_id"]
+        assert isinstance(rid, UUID)
+        with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as s:
+            row = s.scalar(select(ReconciliationRun).where(ReconciliationRun.id == rid))
+            assert row is not None
+            row.status = "FAILED"
+            row.finished_at = datetime.now(UTC)
+            row.error_summary = "Marked FAILED right before finalization"
+        return res
+
+    monkeypatch.setitem(recon_mod._RULE_EVALUATORS, "provisioning", _post_batch_stolen_eval)
+    post_res = run_tenant_reconciliation(
+        m11_4_session_factory,
+        tenant_ctx=ctx_a,
+        settings=settings,
+        rule_groups=("provisioning",),
+    )
+    monkeypatch.undo()
+    assert post_res.status == "FAILED"
+    assert post_res.error_summary == "Marked FAILED right before finalization"
