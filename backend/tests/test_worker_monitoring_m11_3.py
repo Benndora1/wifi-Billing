@@ -580,3 +580,175 @@ def test_m11_3_process_level_worker_lifecycle_all_8_scenarios(
     finally:
         mgr_1.simulate_crash()
         mgr_2.simulate_crash()
+
+
+def test_m11_3_celery_app_lifecycle_hooks_db_resilience_and_multi_process(
+    m11_3_session_factory: sessionmaker[Session],
+    m11_3_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Celery startup hooks, idempotent registration, DB resilience, and multi-process."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import time
+
+    from celery import signals  # type: ignore[import-untyped]
+
+    import app.modules.monitoring.worker_lifecycle as wl_mod
+    import workers.celery_app as celery_module
+    from app.modules.monitoring.worker_lifecycle import (
+        attach_celery_lifecycle_hooks,
+        detach_celery_lifecycle_hooks,
+    )
+    from app.modules.monitoring.worker_service import get_worker
+
+    settings = m11_3_env["settings"]
+    wids = m11_3_env["created_worker_ids"]
+    assert isinstance(settings, Settings) and isinstance(wids, list)
+
+    # 1 & 2. Celery app initializes and registers lifecycle hooks once per worker process
+    uid = celery_module.LIFECYCLE_DISPATCH_UID
+    ready_count_before = len(signals.worker_ready.receivers)
+    shutdown_count_before = len(signals.worker_shutdown.receivers)
+    assert ready_count_before >= 1
+    assert shutdown_count_before >= 1
+
+    # Re-attaching with the same dispatch_uid in the same process is idempotent (no duplicate hooks)
+    duplicate_mgr = attach_celery_lifecycle_hooks(
+        m11_3_session_factory,
+        worker_name=celery_module.DEFAULT_WORKER_NAME,
+        worker_type=celery_module.DEFAULT_WORKER_TYPE,
+        dispatch_uid=uid,
+    )
+    assert duplicate_mgr is celery_module.worker_lifecycle_manager
+    assert len(signals.worker_ready.receivers) == ready_count_before
+    assert len(signals.worker_shutdown.receivers) == shutdown_count_before
+
+    # 3 & 4. worker_ready starts the manager; worker_shutdown stops it and records STOPPED
+    try:
+        signals.worker_ready.send(sender="test-celery-worker")
+        assert celery_module.worker_lifecycle_manager.is_running is True
+        celery_wid = celery_module.worker_lifecycle_manager.worker_id
+        wids.append(celery_wid)
+
+        ev_ready = get_worker(m11_3_session_factory, settings=settings, worker_id=celery_wid)
+        assert ev_ready.heartbeat.status == "IDLE"
+        assert ev_ready.heartbeat.pid == os.getpid()
+        assert ev_ready.liveness_status == "ALIVE"
+
+        signals.worker_shutdown.send(sender="test-celery-worker")
+        assert celery_module.worker_lifecycle_manager.is_running is False
+        ev_stopped = get_worker(m11_3_session_factory, settings=settings, worker_id=celery_wid)
+        assert ev_stopped.heartbeat.status == "STOPPED"
+        assert ev_stopped.liveness_status == "STOPPED"
+    finally:
+        celery_module.worker_lifecycle_manager.simulate_crash()
+
+    # 5. Transient DB failures during periodic heartbeat ticks must NOT permanently kill the thread
+    resilience_uid = f"wiflow.test.resilience.{uuid4().hex[:8]}"
+    resilience_mgr = attach_celery_lifecycle_hooks(
+        m11_3_session_factory,
+        worker_name="resilience-worker",
+        worker_type="GENERAL",
+        heartbeat_interval_seconds=0.06,
+        dispatch_uid=resilience_uid,
+    )
+    real_refresh = wl_mod.refresh_worker_heartbeat_tick
+    failure_budget = {"remaining": 3, "errors_seen": 0, "successes_after": 0}
+
+    def _flaky_refresh(
+        sf: sessionmaker[Session],
+        *,
+        worker_id: UUID,
+        now: datetime | None = None,
+    ) -> object:
+        if worker_id == resilience_mgr.worker_id and failure_budget["remaining"] > 0:
+            failure_budget["remaining"] -= 1
+            failure_budget["errors_seen"] += 1
+            raise RuntimeError("Simulated transient PostgreSQL outage")
+        res = real_refresh(sf, worker_id=worker_id, now=now)
+        if worker_id == resilience_mgr.worker_id:
+            failure_budget["successes_after"] += 1
+        return res
+
+    try:
+        monkeypatch.setattr(wl_mod, "refresh_worker_heartbeat_tick", _flaky_refresh)
+        resilience_wid = resilience_mgr.start()
+        wids.append(resilience_wid)
+        initial_hb = get_worker(
+            m11_3_session_factory, settings=settings, worker_id=resilience_wid
+        ).heartbeat.last_heartbeat_at
+
+        # Wait long enough for 3 failed ticks + subsequent recovery ticks
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and failure_budget["successes_after"] < 2:
+            time.sleep(0.05)
+
+        assert failure_budget["errors_seen"] == 3
+        assert failure_budget["successes_after"] >= 2
+        assert resilience_mgr.is_running is True
+
+        recovered_hb = get_worker(
+            m11_3_session_factory, settings=settings, worker_id=resilience_wid
+        ).heartbeat.last_heartbeat_at
+        assert recovered_hb > initial_hb
+
+        resilience_mgr.stop()
+        assert resilience_mgr.is_running is False
+    finally:
+        detach_celery_lifecycle_hooks(resilience_uid)
+
+    # 6. Separate OS worker processes receive independent heartbeat managers, PIDs, and UUIDs
+    child_script = (
+        "import json, os; "
+        "from celery import signals; "
+        "import workers.celery_app as ca; "
+        "signals.worker_ready.send(sender='child-worker'); "
+        "wid = str(ca.worker_lifecycle_manager.worker_id); "
+        "running = ca.worker_lifecycle_manager.is_running; "
+        "signals.worker_shutdown.send(sender='child-worker'); "
+        "stopped = not ca.worker_lifecycle_manager.is_running; "
+        "print(json.dumps({'pid': os.getpid(), 'worker_id': wid, "
+        "'running': running, 'stopped': stopped}))"
+    )
+    env = os.environ.copy()
+    env["WIFLOW_WORKER_HEARTBEAT_INTERVAL_SECONDS"] = "0.2"
+    backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    proc_1 = subprocess.run(
+        [sys.executable, "-c", child_script],
+        cwd=backend_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=20,
+    )
+    proc_2 = subprocess.run(
+        [sys.executable, "-c", child_script],
+        cwd=backend_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=20,
+    )
+    out_1 = json.loads(proc_1.stdout.strip().splitlines()[-1])
+    out_2 = json.loads(proc_2.stdout.strip().splitlines()[-1])
+
+    wid_1 = UUID(out_1["worker_id"])
+    wid_2 = UUID(out_2["worker_id"])
+    wids.extend([wid_1, wid_2])
+
+    assert out_1["running"] is True and out_1["stopped"] is True
+    assert out_2["running"] is True and out_2["stopped"] is True
+    assert out_1["pid"] != out_2["pid"]
+    assert wid_1 != wid_2
+
+    ev_1 = get_worker(m11_3_session_factory, settings=settings, worker_id=wid_1)
+    ev_2 = get_worker(m11_3_session_factory, settings=settings, worker_id=wid_2)
+    assert ev_1.heartbeat.status == "STOPPED"
+    assert ev_2.heartbeat.status == "STOPPED"
+    assert ev_1.heartbeat.pid == out_1["pid"]
+    assert ev_2.heartbeat.pid == out_2["pid"]
