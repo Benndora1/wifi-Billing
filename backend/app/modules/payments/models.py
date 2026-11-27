@@ -255,6 +255,7 @@ class PaymentAllocation(UUIDPrimaryKeyMixin, Base):
 
     __tablename__ = "payment_allocations"
     __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="uq_payment_allocations_tenant_id_id"),
         ForeignKeyConstraint(
             ["tenant_id", "payment_id"],
             ["payments.tenant_id", "payments.id"],
@@ -378,6 +379,7 @@ class PaymentRefund(UUIDPrimaryKeyMixin, Base):
 
     __tablename__ = "payment_refunds"
     __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="uq_payment_refunds_tenant_id_id"),
         ForeignKeyConstraint(
             ["tenant_id", "payment_id"],
             ["payments.tenant_id", "payments.id"],

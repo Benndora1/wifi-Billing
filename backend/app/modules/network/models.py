@@ -132,7 +132,7 @@ class RouterCredential(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="fk_router_credentials_tenant_router",
         ),
         CheckConstraint(
-            "credential_type IN ('ROUTER_API', 'RADIUS_NAS_SECRET')",
+            "credential_type IN ('ROUTER_API', 'RADIUS_NAS_SECRET', 'RADIUS_COA_SECRET')",
             name="router_credential_type_valid",
         ),
         CheckConstraint(
@@ -220,6 +220,7 @@ class NetworkSession(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     __tablename__ = "network_sessions"
     __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="uq_network_sessions_tenant_id_id"),
         UniqueConstraint("tenant_id", "acct_unique_id", name="uq_network_sessions_tenant_acct"),
         ForeignKeyConstraint(
             ["tenant_id", "router_id"],

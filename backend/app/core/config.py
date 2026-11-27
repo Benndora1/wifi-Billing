@@ -51,6 +51,15 @@ class Settings(BaseSettings):
     credential_key_version: int = 1
     router_healthcheck_timeout_seconds: float = 5.0
 
+    # Milestone 10: CoA / Disconnect (UDP 3799) Security & Network Restrictions
+    coa_allowed_management_cidrs: str = ""
+    coa_timeout_seconds: float = 3.0
+    coa_require_allowlist: bool = True
+
+    @property
+    def coa_allowed_cidr_list(self) -> list[str]:
+        return [c.strip() for c in self.coa_allowed_management_cidrs.split(",") if c.strip()]
+
     @field_validator("api_v1_prefix")
     @classmethod
     def validate_prefix(cls, value: str) -> str:
