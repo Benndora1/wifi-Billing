@@ -8,6 +8,7 @@ Start beat scheduler:
 
 import os
 from typing import Any
+from uuid import UUID
 
 from celery import Celery  # type: ignore[import-untyped]
 from sqlalchemy import Engine
@@ -15,6 +16,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.db.session import create_db_engine, create_session_factory
+from app.db.tenant_context import VerifiedTenantContext
+from app.modules.monitoring.reconciliation_service import run_tenant_reconciliation
 from app.modules.monitoring.worker_lifecycle import (
     WorkerLifecycleManager,
     attach_celery_lifecycle_hooks,
@@ -116,3 +119,32 @@ outbox_dispatch_task = celery_app.task(
 subscription_sweep_task = celery_app.task(
     name="workers.celery_app.subscription_sweep_task",
 )(_subscription_sweep_task)
+
+
+def _reconcile_tenant_task(tenant_id: str, batch_size: int = 200) -> dict[str, Any]:
+    """Run tenant-scoped read-only reconciliation via existing Celery infrastructure."""
+    ctx = VerifiedTenantContext(
+        tenant_id=UUID(tenant_id),
+        user_id=UUID(int=0),
+        membership_id=UUID(int=0),
+    )
+    run = run_tenant_reconciliation(
+        _worker_session_factory,
+        tenant_ctx=ctx,
+        settings=_settings,
+        batch_size=batch_size,
+        trigger_source="CELERY_SCHEDULED",
+    )
+    return {
+        "run_id": str(run.id),
+        "status": run.status,
+        "records_inspected": run.records_inspected,
+        "findings_created": run.findings_created,
+        "findings_updated": run.findings_updated,
+        "findings_reopened": run.findings_reopened,
+    }
+
+
+reconcile_tenant_task = celery_app.task(
+    name="workers.celery_app.reconcile_tenant_task",
+)(_reconcile_tenant_task)

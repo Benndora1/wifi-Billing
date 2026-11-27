@@ -1,0 +1,843 @@
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, select, text
+from sqlalchemy.orm import Session, sessionmaker
+
+import app.modules.monitoring.reconciliation_service as recon_mod
+from app.api.v1.auth import get_login_throttler
+from app.core.config import Settings, get_settings
+from app.db.session import create_db_engine, create_session_factory
+from app.db.tenant_context import (
+    VerifiedPlatformAdminContext,
+    VerifiedTenantContext,
+    platform_admin_transaction,
+    tenant_scoped_transaction,
+)
+from app.main import create_app
+from app.modules.identity.dependencies import get_db_session_factory
+from app.modules.identity.models import User
+from app.modules.identity.security import hash_password
+from app.modules.identity.service import ConflictError
+from app.modules.identity.throttling import LoginThrottler
+from app.modules.monitoring.models import ReconciliationFinding, ReconciliationRun
+from app.modules.monitoring.reconciliation_service import run_tenant_reconciliation
+from app.modules.payments.models import (
+    Payment,
+    PaymentAllocation,
+    PaymentGatewayAccount,
+    PaymentIntent,
+    PaymentRefund,
+)
+from app.modules.subscriptions.models import (
+    PaymentRefundAllocation,
+    ProvisioningJob,
+    Subscription,
+    SubscriptionAllocation,
+)
+
+
+@pytest.fixture(scope="module")
+def m11_4_engine() -> Iterator[Engine]:
+    settings = get_settings()
+    engine = create_db_engine(settings.database_url, pool_size=6, max_overflow=6)
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as exc:  # pragma: no cover
+        engine.dispose()
+        pytest.skip(f"PostgreSQL unavailable for M11.4 tests: {exc}")
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture()
+def m11_4_session_factory(m11_4_engine: Engine) -> sessionmaker[Session]:
+    return create_session_factory(m11_4_engine)
+
+
+@pytest.fixture()
+def m11_4_env(
+    m11_4_session_factory: sessionmaker[Session],
+) -> Iterator[dict[str, object]]:
+    base = get_settings()
+    settings = Settings(
+        app_name="WiFiFlow M11.4 Reconciliation API",
+        app_env="test",
+        database_url=base.database_url,
+        redis_url="redis://127.0.0.1:1/0",
+        app_secret_key="test-secret-key-at-least-32-bytes-long-012345",
+        login_max_attempts_per_window=100,
+        stuck_job_threshold_seconds=300,
+        cookie_secure=False,
+        auth_expose_dev_tokens=True,
+    )
+    app = create_app(settings)
+    throttler = LoginThrottler(settings)
+    app.dependency_overrides[get_db_session_factory] = lambda: m11_4_session_factory
+    app.dependency_overrides[get_login_throttler] = lambda: throttler
+    client = TestClient(app)
+
+    suffix = uuid4().hex[:8]
+    password = "StrongPassword123!"
+    admin_email = f"m114-admin-{suffix}@example.com"
+    owner_a_email = f"m114-owner-a-{suffix}@example.com"
+    owner_b_email = f"m114-owner-b-{suffix}@example.com"
+    plan_code = f"m114-plan-{suffix}"
+
+    with m11_4_session_factory() as session, session.begin():
+        admin = User(
+            email=admin_email,
+            full_name="M11.4 Admin",
+            password_hash=hash_password(password),
+            is_active=True,
+            is_platform_admin=True,
+        )
+        session.add(admin)
+        session.flush()
+        admin_id = admin.id
+
+    admin_tok = client.post(
+        "/api/v1/auth/token", json={"email": admin_email, "password": password}
+    ).json()["access_token"]
+    admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+
+    plan_id = client.post(
+        "/api/v1/platform/saas-plans",
+        headers=admin_hdr,
+        json={
+            "code": plan_code,
+            "name": "M11.4 Plan",
+            "monthly_price": "5000.00",
+            "currency_code": "KES",
+        },
+    ).json()["id"]
+
+    t_a = client.post(
+        "/api/v1/platform/tenants",
+        headers=admin_hdr,
+        json={
+            "name": "M11.4 ISP A",
+            "slug": f"m114-a-{suffix}",
+            "saas_plan_code": plan_code,
+            "subscription_status": "ACTIVE",
+            "owner_email": owner_a_email,
+            "owner_full_name": "Owner A",
+            "owner_password": password,
+        },
+    ).json()
+    t_b = client.post(
+        "/api/v1/platform/tenants",
+        headers=admin_hdr,
+        json={
+            "name": "M11.4 ISP B",
+            "slug": f"m114-b-{suffix}",
+            "saas_plan_code": plan_code,
+            "subscription_status": "ACTIVE",
+            "owner_email": owner_b_email,
+            "owner_full_name": "Owner B",
+            "owner_password": password,
+        },
+    ).json()
+    tenant_a_id = UUID(t_a["tenant"]["id"])
+    tenant_b_id = UUID(t_b["tenant"]["id"])
+
+    tok_a = client.post(
+        "/api/v1/auth/token", json={"email": owner_a_email, "password": password}
+    ).json()["access_token"]
+    tok_b = client.post(
+        "/api/v1/auth/token", json={"email": owner_b_email, "password": password}
+    ).json()["access_token"]
+    hdr_a = {"Authorization": f"Bearer {tok_a}"}
+    hdr_b = {"Authorization": f"Bearer {tok_b}"}
+
+    # Seed Tenant A customer, network account, bandwidth profile, package & snapshot
+    cust_id = UUID(
+        client.post(
+            "/api/v1/customers",
+            headers=hdr_a,
+            json={
+                "customer_code": f"M114-{suffix}",
+                "customer_type": "REGISTERED",
+                "full_name": "Recon Customer",
+            },
+        ).json()["id"]
+    )
+    acct_id = UUID(
+        client.post(
+            f"/api/v1/customers/{cust_id}/network-accounts",
+            headers=hdr_a,
+            json={"account_type": "HOTSPOT", "username": f"m114u_{suffix}"},
+        ).json()["id"]
+    )
+    bw_id = client.post(
+        "/api/v1/bandwidth-profiles",
+        headers=hdr_a,
+        json={
+            "name": "M11.4 10M",
+            "code": f"m114-10m-{suffix}",
+            "download_kbps": 10240,
+            "upload_kbps": 5120,
+        },
+    ).json()["id"]
+    pkg_id = client.post(
+        "/api/v1/internet-packages",
+        headers=hdr_a,
+        json={
+            "bandwidth_profile_id": bw_id,
+            "name": "M11.4 Daily",
+            "code": f"m114-day-{suffix}",
+            "package_type": "TIME_BASED",
+            "price": "100.00",
+            "currency_code": "KES",
+            "validity_minutes": 1440,
+            "validity_start_policy": "PAYMENT_CONFIRMATION",
+            "is_unlimited": False,
+        },
+    ).json()["id"]
+    snap_id = UUID(
+        client.post(f"/api/v1/internet-packages/{pkg_id}/snapshots", headers=hdr_a).json()["id"]
+    )
+
+    ctx_a = VerifiedTenantContext(
+        tenant_id=tenant_a_id, user_id=UUID(int=0), membership_id=UUID(int=0)
+    )
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        gw = PaymentGatewayAccount(
+            tenant_id=tenant_a_id,
+            provider_code="MPESA_DARAJA",
+            environment="SANDBOX",
+            shortcode="174379",
+            shortcode_type="PAYBILL",
+            callback_base_url="https://api.example.com",
+            callback_secret_hash="a" * 64,
+            credentials_ciphertext=b"cipher",
+            credentials_nonce=b"123456789012",
+            key_version=1,
+            is_active=True,
+        )
+        session.add(gw)
+        session.flush()
+        gw_id = gw.id
+
+    yield {
+        "client": client,
+        "settings": settings,
+        "admin_hdr": admin_hdr,
+        "hdr_a": hdr_a,
+        "hdr_b": hdr_b,
+        "tenant_a_id": tenant_a_id,
+        "tenant_b_id": tenant_b_id,
+        "cust_id": cust_id,
+        "acct_id": acct_id,
+        "snap_id": snap_id,
+        "gw_id": gw_id,
+        "suffix": suffix,
+        "ctx_a": ctx_a,
+    }
+
+    admin_ctx = VerifiedPlatformAdminContext(actor_user_id=admin_id, reason="M11.4 test cleanup")
+    with platform_admin_transaction(
+        m11_4_session_factory, admin_ctx, record_audit=False
+    ) as session:
+        tids = [tenant_a_id, tenant_b_id]
+        for stmt in [
+            "DELETE FROM public.reconciliation_findings WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.reconciliation_runs WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.provisioning_jobs WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.subscription_allocations WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.subscriptions WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.payment_refund_allocations WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.payment_refunds WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.payment_allocations WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.payments WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.payment_intents WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.payment_gateway_accounts WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.package_snapshots WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.internet_packages WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.bandwidth_profiles WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.network_accounts WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.customers WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.tenant_subscriptions WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.tenant_settings WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.tenant_domains WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.user_roles WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.tenant_memberships WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM audit.audit_logs WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.tenants WHERE id = ANY(:tids)",
+        ]:
+            session.execute(text(stmt), {"tids": tids})
+        session.execute(
+            text("DELETE FROM public.saas_plans WHERE id = :pid"), {"pid": UUID(plan_id)}
+        )
+
+
+def _make_intent(
+    tenant_id: UUID,
+    gw_id: UUID,
+    cust_id: UUID,
+    snap_id: UUID,
+    *,
+    tag: str,
+    amount: Decimal = Decimal("100.00"),
+    status: str = "CONFIRMED",
+) -> PaymentIntent:
+    return PaymentIntent(
+        tenant_id=tenant_id,
+        gateway_account_id=gw_id,
+        customer_id=cust_id,
+        package_snapshot_id=snap_id,
+        idempotency_key=f"idem-{tag}-{uuid4().hex[:6]}",
+        request_fingerprint=uuid4().hex,
+        internal_reference=f"WF{uuid4().hex[:8].upper()}",
+        expected_amount=amount,
+        currency_code="KES",
+        payer_phone_e164="+254700000001",
+        provider_code="MPESA_DARAJA",
+        status=status,
+        expires_at=datetime.now(UTC) + timedelta(minutes=15),
+    )
+
+
+def test_m11_4_valid_payment_overpayment_subscription_and_scheduled_produce_zero_findings(
+    m11_4_session_factory: sessionmaker[Session],
+    m11_4_env: dict[str, object],
+) -> None:
+    """Valid payments, valid overpayments, active subs, and future scheduled subs -> 0 findings."""
+    client = m11_4_env["client"]
+    hdr_a = m11_4_env["hdr_a"]
+    tenant_a_id = m11_4_env["tenant_a_id"]
+    gw_id = m11_4_env["gw_id"]
+    cust_id = m11_4_env["cust_id"]
+    acct_id = m11_4_env["acct_id"]
+    snap_id = m11_4_env["snap_id"]
+    ctx_a = m11_4_env["ctx_a"]
+    assert isinstance(client, TestClient) and isinstance(hdr_a, dict)
+    assert isinstance(tenant_a_id, UUID) and isinstance(gw_id, UUID)
+    assert isinstance(cust_id, UUID) and isinstance(acct_id, UUID) and isinstance(snap_id, UUID)
+    assert isinstance(ctx_a, VerifiedTenantContext)
+
+    now = datetime.now(UTC)
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        # 1. Valid exact payment + PACKAGE_PURCHASE allocation + active subscription + SUCCEEDED job
+        i_ok = _make_intent(tenant_a_id, gw_id, cust_id, snap_id, tag="ok")
+        session.add(i_ok)
+        session.flush()
+        p_ok = Payment(
+            tenant_id=tenant_a_id,
+            payment_intent_id=i_ok.id,
+            gateway_account_id=gw_id,
+            customer_id=cust_id,
+            provider_code="MPESA_DARAJA",
+            provider_transaction_ref=f"ws_CO_ok_{uuid4().hex[:8]}",
+            amount=Decimal("100.00"),
+            currency_code="KES",
+            settlement_status="CONFIRMED",
+        )
+        session.add(p_ok)
+        session.flush()
+        pa_ok = PaymentAllocation(
+            tenant_id=tenant_a_id,
+            payment_id=p_ok.id,
+            customer_id=cust_id,
+            allocation_type="PACKAGE_PURCHASE",
+            amount=Decimal("100.00"),
+            currency_code="KES",
+            target_resource_type="package_snapshot",
+            target_resource_id=str(snap_id),
+        )
+        session.add(pa_ok)
+        session.flush()
+        sub_ok = Subscription(
+            tenant_id=tenant_a_id,
+            customer_id=cust_id,
+            network_account_id=acct_id,
+            package_snapshot_id=snap_id,
+            status="ACTIVE",
+            validity_start_policy="PAYMENT_CONFIRMATION",
+            starts_at=now,
+            expires_at=now + timedelta(hours=24),
+        )
+        session.add(sub_ok)
+        session.flush()
+        session.add(
+            SubscriptionAllocation(
+                tenant_id=tenant_a_id,
+                subscription_id=sub_ok.id,
+                payment_allocation_id=pa_ok.id,
+                allocated_amount=Decimal("100.00"),
+                currency_code="KES",
+            )
+        )
+        session.add(
+            ProvisioningJob(
+                tenant_id=tenant_a_id,
+                subscription_id=sub_ok.id,
+                job_type="ACTIVATE_RADIUS",
+                status="SUCCEEDED",
+                idempotency_key=f"act-ok-{uuid4().hex[:6]}",
+                attempts=1,
+                max_attempts=5,
+            )
+        )
+
+        # 2. Valid M9 overpayment (150 paid, 100 PACKAGE_PURCHASE + 50 OVERPAYMENT_CREDIT)
+        #    + legitimately future SCHEDULED subscription
+        i_over = _make_intent(tenant_a_id, gw_id, cust_id, snap_id, tag="over")
+        session.add(i_over)
+        session.flush()
+        p_over = Payment(
+            tenant_id=tenant_a_id,
+            payment_intent_id=i_over.id,
+            gateway_account_id=gw_id,
+            customer_id=cust_id,
+            provider_code="MPESA_DARAJA",
+            provider_transaction_ref=f"ws_CO_over_{uuid4().hex[:8]}",
+            amount=Decimal("150.00"),
+            currency_code="KES",
+            settlement_status="OVERPAID",
+        )
+        session.add(p_over)
+        session.flush()
+        pa_over_pkg = PaymentAllocation(
+            tenant_id=tenant_a_id,
+            payment_id=p_over.id,
+            customer_id=cust_id,
+            allocation_type="PACKAGE_PURCHASE",
+            amount=Decimal("100.00"),
+            currency_code="KES",
+            target_resource_type="package_snapshot",
+            target_resource_id=str(snap_id),
+        )
+        pa_over_credit = PaymentAllocation(
+            tenant_id=tenant_a_id,
+            payment_id=p_over.id,
+            customer_id=cust_id,
+            allocation_type="OVERPAYMENT_CREDIT",
+            amount=Decimal("50.00"),
+            currency_code="KES",
+            target_resource_type="customer_credit",
+            target_resource_id=str(cust_id),
+        )
+        session.add_all([pa_over_pkg, pa_over_credit])
+        session.flush()
+        sub_sched = Subscription(
+            tenant_id=tenant_a_id,
+            customer_id=cust_id,
+            network_account_id=acct_id,
+            package_snapshot_id=snap_id,
+            status="SCHEDULED",
+            validity_start_policy="SCHEDULED_START",
+            scheduled_start_at=now + timedelta(hours=6),
+        )
+        session.add(sub_sched)
+        session.flush()
+        session.add(
+            SubscriptionAllocation(
+                tenant_id=tenant_a_id,
+                subscription_id=sub_sched.id,
+                payment_allocation_id=pa_over_pkg.id,
+                allocated_amount=Decimal("100.00"),
+                currency_code="KES",
+            )
+        )
+
+    res = client.post("/api/v1/ops/reconciliation/run", headers=hdr_a, json={"batch_size": 50})
+    assert res.status_code == 201
+    run_body = res.json()
+    assert run_body["status"] == "COMPLETED"
+    assert run_body["findings_created"] == 0
+    assert run_body["rules_failed_json"] == []
+    assert set(run_body["rules_evaluated_json"]) == {
+        "payments",
+        "refunds",
+        "subscriptions",
+        "provisioning",
+    }
+    assert client.get("/api/v1/ops/reconciliation/findings", headers=hdr_a).json() == []
+
+
+def test_m11_4_discrepancies_idempotency_immutability_isolation_and_review(
+    m11_4_session_factory: sessionmaker[Session],
+    m11_4_env: dict[str, object],
+) -> None:
+    """Detect all payment, overpayment, refund, subscription, and provisioning discrepancies."""
+    client = m11_4_env["client"]
+    hdr_a = m11_4_env["hdr_a"]
+    hdr_b = m11_4_env["hdr_b"]
+    tenant_a_id = m11_4_env["tenant_a_id"]
+    gw_id = m11_4_env["gw_id"]
+    cust_id = m11_4_env["cust_id"]
+    acct_id = m11_4_env["acct_id"]
+    snap_id = m11_4_env["snap_id"]
+    ctx_a = m11_4_env["ctx_a"]
+    assert isinstance(client, TestClient) and isinstance(hdr_a, dict) and isinstance(hdr_b, dict)
+    assert isinstance(tenant_a_id, UUID) and isinstance(gw_id, UUID)
+    assert isinstance(cust_id, UUID) and isinstance(acct_id, UUID) and isinstance(snap_id, UUID)
+    assert isinstance(ctx_a, VerifiedTenantContext)
+
+    now = datetime.now(UTC)
+    old_ts = now - timedelta(minutes=20)
+
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        # 1. Confirmed payment without allocation
+        i_noalloc = _make_intent(tenant_a_id, gw_id, cust_id, snap_id, tag="noalloc")
+        session.add(i_noalloc)
+        session.flush()
+        p_noalloc = Payment(
+            tenant_id=tenant_a_id,
+            payment_intent_id=i_noalloc.id,
+            gateway_account_id=gw_id,
+            customer_id=cust_id,
+            provider_code="MPESA_DARAJA",
+            provider_transaction_ref=f"ws_noalloc_{uuid4().hex[:8]}",
+            amount=Decimal("100.00"),
+            currency_code="KES",
+            settlement_status="CONFIRMED",
+        )
+        session.add(p_noalloc)
+
+        # 2. Allocation total mismatch (100 paid, only 70 allocated)
+        i_mismatch = _make_intent(tenant_a_id, gw_id, cust_id, snap_id, tag="mismatch")
+        session.add(i_mismatch)
+        session.flush()
+        p_mismatch = Payment(
+            tenant_id=tenant_a_id,
+            payment_intent_id=i_mismatch.id,
+            gateway_account_id=gw_id,
+            customer_id=cust_id,
+            provider_code="MPESA_DARAJA",
+            provider_transaction_ref=f"ws_mismatch_{uuid4().hex[:8]}",
+            amount=Decimal("100.00"),
+            currency_code="KES",
+            settlement_status="CONFIRMED",
+        )
+        session.add(p_mismatch)
+        session.flush()
+        pa_mismatch = PaymentAllocation(
+            tenant_id=tenant_a_id,
+            payment_id=p_mismatch.id,
+            customer_id=cust_id,
+            allocation_type="PACKAGE_PURCHASE",
+            amount=Decimal("70.00"),
+            currency_code="KES",
+            target_resource_type="package_snapshot",
+            target_resource_id=str(snap_id),
+        )
+        session.add(pa_mismatch)
+
+        # 3. Invalid overpayment allocation (150 paid on 100 expected, all in PACKAGE_PURCHASE)
+        i_badover = _make_intent(tenant_a_id, gw_id, cust_id, snap_id, tag="badover")
+        session.add(i_badover)
+        session.flush()
+        p_badover = Payment(
+            tenant_id=tenant_a_id,
+            payment_intent_id=i_badover.id,
+            gateway_account_id=gw_id,
+            customer_id=cust_id,
+            provider_code="MPESA_DARAJA",
+            provider_transaction_ref=f"ws_badover_{uuid4().hex[:8]}",
+            amount=Decimal("150.00"),
+            currency_code="KES",
+            settlement_status="OVERPAID",
+        )
+        session.add(p_badover)
+        session.flush()
+        session.add(
+            PaymentAllocation(
+                tenant_id=tenant_a_id,
+                payment_id=p_badover.id,
+                customer_id=cust_id,
+                allocation_type="PACKAGE_PURCHASE",
+                amount=Decimal("150.00"),
+                currency_code="KES",
+                target_resource_type="package_snapshot",
+                target_resource_id=str(snap_id),
+            )
+        )
+
+        # 4. Refund allocation inconsistencies:
+        #    - Refund amount (80) != sum of refund allocations (90)
+        #    - Refund allocation (90) > source allocation (70)
+        #    - Refund allocation pointing to allocation on a different payment
+        ref_bad = PaymentRefund(
+            tenant_id=tenant_a_id,
+            payment_id=p_mismatch.id,
+            refund_type="PARTIAL_REFUND",
+            amount=Decimal("80.00"),
+            currency_code="KES",
+            reason="Test inconsistent refund",
+            status="RECORDED",
+        )
+        session.add(ref_bad)
+        session.flush()
+        session.add(
+            PaymentRefundAllocation(
+                tenant_id=tenant_a_id,
+                payment_refund_id=ref_bad.id,
+                payment_allocation_id=pa_mismatch.id,
+                amount=Decimal("90.00"),
+                currency_code="KES",
+            )
+        )
+
+        # 5. Subscription without valid purchase allocation & expired still ACTIVE
+        sub_orphan = Subscription(
+            tenant_id=tenant_a_id,
+            customer_id=cust_id,
+            network_account_id=acct_id,
+            package_snapshot_id=snap_id,
+            status="ACTIVE",
+            validity_start_policy="PAYMENT_CONFIRMATION",
+            starts_at=old_ts - timedelta(hours=25),
+            expires_at=old_ts,
+        )
+        session.add(sub_orphan)
+        session.flush()
+
+        # 6. Subscription requiring provisioning lacking job & stuck RUNNING job + DEAD_LETTER job
+        sub_nojob = Subscription(
+            tenant_id=tenant_a_id,
+            customer_id=cust_id,
+            network_account_id=acct_id,
+            package_snapshot_id=snap_id,
+            status="PENDING_ACTIVATION",
+            validity_start_policy="PAYMENT_CONFIRMATION",
+        )
+        session.add(sub_nojob)
+        session.flush()
+
+        stuck_job = ProvisioningJob(
+            tenant_id=tenant_a_id,
+            subscription_id=sub_orphan.id,
+            job_type="ACTIVATE_RADIUS",
+            status="RUNNING",
+            idempotency_key=f"stuck-{uuid4().hex[:6]}",
+            attempts=1,
+            max_attempts=5,
+        )
+        dl_job = ProvisioningJob(
+            tenant_id=tenant_a_id,
+            subscription_id=sub_orphan.id,
+            job_type="DISCONNECT_SESSION",
+            status="DEAD_LETTER",
+            idempotency_key=f"dl-{uuid4().hex[:6]}",
+            attempts=5,
+            max_attempts=5,
+        )
+        session.add_all([stuck_job, dl_job])
+        session.flush()
+        stuck_job_id = stuck_job.id
+        p_noalloc_id = p_noalloc.id
+        sub_orphan_id = sub_orphan.id
+        session.execute(
+            text("UPDATE public.provisioning_jobs SET updated_at = :ts WHERE id = :jid"),
+            {"ts": old_ts, "jid": stuck_job_id},
+        )
+
+    # Snapshot source financial & subscription state BEFORE reconciliation
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        before_payment_count = len(session.scalars(select(Payment)).all())
+        before_alloc_count = len(session.scalars(select(PaymentAllocation)).all())
+        before_sub_status = session.scalar(
+            select(Subscription.status).where(Subscription.id == sub_orphan_id)
+        )
+        before_job_status = session.scalar(
+            select(ProvisioningJob.status).where(ProvisioningJob.id == stuck_job_id)
+        )
+
+    # Run 1
+    run1_res = client.post("/api/v1/ops/reconciliation/run", headers=hdr_a, json={"batch_size": 2})
+    assert run1_res.status_code == 201
+    run1 = run1_res.json()
+    assert run1["status"] == "COMPLETED"
+    assert run1["findings_created"] >= 8
+    assert run1["findings_updated"] == 0
+
+    findings_1 = client.get("/api/v1/ops/reconciliation/findings", headers=hdr_a).json()
+    rule_codes = {f["rule_code"] for f in findings_1}
+    assert {
+        "PAY_CONFIRMED_MISSING_ALLOCATION",
+        "PAY_ALLOCATION_TOTAL_MISMATCH",
+        "PAY_OVERPAYMENT_ALLOCATION_INVALID",
+        "REFUND_ALLOCATION_TOTAL_MISMATCH",
+        "REFUND_EXCEEDS_SOURCE_ALLOCATION",
+        "SUB_ACTIVE_MISSING_PURCHASE_ALLOCATION",
+        "SUB_EXPIRED_STILL_ACTIVE",
+        "PROV_SUBSCRIPTION_MISSING_JOB",
+        "PROV_JOB_STUCK_RUNNING",
+        "PROV_DEAD_LETTER_ON_ACTIVE_SUB",
+    }.issubset(rule_codes)
+
+    # Verify ZERO PII (no phone numbers) in finding evidence_json
+    for f in findings_1:
+        assert "+254700000001" not in str(f["evidence_json"])
+
+    # Run 2 (idempotent): ZERO new findings created, existing ones updated with occurrence_count=2
+    run2_res = client.post("/api/v1/ops/reconciliation/run", headers=hdr_a, json={"batch_size": 2})
+    assert run2_res.status_code == 201
+    run2 = run2_res.json()
+    assert run2["findings_created"] == 0
+    assert run2["findings_updated"] == len(findings_1)
+
+    findings_2 = client.get("/api/v1/ops/reconciliation/findings", headers=hdr_a).json()
+    assert len(findings_2) == len(findings_1)
+    assert all(f["occurrence_count"] == 2 for f in findings_2)
+
+    # Review a finding (marks RESOLVED without touching financial records); next run reopens it
+    target_finding = next(
+        f for f in findings_2 if f["rule_code"] == "PAY_CONFIRMED_MISSING_ALLOCATION"
+    )
+    patch_res = client.patch(
+        f"/api/v1/ops/reconciliation/findings/{target_finding['id']}",
+        headers=hdr_a,
+        json={"resolution_status": "RESOLVED", "resolution_notes": "Investigated manually"},
+    )
+    assert patch_res.status_code == 200
+    assert patch_res.json()["resolution_status"] == "RESOLVED"
+    assert patch_res.json()["resolved_at"] is not None
+
+    # Re-run while underlying issue still exists -> finding is REOPENED cleanly
+    run3 = client.post("/api/v1/ops/reconciliation/run", headers=hdr_a).json()
+    assert run3["findings_reopened"] == 1
+    reopened = client.get(
+        f"/api/v1/ops/reconciliation/findings/{target_finding['id']}", headers=hdr_a
+    ).json()
+    assert reopened["resolution_status"] == "OPEN"
+    assert reopened["occurrence_count"] == 3
+
+    # Summary & runs endpoints
+    summary_res = client.get("/api/v1/ops/reconciliation/summary", headers=hdr_a)
+    assert summary_res.status_code == 200
+    assert summary_res.json()["open_findings"] == len(findings_1)
+    assert summary_res.json()["latest_run"]["id"] == run3["id"]
+
+    runs_list = client.get("/api/v1/ops/reconciliation/runs", headers=hdr_a).json()
+    assert len(runs_list) == 3
+    assert (
+        client.get(f"/api/v1/ops/reconciliation/runs/{run1['id']}", headers=hdr_a).status_code
+        == 200
+    )
+
+    # Strict tenant isolation & unauthorized access checks
+    assert client.post("/api/v1/ops/reconciliation/run").status_code == 401
+    assert client.get("/api/v1/ops/reconciliation/findings").status_code == 401
+    assert client.get("/api/v1/ops/reconciliation/summary").status_code == 401
+
+    assert client.get("/api/v1/ops/reconciliation/findings", headers=hdr_b).json() == []
+    assert client.get("/api/v1/ops/reconciliation/runs", headers=hdr_b).json() == []
+    assert (
+        client.get(f"/api/v1/ops/reconciliation/runs/{run1['id']}", headers=hdr_b).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/api/v1/ops/reconciliation/findings/{target_finding['id']}", headers=hdr_b
+        ).status_code
+        == 404
+    )
+    assert (
+        client.patch(
+            f"/api/v1/ops/reconciliation/findings/{target_finding['id']}",
+            headers=hdr_b,
+            json={"resolution_status": "DISMISSED"},
+        ).status_code
+        == 404
+    )
+
+    # Confirm source financial & subscription records remain 100% UNCHANGED
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        assert len(session.scalars(select(Payment)).all()) == before_payment_count
+        assert len(session.scalars(select(PaymentAllocation)).all()) == before_alloc_count
+        assert (
+            session.scalar(select(Subscription.status).where(Subscription.id == sub_orphan_id))
+            == before_sub_status
+        )
+        assert (
+            session.scalar(select(ProvisioningJob.status).where(ProvisioningJob.id == stuck_job_id))
+            == before_job_status
+        )
+        p_check = session.scalar(select(Payment).where(Payment.id == p_noalloc_id))
+        assert p_check is not None and p_check.amount == Decimal("100.00")
+
+
+def test_m11_4_concurrent_execution_and_partial_failure_handling(
+    m11_4_session_factory: sessionmaker[Session],
+    m11_4_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent runs reject overlap (409); partial failures never mark COMPLETED."""
+    settings = m11_4_env["settings"]
+    ctx_a = m11_4_env["ctx_a"]
+    assert isinstance(settings, Settings) and isinstance(ctx_a, VerifiedTenantContext)
+
+    # 1. Partial failure: one rule group fails -> status == PARTIAL_FAILURE (never COMPLETED!)
+    def _failing_refund_group(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("Simulated DB timeout during refund reconciliation")
+
+    monkeypatch.setitem(recon_mod._RULE_EVALUATORS, "refunds", _failing_refund_group)
+    partial_run = run_tenant_reconciliation(
+        m11_4_session_factory,
+        tenant_ctx=ctx_a,
+        settings=settings,
+    )
+    assert partial_run.status == "PARTIAL_FAILURE"
+    assert partial_run.rules_failed_json == ["refunds"]
+    assert set(partial_run.rules_evaluated_json) == {"payments", "subscriptions", "provisioning"}
+    assert (
+        partial_run.error_summary is not None
+        and "refunds: RuntimeError" in partial_run.error_summary
+    )
+    monkeypatch.undo()
+
+    # 2. Concurrent execution: 2 threads race -> 1 succeeds, 1 conflicts
+    entered = threading.Event()
+    release = threading.Event()
+    real_pay_eval = recon_mod._RULE_EVALUATORS["payments"]
+
+    def _slow_pay_eval(*args: object, **kwargs: object) -> object:
+        entered.set()
+        release.wait(timeout=5.0)
+        return real_pay_eval(*args, **kwargs)
+
+    monkeypatch.setitem(recon_mod._RULE_EVALUATORS, "payments", _slow_pay_eval)
+    outcomes: list[str] = []
+
+    def _run_one(is_first: bool) -> None:
+        if not is_first:
+            assert entered.wait(timeout=5.0)
+        try:
+            r = run_tenant_reconciliation(
+                m11_4_session_factory,
+                tenant_ctx=ctx_a,
+                settings=settings,
+            )
+            outcomes.append(r.status)
+        except ConflictError:
+            outcomes.append("CONFLICT")
+        finally:
+            if not is_first:
+                release.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_run_one, True)
+        f2 = pool.submit(_run_one, False)
+        f1.result()
+        f2.result()
+
+    assert sorted(outcomes) == ["COMPLETED", "CONFLICT"]
+
+    # Confirm no stuck RUNNING runs remain after completion
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        running = session.scalars(
+            select(ReconciliationRun).where(ReconciliationRun.status == "RUNNING")
+        ).all()
+        assert running == []
+        # Confirm ReconciliationFinding table is cleanly queryable under RLS
+        assert isinstance(session.scalars(select(ReconciliationFinding)).all(), list)
