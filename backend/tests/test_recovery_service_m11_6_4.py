@@ -765,6 +765,7 @@ def test_m11_6_4_circuit_breaker_blocks_existing_and_mid_sweep_ops_but_allows_ma
 
         router_ids = [ids["stale_router_id"], extra_routers[0].id, extra_routers[1].id]
         op_ids: list[UUID] = []
+        base_ts = datetime.now(UTC)
         for i, rid in enumerate(router_ids):
             op = RecoveryOperation(
                 tenant_id=ids["tenant_id"],
@@ -776,6 +777,7 @@ def test_m11_6_4_circuit_breaker_blocks_existing_and_mid_sweep_ops_but_allows_ma
                 idempotency_key=f"cb-mid-{i}-{uuid4().hex[:8]}",
                 max_attempts=3,
                 reason=f"Pre-queued router recheck {i}",
+                created_at=base_ts - timedelta(seconds=30 - i * 10),
             )
             session.add(op)
             session.flush()

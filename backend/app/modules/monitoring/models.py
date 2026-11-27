@@ -5,6 +5,7 @@ from uuid import UUID
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
+    Computed,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -451,6 +452,221 @@ class RecoveryEvent(UUIDPrimaryKeyMixin, Base):
     actor_type: Mapped[str] = mapped_column(String(24), nullable=False)
     actor_user_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
     error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    details_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default="{}"
+    )
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+_OWNER_SCOPE_SQL = "COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid)"
+
+
+class OperationalIncident(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Dual-scope (TENANT/PLATFORM) durable operational incident with hysteresis & dual SLAs."""
+
+    __tablename__ = "operational_incidents"
+    __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "scope",
+            "owner_scope_key",
+            name="uq_operational_incidents_id_scope_owner",
+        ),
+        ForeignKeyConstraint(
+            ["parent_incident_id", "scope", "owner_scope_key"],
+            [
+                "operational_incidents.id",
+                "operational_incidents.scope",
+                "operational_incidents.owner_scope_key",
+            ],
+            ondelete="RESTRICT",
+            name="fk_operational_incidents_parent_scope_owner",
+        ),
+        Index(
+            "uq_incidents_active_dedup",
+            "scope",
+            "owner_scope_key",
+            "dedup_key",
+            unique=True,
+            postgresql_where=text(
+                "status IN ('OPEN', 'ACKNOWLEDGED', 'INVESTIGATING', 'SUPPRESSED')"
+            ),
+        ),
+        Index(
+            "ix_incidents_owner_status_sev_seen",
+            "scope",
+            "owner_scope_key",
+            "status",
+            "severity",
+            "last_seen_at",
+        ),
+        Index("ix_incidents_scope_status_ack_sla", "scope", "status", "ack_sla_due_at"),
+        Index("ix_incidents_scope_status_resolve_sla", "scope", "status", "resolve_sla_due_at"),
+        CheckConstraint("scope IN ('TENANT', 'PLATFORM')", name="oi_scope_valid"),
+        CheckConstraint(
+            "(scope = 'PLATFORM' AND tenant_id IS NULL) "
+            "OR (scope = 'TENANT' AND tenant_id IS NOT NULL)",
+            name="oi_scope_tenant_consistent",
+        ),
+        CheckConstraint(
+            "source_subsystem IN ('HEALTH', 'WORKER', 'QUEUE', 'NETWORK', "
+            "'RADIUS', 'RECONCILIATION', 'RECOVERY')",
+            name="oi_source_subsystem_valid",
+        ),
+        CheckConstraint(
+            "severity IN ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL')",
+            name="oi_severity_valid",
+        ),
+        CheckConstraint(
+            "status IN ('OPEN', 'ACKNOWLEDGED', 'INVESTIGATING', "
+            "'RESOLVED', 'CLOSED', 'SUPPRESSED')",
+            name="oi_status_valid",
+        ),
+        CheckConstraint("occurrence_count >= 1", name="oi_occurrence_pos"),
+        CheckConstraint("clear_observation_count >= 0", name="oi_clear_obs_non_neg"),
+        CheckConstraint("escalation_level >= 0", name="oi_escalation_non_neg"),
+    )
+
+    scope: Mapped[str] = mapped_column(String(16), nullable=False)
+    tenant_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    owner_scope_key: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        Computed(_OWNER_SCOPE_SQL, persisted=True),
+        nullable=False,
+    )
+    dedup_key: Mapped[str] = mapped_column(String(220), nullable=False)
+    source_subsystem: Mapped[str] = mapped_column(String(32), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    resource_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    resource_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="OPEN")
+    title: Mapped[str] = mapped_column(String(240), nullable=False)
+    summary: Mapped[str] = mapped_column(String(1000), nullable=False)
+    evidence_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default="{}"
+    )
+    occurrence_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    first_detected_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    clear_observation_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    last_clear_observed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    ack_sla_due_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    resolve_sla_due_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    escalation_level: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    acknowledged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    acknowledged_by_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    assigned_to_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_by_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    resolution_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_by_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    suppressed_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    parent_incident_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+
+
+class IncidentEvent(UUIDPrimaryKeyMixin, Base):
+    """Strictly append-only incident timeline protected by FORCE RLS, REVOKE, and triggers."""
+
+    __tablename__ = "incident_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "scope",
+            "owner_scope_key",
+            name="uq_incident_events_id_scope_owner",
+        ),
+        ForeignKeyConstraint(
+            ["incident_id", "scope", "owner_scope_key"],
+            [
+                "operational_incidents.id",
+                "operational_incidents.scope",
+                "operational_incidents.owner_scope_key",
+            ],
+            ondelete="RESTRICT",
+            name="fk_incident_events_incident_scope_owner",
+        ),
+        Index(
+            "ix_incident_events_incident_created",
+            "scope",
+            "owner_scope_key",
+            "incident_id",
+            "created_at",
+        ),
+        CheckConstraint("scope IN ('TENANT', 'PLATFORM')", name="ie_scope_valid"),
+        CheckConstraint(
+            "(scope = 'PLATFORM' AND tenant_id IS NULL) "
+            "OR (scope = 'TENANT' AND tenant_id IS NOT NULL)",
+            name="ie_scope_tenant_consistent",
+        ),
+        CheckConstraint(
+            "event_type IN ('DETECTED', 'REOCCURRED', 'SEVERITY_CHANGED', 'ACKNOWLEDGED', "
+            "'INVESTIGATING', 'ASSIGNED', 'COMMENTED', 'SUPPRESSED', 'RESOLVED', "
+            "'REOPENED', 'CLOSED', 'ESCALATED', 'LINKED_RECOVERY')",
+            name="ie_event_type_valid",
+        ),
+        CheckConstraint(
+            "actor_type IN ('SYSTEM_WORKER', 'TENANT_USER', 'PLATFORM_ADMIN')",
+            name="ie_actor_type_valid",
+        ),
+    )
+
+    scope: Mapped[str] = mapped_column(String(16), nullable=False)
+    tenant_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    owner_scope_key: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        Computed(_OWNER_SCOPE_SQL, persisted=True),
+        nullable=False,
+    )
+    incident_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    status_before: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    status_after: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    actor_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    actor_user_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
     details_json: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, default=dict, server_default="{}"
     )
