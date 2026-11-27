@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -275,6 +276,10 @@ def rotate_router_credential(
         return new_cred
 
 
+class RouterPollLeaseLostError(RuntimeError):
+    """Raised when a router health check loses its distributed polling lease."""
+
+
 def run_router_health_check(
     session_factory: sessionmaker[Session],
     settings: Settings,
@@ -283,6 +288,7 @@ def run_router_health_check(
     tenant_ctx: VerifiedTenantContext,
     router_id: UUID,
     request_id: str | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> tuple[Router, RouterHealthMetric]:
     """Decrypt credentials in memory only, run read-only adapter check, and record outcome."""
     # Step 1: Read router + decrypt active ROUTER_API credential inside RLS transaction.
@@ -325,9 +331,17 @@ def run_router_health_check(
         )
 
     # Step 2: Execute network I/O outside any open DB transaction.
+    if should_abort is not None and should_abort():
+        raise RouterPollLeaseLostError(
+            f"Router health check aborted before network I/O: lease lost for router {router_id}."
+        )
     result: RouterHealthResult = adapter.check_health(conn_cfg)
 
     # Step 3: Persist health metric & updated router status inside a fresh RLS transaction.
+    if should_abort is not None and should_abort():
+        raise RouterPollLeaseLostError(
+            f"Router health check aborted before persistence: lease lost for router {router_id}."
+        )
     checked_at = datetime.now(UTC)
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
         router = session.scalar(select(Router).where(Router.id == router_id).with_for_update())

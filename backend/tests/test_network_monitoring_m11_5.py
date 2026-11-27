@@ -1002,8 +1002,8 @@ def test_m11_5_router_poll_lock_renewal_prevents_overlap_past_initial_ttl(
             rival_results["cross_process_nx_acquired"] = bool(
                 r_client.set(lock_key, "other-proc-token", nx=True, ex=10)
             )
-            # 3. Ownership-verified renewal with wrong token MUST return False!
-            rival_results["wrong_token_renewed"] = _renew_router_poll_lock(
+            # 3. Ownership-verified renewal with wrong token MUST return OWNERSHIP_LOST!
+            rival_results["wrong_token_renew_status"] = _renew_router_poll_lock(
                 redis_url=short_ttl_settings.redis_url,
                 tenant_id=tenant_a_id,
                 router_id=router_id,
@@ -1041,7 +1041,7 @@ def test_m11_5_router_poll_lock_renewal_prevents_overlap_past_initial_ttl(
     assert first_sweep["online"] == 1
     assert rival_results["held_token_after_ttl"] is not None
     assert rival_results["cross_process_nx_acquired"] is False
-    assert rival_results["wrong_token_renewed"] is False
+    assert rival_results["wrong_token_renew_status"] == "OWNERSHIP_LOST"
     assert rival_results["rival_sweep"]["skipped_in_progress"] == 1
     assert rival_results["rival_sweep"]["polled"] == 0
     assert rival_adapter.seen_hosts == []
@@ -1067,3 +1067,171 @@ def test_m11_5_router_poll_lock_renewal_prevents_overlap_past_initial_ttl(
     )
     assert after_sweep["online"] == 1
     assert after_adapter.seen_hosts == ["10.60.0.1"]
+
+
+def test_m11_5_redis_outage_recovery_lease_loss_abort_and_total_deadline(
+    m11_5_session_factory: sessionmaker[Session],
+    m11_5_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify renewal retries on transient Redis outage, lease-loss abort, and total deadline."""
+    import contextlib
+    import socket
+
+    import app.modules.monitoring.network_monitoring_service as nm_mod
+    from app.integrations.routers.mikrotik.adapter import MikroTikRouterAdapter
+
+    client = m11_5_env["client"]
+    settings = m11_5_env["settings"]
+    hdr_a = m11_5_env["hdr_a"]
+    tenant_a_id = m11_5_env["tenant_a_id"]
+    ctx_a = m11_5_env["ctx_a"]
+    suffix = str(m11_5_env["suffix"])
+    assert isinstance(client, TestClient) and isinstance(settings, Settings)
+    assert isinstance(hdr_a, dict) and isinstance(tenant_a_id, UUID)
+    assert isinstance(ctx_a, VerifiedTenantContext)
+
+    res = client.post(
+        "/api/v1/routers",
+        headers=hdr_a,
+        json={
+            "name": "OutageRouter-1",
+            "vendor": "MIKROTIK",
+            "management_host": "10.70.0.1",
+            "management_port": 8729,
+            "use_tls": True,
+            "nas_identifier": f"or1-{suffix}",
+            "nas_ip_address": "10.70.0.1",
+            "coa_port": 3799,
+            "api_username": "ro",
+            "api_password": "OUTAGE_SECRET_PASSWORD_123",
+            "radius_shared_secret": "OUTAGE_RAD_SECRET_123",
+        },
+    )
+    assert res.status_code == 201
+    router_id = UUID(res.json()["id"])
+
+    # A. Transient Redis outage & recovery during active lease: retries and succeeds!
+    real_renew = nm_mod._renew_router_poll_lock
+    renew_calls = {"transient_left": 2, "errors": 0, "recovered": 0}
+
+    def _flaky_renew(**kwargs: Any) -> nm_mod.LockRenewStatus:
+        if renew_calls["transient_left"] > 0:
+            renew_calls["transient_left"] -= 1
+            renew_calls["errors"] += 1
+            return "TRANSIENT_ERROR"
+        status = real_renew(**kwargs)
+        if status == "RENEWED":
+            renew_calls["recovered"] += 1
+        return status
+
+    monkeypatch.setattr(nm_mod, "_renew_router_poll_lock", _flaky_renew)
+    retry_settings = settings.model_copy(update={"router_poll_lock_ttl_seconds": 2})
+    transient_adapter = _StubRouterAdapter(slow_host="10.70.0.1", delay_seconds=1.4)
+    sweep_recovered = poll_tenant_routers_health(
+        m11_5_session_factory,
+        settings=retry_settings,
+        adapter=transient_adapter,
+        tenant_ctx=ctx_a,
+        batch_size=5,
+        max_routers=5,
+        max_concurrency=1,
+    )
+    monkeypatch.undo()
+
+    assert renew_calls["errors"] == 2
+    assert renew_calls["recovered"] >= 1
+    assert sweep_recovered["online"] == 1
+
+    with tenant_scoped_transaction(m11_5_session_factory, ctx_a) as session:
+        metrics_before_loss = len(
+            session.scalars(
+                select(RouterHealthMetric).where(RouterHealthMetric.router_id == router_id)
+            ).all()
+        )
+    assert metrics_before_loss == 1
+
+    # B. Lease lost during active check (prolonged outage past TTL): aborts before TX 2 persistence!
+    monkeypatch.setattr(
+        nm_mod,
+        "_renew_router_poll_lock",
+        lambda **_kwargs: "TRANSIENT_ERROR",
+    )
+    lost_settings = settings.model_copy(update={"router_poll_lock_ttl_seconds": 1})
+    lost_adapter = _StubRouterAdapter(slow_host="10.70.0.1", delay_seconds=1.35)
+    sweep_lost = poll_tenant_routers_health(
+        m11_5_session_factory,
+        settings=lost_settings,
+        adapter=lost_adapter,
+        tenant_ctx=ctx_a,
+        batch_size=5,
+        max_routers=5,
+        max_concurrency=1,
+    )
+    monkeypatch.undo()
+
+    assert sweep_lost["polled"] == 0
+    assert sweep_lost["skipped_lock_unavailable"] == 1
+    assert "lease lost" in str(sweep_lost["results"][0]["error"]).lower()
+    # Confirm zero stale RouterHealthMetric rows were persisted after lease loss!
+    with tenant_scoped_transaction(m11_5_session_factory, ctx_a) as session:
+        metrics_after_loss = len(
+            session.scalars(
+                select(RouterHealthMetric).where(RouterHealthMetric.router_id == router_id)
+            ).all()
+        )
+    assert metrics_after_loss == metrics_before_loss
+
+    # C. Total wall-clock health-check deadline defeats slow-trickle router responses
+    stop_srv = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+
+    def _trickle_server() -> None:
+        try:
+            srv.settimeout(3.0)
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(1.0)
+                with contextlib.suppress(OSError):
+                    conn.recv(1024)
+                # Trickle 1 byte every 0.12s (shorter than 0.45s timeout) to test TOTAL deadline!
+                for _ in range(20):
+                    if stop_srv.is_set():
+                        break
+                    try:
+                        conn.sendall(b"\x01a")
+                    except OSError:
+                        break
+                    time.sleep(0.12)
+        except OSError:
+            pass
+        finally:
+            srv.close()
+
+    srv_thread = threading.Thread(target=_trickle_server, daemon=True)
+    srv_thread.start()
+    try:
+        started = time.monotonic()
+        res_deadline = MikroTikRouterAdapter().check_health(
+            RouterConnectionConfig(
+                host="127.0.0.1",
+                port=port,
+                use_tls=False,
+                username="ro",
+                password="pw",
+                timeout_seconds=0.45,
+            )
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        stop_srv.set()
+        srv_thread.join(timeout=2.0)
+
+    assert elapsed < 1.2
+    assert res_deadline.reachable is False
+    assert res_deadline.status == "OFFLINE"
+    assert res_deadline.error_message is not None
+    assert "timed out" in res_deadline.error_message.lower()

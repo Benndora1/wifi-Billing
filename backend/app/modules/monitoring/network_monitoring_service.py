@@ -21,6 +21,7 @@ Architecture & security guarantees:
 
 import logging
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -43,7 +44,10 @@ from app.modules.network.models import (
     RouterCredential,
     RouterHealthMetric,
 )
-from app.modules.network.router_service import run_router_health_check
+from app.modules.network.router_service import (
+    RouterPollLeaseLostError,
+    run_router_health_check,
+)
 from app.modules.radius.models import RadiusNas
 from app.modules.subscriptions.models import (
     AccountingAnomaly,
@@ -86,6 +90,7 @@ def _close_redis_client(client: redis.Redis | None) -> None:
 
 
 LockAcquireStatus = Literal["ACQUIRED", "IN_PROGRESS", "LOCK_UNAVAILABLE"]
+LockRenewStatus = Literal["RENEWED", "OWNERSHIP_LOST", "TRANSIENT_ERROR"]
 
 
 def _renew_router_poll_lock(
@@ -95,8 +100,14 @@ def _renew_router_poll_lock(
     router_id: UUID,
     token: str,
     ttl_seconds: int,
-) -> bool:
-    """Atomically renew Redis lock TTL ONLY if the ownership token still matches."""
+) -> LockRenewStatus:
+    """Atomically renew Redis lock TTL ONLY if the ownership token still matches.
+
+    Distinguishes:
+    - RENEWED: token verified and TTL extended.
+    - OWNERSHIP_LOST: Redis confirmed our token no longer owns the key.
+    - TRANSIENT_ERROR: Redis unavailable/timeout (eligible for bounded retry within TTL).
+    """
     redis_key = f"wiflow:router_poll_lock:{tenant_id}:{router_id}"
     client: redis.Redis | None = None
     try:
@@ -107,15 +118,21 @@ def _renew_router_poll_lock(
             decode_responses=True,
         )
         res: Any = client.eval(_LUA_RENEW_LOCK, 1, redis_key, token, str(max(1, ttl_seconds)))
-        return bool(res == 1)
+        return "RENEWED" if res == 1 else "OWNERSHIP_LOST"
     except Exception:
-        return False
+        return "TRANSIENT_ERROR"
     finally:
         _close_redis_client(client)
 
 
 class _RouterPollLockLease:
-    """Manages a distributed Redis router poll lock with ownership-verified background renewal."""
+    """Manages a distributed Redis router poll lock with ownership-verified background renewal.
+
+    - Retries transient Redis errors while within the remaining TTL headroom.
+    - Marks `is_lost = True` immediately on explicit OWNERSHIP_LOST or once TTL expires
+      without a successful renewal, allowing the active health check to abort safely before
+      persisting stale results.
+    """
 
     def __init__(
         self,
@@ -134,28 +151,60 @@ class _RouterPollLockLease:
         self.ttl_seconds = max(1, ttl_seconds)
         self._client = client
         self._stop_event = threading.Event()
+        self._lost_event = threading.Event()
+        self._last_renewed_mono = time.monotonic()
         self._renew_thread: threading.Thread | None = None
 
+    @property
+    def is_lost(self) -> bool:
+        return self._lost_event.is_set()
+
     def start_renewal(self) -> None:
-        interval = max(0.2, self.ttl_seconds / 3.0)
+        normal_interval = max(0.2, self.ttl_seconds / 3.0)
+        retry_interval = min(normal_interval, 0.2)
 
         def _loop() -> None:
-            while not self._stop_event.wait(timeout=interval):
-                renewed = _renew_router_poll_lock(
+            wait_sec = normal_interval
+            while not self._stop_event.wait(timeout=wait_sec):
+                outcome = _renew_router_poll_lock(
                     redis_url=self.redis_url,
                     tenant_id=self.tenant_id,
                     router_id=self.router_id,
                     token=self.token,
                     ttl_seconds=self.ttl_seconds,
                 )
-                if not renewed:
+                if outcome == "RENEWED":
+                    self._last_renewed_mono = time.monotonic()
+                    wait_sec = normal_interval
+                elif outcome == "OWNERSHIP_LOST":
+                    self._lost_event.set()
                     logger.warning(
-                        "Stopped renewing router poll lock for tenant=%s router=%s "
-                        "(ownership lost or Redis unreachable).",
+                        "Router poll lock ownership lost for tenant=%s router=%s; marking lost.",
                         self.tenant_id,
                         self.router_id,
                     )
                     break
+                else:
+                    # TRANSIENT_ERROR: retry within remaining TTL headroom; mark lost if expired.
+                    elapsed = time.monotonic() - self._last_renewed_mono
+                    if elapsed >= self.ttl_seconds:
+                        self._lost_event.set()
+                        logger.warning(
+                            "Router poll lock renewal failed past TTL (%.2fs >= %ds) "
+                            "for tenant=%s router=%s; marking lease lost.",
+                            elapsed,
+                            self.ttl_seconds,
+                            self.tenant_id,
+                            self.router_id,
+                        )
+                        break
+                    logger.warning(
+                        "Transient Redis error renewing router poll lock for tenant=%s router=%s; "
+                        "retrying within TTL headroom.",
+                        self.tenant_id,
+                        self.router_id,
+                    )
+                    wait_sec = retry_interval
 
         self._renew_thread = threading.Thread(
             target=_loop,
@@ -1212,6 +1261,7 @@ def poll_tenant_routers_health(
                 tenant_ctx=tenant_ctx,
                 router_id=rid,
                 request_id=request_id,
+                should_abort=lambda: lease.is_lost,
             )
             return {
                 "router_id": rid,
@@ -1219,6 +1269,14 @@ def poll_tenant_routers_health(
                 "outcome": metric.status,
                 "latency_ms": metric.latency_ms,
                 "error": _sanitize_opt_error(metric.error_message),
+            }
+        except RouterPollLeaseLostError:
+            return {
+                "router_id": rid,
+                "router_name": rname,
+                "outcome": "SKIPPED_LOCK_UNAVAILABLE",
+                "latency_ms": None,
+                "error": "Router poll aborted: distributed lock lease lost.",
             }
         except Exception as exc:
             return {

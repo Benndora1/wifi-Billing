@@ -26,10 +26,18 @@ def _encode_sentence(words: list[str]) -> bytes:
     return b"".join(_encode_word(w) for w in words) + b"\x00"
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _remaining_or_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Router health check exceeded total deadline.")
+    return remaining
+
+
+def _recv_exact(sock: socket.socket, n: int, *, deadline: float) -> bytes:
     chunks: list[bytes] = []
     remaining = n
     while remaining > 0:
+        sock.settimeout(_remaining_or_timeout(deadline))
         chunk = sock.recv(remaining)
         if not chunk:
             raise ConnectionError("Router closed connection unexpectedly.")
@@ -38,30 +46,30 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return b"".join(chunks)
 
 
-def _read_word(sock: socket.socket) -> str:
-    first = _recv_exact(sock, 1)[0]
+def _read_word(sock: socket.socket, *, deadline: float) -> str:
+    first = _recv_exact(sock, 1, deadline=deadline)[0]
     if first == 0:
         return ""
     if (first & 0x80) == 0x00:
         length = first
     elif (first & 0xC0) == 0x80:
-        second = _recv_exact(sock, 1)[0]
+        second = _recv_exact(sock, 1, deadline=deadline)[0]
         length = ((first & ~0xC0) << 8) + second
     elif (first & 0xE0) == 0xC0:
-        rest = _recv_exact(sock, 2)
+        rest = _recv_exact(sock, 2, deadline=deadline)
         length = ((first & ~0xE0) << 16) + (rest[0] << 8) + rest[1]
     elif (first & 0xF0) == 0xE0:
-        rest = _recv_exact(sock, 3)
+        rest = _recv_exact(sock, 3, deadline=deadline)
         length = ((first & ~0xF0) << 24) + (rest[0] << 16) + (rest[1] << 8) + rest[2]
     else:
-        length = int.from_bytes(_recv_exact(sock, 4), "big")
-    return _recv_exact(sock, length).decode("utf-8", errors="replace")
+        length = int.from_bytes(_recv_exact(sock, 4, deadline=deadline), "big")
+    return _recv_exact(sock, length, deadline=deadline).decode("utf-8", errors="replace")
 
 
-def _read_sentence(sock: socket.socket) -> list[str]:
+def _read_sentence(sock: socket.socket, *, deadline: float) -> list[str]:
     words: list[str] = []
     while True:
-        word = _read_word(sock)
+        word = _read_word(sock, deadline=deadline)
         if word == "":
             return words
         words.append(word)
@@ -85,14 +93,15 @@ class MikroTikRouterAdapter:
 
     def check_health(self, config: RouterConnectionConfig) -> RouterHealthResult:
         started = time.monotonic()
+        deadline = started + max(0.1, config.timeout_seconds)
         raw_sock: socket.socket | None = None
         sock: socket.socket | None = None
         try:
             raw_sock = socket.create_connection(
                 (config.host, config.port),
-                timeout=config.timeout_seconds,
+                timeout=_remaining_or_timeout(deadline),
             )
-            raw_sock.settimeout(config.timeout_seconds)
+            raw_sock.settimeout(_remaining_or_timeout(deadline))
             if config.use_tls:
                 tls_ctx = ssl.create_default_context()
                 sock = tls_ctx.wrap_socket(raw_sock, server_hostname=config.host)
@@ -100,12 +109,13 @@ class MikroTikRouterAdapter:
                 sock = raw_sock
 
             # RouterOS v6.43+ login
+            sock.settimeout(_remaining_or_timeout(deadline))
             sock.sendall(
                 _encode_sentence(
                     ["/login", f"=name={config.username}", f"=password={config.password}"]
                 )
             )
-            login_reply = _read_sentence(sock)
+            login_reply = _read_sentence(sock, deadline=deadline)
             if not login_reply or login_reply[0] != "!done":
                 return RouterHealthResult(
                     reachable=True,
@@ -115,10 +125,11 @@ class MikroTikRouterAdapter:
                 )
 
             # Read-only /system/identity/print
+            sock.settimeout(_remaining_or_timeout(deadline))
             sock.sendall(_encode_sentence(["/system/identity/print"]))
             reported_identity: str | None = None
             while True:
-                sentence = _read_sentence(sock)
+                sentence = _read_sentence(sock, deadline=deadline)
                 if not sentence:
                     break
                 if sentence[0] == "!re":
@@ -127,12 +138,13 @@ class MikroTikRouterAdapter:
                     break
 
             # Read-only /system/resource/print
+            sock.settimeout(_remaining_or_timeout(deadline))
             sock.sendall(_encode_sentence(["/system/resource/print"]))
             reported_version: str | None = None
             cpu_load: int | None = None
             memory_pct: int | None = None
             while True:
-                sentence = _read_sentence(sock)
+                sentence = _read_sentence(sock, deadline=deadline)
                 if not sentence:
                     break
                 if sentence[0] == "!re":
