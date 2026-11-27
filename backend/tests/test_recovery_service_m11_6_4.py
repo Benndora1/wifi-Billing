@@ -687,3 +687,182 @@ def test_m11_6_4_manual_replays_cooldown_circuit_breaker_and_cancellation(
         m11_6_4_session_factory, tenant_ctx=ctx, settings=settings
     )
     assert summary["circuit_breaker_open"] is True
+
+
+class _FailingRouterAdapter:
+    def check_health(self, config: RouterConnectionConfig) -> RouterHealthResult:
+        raise RuntimeError(f"Simulated router adapter failure for {config.host}")
+
+
+def test_m11_6_4_circuit_breaker_blocks_existing_and_mid_sweep_ops_but_allows_manual_replay(
+    m11_6_4_session_factory: sessionmaker[Session],
+) -> None:
+    base = get_settings()
+    settings = Settings(
+        database_url=base.database_url,
+        redis_url=base.redis_url,
+        app_secret_key="test-secret-key-at-least-32-bytes-long-012345",
+        recovery_circuit_breaker_failure_threshold=2,
+        recovery_circuit_breaker_window_seconds=900,
+        recovery_target_cooldown_seconds=300,
+    )
+    ids = _seed_tenant_env(m11_6_4_session_factory, settings)
+    ctx = VerifiedTenantContext(
+        tenant_id=ids["tenant_id"], user_id=UUID(int=0), membership_id=UUID(int=0)
+    )
+    coa = _StubCoaAdapter()
+    failing_router_adapter = _FailingRouterAdapter()
+    ok_router_adapter = _StubRouterAdapter()
+
+    # Seed 2 extra stale routers so we have 3 distinct PENDING RECHECK_ROUTER_HEALTH ops
+    # plus 1 DEAD_LETTER provisioning job for manual replay verification.
+    suffix = uuid4().hex[:8]
+    with tenant_scoped_transaction(m11_6_4_session_factory, ctx) as session:
+        extra_routers: list[Router] = []
+        for idx in (2, 3):
+            r = Router(
+                tenant_id=ids["tenant_id"],
+                name=f"r-cb-{idx}-{suffix}",
+                vendor="MIKROTIK",
+                management_host=f"10.88.1.{idx}",
+                management_port=8728,
+                use_tls=False,
+                identity_name=f"r-cb-{idx}-{suffix}",
+                nas_identifier=f"nas-cb-{idx}-{suffix}",
+                nas_ip_address=f"10.88.1.{idx}",
+                coa_port=3799,
+                status="ONLINE",
+                last_health_check_at=datetime.now(UTC) - timedelta(seconds=600),
+            )
+            extra_routers.append(r)
+        session.add_all(extra_routers)
+        session.flush()
+        for r in extra_routers:
+            aad = build_credential_aad(
+                tenant_id=ids["tenant_id"],
+                router_id=r.id,
+                credential_type="ROUTER_API",
+                key_version=1,
+            )
+            enc = encrypt_secret(
+                plaintext="pass",
+                encoded_key=settings.credential_encryption_key,
+                aad=aad,
+                key_version=1,
+            )
+            session.add(
+                RouterCredential(
+                    tenant_id=ids["tenant_id"],
+                    router_id=r.id,
+                    credential_type="ROUTER_API",
+                    username="admin",
+                    secret_ciphertext=enc.ciphertext,
+                    secret_nonce=enc.nonce,
+                    key_version=1,
+                    is_active=True,
+                )
+            )
+
+        router_ids = [ids["stale_router_id"], extra_routers[0].id, extra_routers[1].id]
+        op_ids: list[UUID] = []
+        for i, rid in enumerate(router_ids):
+            op = RecoveryOperation(
+                tenant_id=ids["tenant_id"],
+                action_type="RECHECK_ROUTER_HEALTH",
+                target_resource_type="router",
+                target_resource_id=rid,
+                status="PENDING",
+                trigger_source="AUTO_SWEEP",
+                idempotency_key=f"cb-mid-{i}-{uuid4().hex[:8]}",
+                max_attempts=3,
+                reason=f"Pre-queued router recheck {i}",
+            )
+            session.add(op)
+            session.flush()
+            op_ids.append(op.id)
+
+        dl_job = ProvisioningJob(
+            tenant_id=ids["tenant_id"],
+            subscription_id=ids["sub_id"],
+            job_type="ACTIVATE_RADIUS",
+            status="DEAD_LETTER",
+            idempotency_key=f"cb-dl-{uuid4().hex[:8]}",
+            attempts=2,
+            max_attempts=2,
+        )
+        session.add(dl_job)
+        session.flush()
+        dl_job_id = dl_job.id
+
+    # 1. Mid-sweep circuit trip: first 2 ops fail (threshold=2), 3rd MUST NOT execute!
+    mid_report = run_tenant_recovery_sweep(
+        m11_6_4_session_factory,
+        settings=settings,
+        coa_adapter=coa,
+        router_adapter=failing_router_adapter,
+        tenant_ctx=ctx,
+    )
+    assert mid_report["execution"]["executed"] == 2
+    assert mid_report["execution"]["failed"] == 2
+    assert mid_report["execution"]["skipped_circuit_open"] == 1
+
+    with tenant_scoped_transaction(m11_6_4_session_factory, ctx) as session:
+        op3 = session.scalar(select(RecoveryOperation).where(RecoveryOperation.id == op_ids[2]))
+        assert op3 is not None
+        assert op3.status == "PENDING"
+        assert op3.attempts == 0
+        assert op3.execution_epoch == 0
+    op3_events = list_recovery_events(
+        m11_6_4_session_factory, tenant_ctx=ctx, operation_id=op_ids[2]
+    )
+    assert any(e.event_type == "SKIPPED_CIRCUIT_OPEN" for e in op3_events)
+
+    # 2. Subsequent sweep while circuit is already open: short-circuits with executed == 0!
+    open_report = run_tenant_recovery_sweep(
+        m11_6_4_session_factory,
+        settings=settings,
+        coa_adapter=coa,
+        router_adapter=ok_router_adapter,
+        tenant_ctx=ctx,
+    )
+    assert open_report["detection"]["circuit_open"] is True
+    assert open_report["execution"]["executed"] == 0
+    with tenant_scoped_transaction(m11_6_4_session_factory, ctx) as session:
+        op3_after = session.scalar(
+            select(RecoveryOperation).where(RecoveryOperation.id == op_ids[2])
+        )
+        assert op3_after is not None
+        assert op3_after.status == "PENDING"
+        assert op3_after.attempts == 0
+        assert op3_after.execution_epoch == 0
+
+    # 3. Direct execute_recovery_operation() while circuit open also refuses without claiming.
+    direct_op3 = execute_recovery_operation(
+        m11_6_4_session_factory,
+        settings=settings,
+        coa_adapter=coa,
+        router_adapter=ok_router_adapter,
+        tenant_ctx=ctx,
+        operation_id=op_ids[2],
+    )
+    assert direct_op3.status == "PENDING"
+    assert direct_op3.attempts == 0
+    assert direct_op3.execution_epoch == 0
+
+    # 4. Explicitly approved manual replay STILL executes while automatic circuit breaker is open!
+    manual_op = approve_dead_letter_job_replay(
+        m11_6_4_session_factory,
+        settings=settings,
+        coa_adapter=coa,
+        router_adapter=ok_router_adapter,
+        tenant_ctx=ctx,
+        job_id=dl_job_id,
+        reason="Explicit operator replay during circuit-open window",
+        actor_type="SYSTEM_WORKER",
+    )
+    assert manual_op.status == "SUCCEEDED"
+    assert manual_op.attempts == 1
+    with tenant_scoped_transaction(m11_6_4_session_factory, ctx) as session:
+        j = session.scalar(select(ProvisioningJob).where(ProvisioningJob.id == dl_job_id))
+        assert j is not None and j.status == "SUCCEEDED" and j.attempts == 2
+

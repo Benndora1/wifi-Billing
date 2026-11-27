@@ -46,6 +46,13 @@ SUPPORTED_OUTBOX_EVENT_TYPES: tuple[str, ...] = (
     "payment.confirmed",
     "payment.refund_recorded",
 )
+_AUTOMATIC_ACTION_TYPES: frozenset[str] = frozenset(
+    {
+        "RETRY_PROVISIONING_JOB",
+        "DISPATCH_ORPHANED_OUTBOX",
+        "RECHECK_ROUTER_HEALTH",
+    }
+)
 
 _ACTIVATE_COMPATIBLE_SUB_STATUSES: frozenset[str] = frozenset(
     {"PENDING_ACTIVATION", "ACTIVE", "READY_FOR_FIRST_USE"}
@@ -960,6 +967,36 @@ def execute_recovery_operation(
         if op.status == "FAILED" and op.next_retry_at is not None and op.next_retry_at > db_now:
             return op
 
+        # Independently enforce per-tenant circuit breaker before claiming automatic operations.
+        # Explicitly approved manual replays remain executable subject to their own policy checks.
+        if op.action_type in _AUTOMATIC_ACTION_TYPES and _is_tenant_circuit_open(
+            session, tenant_id=tenant_ctx.tenant_id, settings=settings
+        ):
+            _append_recovery_event(
+                session,
+                tenant_id=tenant_ctx.tenant_id,
+                recovery_operation_id=op.id,
+                action_type=op.action_type,
+                target_resource_type=op.target_resource_type,
+                target_resource_id=op.target_resource_id,
+                event_type="SKIPPED_CIRCUIT_OPEN",
+                actor_type=actor_type,
+                actor_user_id=actor_uid,
+                status_before=op.status,
+                status_after=op.status,
+                execution_epoch=op.execution_epoch,
+                attempt_number=op.attempts,
+                replay_generation=op.replay_generation,
+                details_json={
+                    "threshold": settings.recovery_circuit_breaker_failure_threshold,
+                    "window_seconds": settings.recovery_circuit_breaker_window_seconds,
+                },
+                request_id=request_id,
+            )
+            session.flush()
+            session.refresh(op)
+            return op
+
         prior_status = op.status
         op.execution_epoch += 1
         claimed_epoch = op.execution_epoch
@@ -1315,20 +1352,46 @@ def run_tenant_recovery_sweep(
         request_id=request_id,
     )
 
-    # Collect due PENDING or due FAILED operations for this tenant up to eff_limit.
+    counts = {
+        "executed": 0,
+        "succeeded": 0,
+        "failed": 0,
+        "exhausted": 0,
+        "manual_review": 0,
+        "cancelled": 0,
+        "skipped_circuit_open": 0,
+        "skipped_not_eligible": 0,
+        "lease_lost": 0,
+    }
+
+    # Short-circuit immediately when the tenant circuit breaker is already open:
+    # never execute pre-existing PENDING or due FAILED automatic operations.
+    if detection["circuit_open"]:
+        return {
+            "tenant_id": tenant_ctx.tenant_id,
+            "supersession": supersession,
+            "detection": {
+                "created": len(detection["created_operation_ids"]),
+                "skipped_cooldown": detection["skipped_cooldown"],
+                "skipped_circuit_open": detection["skipped_circuit_open"],
+                "skipped_existing_active": detection["skipped_existing_active"],
+                "circuit_open": detection["circuit_open"],
+            },
+            "execution": counts,
+        }
+
+    # Collect due PENDING or due FAILED automatic operations for this tenant up to eff_limit.
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
-        due_op_ids = list(
-            session.scalars(
-                select(RecoveryOperation.id)
+        due_ops = list(
+            session.execute(
+                select(
+                    RecoveryOperation.id,
+                    RecoveryOperation.attempts,
+                    RecoveryOperation.execution_epoch,
+                )
                 .where(
                     RecoveryOperation.tenant_id == tenant_ctx.tenant_id,
-                    RecoveryOperation.action_type.in_(
-                        (
-                            "RETRY_PROVISIONING_JOB",
-                            "DISPATCH_ORPHANED_OUTBOX",
-                            "RECHECK_ROUTER_HEALTH",
-                        )
-                    ),
+                    RecoveryOperation.action_type.in_(tuple(_AUTOMATIC_ACTION_TYPES)),
                     (
                         (RecoveryOperation.status == "PENDING")
                         | (
@@ -1345,16 +1408,7 @@ def run_tenant_recovery_sweep(
             ).all()
         )
 
-    counts = {
-        "executed": 0,
-        "succeeded": 0,
-        "failed": 0,
-        "exhausted": 0,
-        "manual_review": 0,
-        "cancelled": 0,
-        "lease_lost": 0,
-    }
-    for oid in due_op_ids:
+    for oid, pre_attempts, pre_epoch in due_ops:
         try:
             op = execute_recovery_operation(
                 session_factory,
@@ -1365,6 +1419,17 @@ def run_tenant_recovery_sweep(
                 operation_id=oid,
                 request_id=request_id,
             )
+            if op.attempts == pre_attempts and op.execution_epoch == pre_epoch:
+                # Operation was not claimed (circuit opened mid-sweep, terminal, or not due).
+                with tenant_scoped_transaction(session_factory, tenant_ctx) as chk_session:
+                    if _is_tenant_circuit_open(
+                        chk_session, tenant_id=tenant_ctx.tenant_id, settings=settings
+                    ):
+                        counts["skipped_circuit_open"] += 1
+                    else:
+                        counts["skipped_not_eligible"] += 1
+                continue
+
             counts["executed"] += 1
             if op.status == "SUCCEEDED":
                 counts["succeeded"] += 1
@@ -1377,8 +1442,10 @@ def run_tenant_recovery_sweep(
             elif op.status == "CANCELLED":
                 counts["cancelled"] += 1
         except RecoveryOperationLeaseLostError:
+            counts["executed"] += 1
             counts["lease_lost"] += 1
         except RecoveryConflictError:
+            counts["skipped_not_eligible"] += 1
             continue
 
     return {
