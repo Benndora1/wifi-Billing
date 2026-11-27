@@ -364,7 +364,7 @@ def run_router_health_check(
         session.add(
             AuditLog(
                 tenant_id=tenant_ctx.tenant_id,
-                actor_user_id=tenant_ctx.user_id,
+                actor_user_id=tenant_ctx.user_id if tenant_ctx.user_id != UUID(int=0) else None,
                 action="network.router_health_checked",
                 resource_type="router",
                 resource_id=str(router.id),

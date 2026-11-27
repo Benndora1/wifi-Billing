@@ -17,6 +17,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings, get_settings
 from app.db.session import create_db_engine, create_session_factory
 from app.db.tenant_context import VerifiedTenantContext
+from app.integrations.routers.base import RouterAdapter
+from app.integrations.routers.mikrotik.adapter import MikroTikRouterAdapter
+from app.modules.monitoring.network_monitoring_service import poll_tenant_routers_health
 from app.modules.monitoring.reconciliation_service import run_tenant_reconciliation
 from app.modules.monitoring.worker_lifecycle import (
     WorkerLifecycleManager,
@@ -166,3 +169,46 @@ def _reconcile_tenant_task(
 reconcile_tenant_task = celery_app.task(
     name="workers.celery_app.reconcile_tenant_task",
 )(_reconcile_tenant_task)
+
+
+def _get_worker_router_adapter() -> RouterAdapter:
+    return MikroTikRouterAdapter()
+
+
+def _poll_tenant_routers_health_task(
+    tenant_id: str,
+    batch_size: int = 20,
+    max_routers: int = 100,
+    max_concurrency: int = 4,
+) -> dict[str, Any]:
+    """Bounded tenant-scoped router health sweep executed via existing Celery infrastructure."""
+    ctx = VerifiedTenantContext(
+        tenant_id=UUID(tenant_id),
+        user_id=UUID(int=0),
+        membership_id=UUID(int=0),
+    )
+    sweep = poll_tenant_routers_health(
+        _worker_session_factory,
+        settings=_settings,
+        adapter=_get_worker_router_adapter(),
+        tenant_ctx=ctx,
+        batch_size=batch_size,
+        max_routers=max_routers,
+        max_concurrency=max_concurrency,
+    )
+    return {
+        "tenant_id": str(sweep["tenant_id"]),
+        "total_eligible": sweep["total_eligible"],
+        "polled": sweep["polled"],
+        "online": sweep["online"],
+        "degraded": sweep["degraded"],
+        "offline": sweep["offline"],
+        "skipped_in_progress": sweep["skipped_in_progress"],
+        "errors": sweep["errors"],
+        "truncated_by_limit": sweep["truncated_by_limit"],
+    }
+
+
+poll_tenant_routers_health_task = celery_app.task(
+    name="workers.celery_app.poll_tenant_routers_health_task",
+)(_poll_tenant_routers_health_task)

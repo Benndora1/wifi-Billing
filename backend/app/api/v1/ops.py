@@ -5,8 +5,10 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.api.v1.routers import get_router_adapter
 from app.core.config import Settings, get_settings
 from app.db.tenant_context import VerifiedTenantContext
+from app.integrations.routers.base import RouterAdapter
 from app.modules.identity.dependencies import (
     AuthenticatedPrincipal,
     get_db_session_factory,
@@ -14,6 +16,13 @@ from app.modules.identity.dependencies import (
     require_tenant_permission,
 )
 from app.modules.identity.service import AuthError, ConflictError
+from app.modules.monitoring.network_monitoring_service import (
+    get_tenant_network_summary,
+    get_tenant_radius_operational_summary,
+    get_tenant_router_diagnostics,
+    list_tenant_monitored_routers,
+    poll_tenant_routers_health,
+)
 from app.modules.monitoring.reconciliation_service import (
     get_reconciliation_finding,
     get_reconciliation_run,
@@ -25,12 +34,18 @@ from app.modules.monitoring.reconciliation_service import (
 )
 from app.modules.monitoring.schemas import (
     JobsSummaryResponse,
+    MonitoredRoutersPageResponse,
+    NetworkFleetSummaryResponse,
     QueueChannelMetrics,
+    RadiusOperationalSummaryResponse,
     ReconciliationFindingResponse,
     ReconciliationFindingReviewRequest,
     ReconciliationRunRequest,
     ReconciliationRunResponse,
     ReconciliationSummaryResponse,
+    RouterDiagnosticsResponse,
+    RouterPollRequest,
+    RouterPollSweepResponse,
     StuckJobItem,
     StuckJobsResponse,
     TenantQueuesResponse,
@@ -307,3 +322,119 @@ def get_reconciliation_summary_endpoint(
     """Return tenant-scoped reconciliation summary across classifications, severities, and rules."""
     summary = get_reconciliation_summary(session_factory, tenant_ctx=tenant_ctx)
     return ReconciliationSummaryResponse.model_validate(summary)
+
+
+# ---------------------------------------------------------------------------
+# Milestone 11.5: Network Infrastructure Monitoring & Bounded Polling Endpoints
+# ---------------------------------------------------------------------------
+@ops_router.get("/network/summary", response_model=NetworkFleetSummaryResponse)
+def get_network_summary_endpoint(
+    tenant_ctx: Annotated[VerifiedTenantContext, Depends(require_tenant_permission("ops.read"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    coa_window_hours: Annotated[int | None, Query(ge=1, le=168)] = None,
+) -> NetworkFleetSummaryResponse:
+    """Tenant-scoped read-only network fleet and site health summary."""
+    summary = get_tenant_network_summary(
+        session_factory,
+        tenant_ctx=tenant_ctx,
+        settings=settings,
+        coa_window_hours=coa_window_hours,
+    )
+    return NetworkFleetSummaryResponse.model_validate(summary)
+
+
+@ops_router.get("/network/routers", response_model=MonitoredRoutersPageResponse)
+def list_monitored_routers_endpoint(
+    tenant_ctx: Annotated[VerifiedTenantContext, Depends(require_tenant_permission("ops.read"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    status: str | None = None,
+    site_id: UUID | None = None,
+    only_unhealthy: bool = False,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> MonitoredRoutersPageResponse:
+    """Tenant-scoped paginated read-only router monitoring list."""
+    page = list_tenant_monitored_routers(
+        session_factory,
+        tenant_ctx=tenant_ctx,
+        settings=settings,
+        status_filter=status,
+        site_id=site_id,
+        only_unhealthy=only_unhealthy,
+        limit=limit,
+        offset=offset,
+    )
+    return MonitoredRoutersPageResponse.model_validate(page)
+
+
+@ops_router.get("/network/routers/{router_id}", response_model=RouterDiagnosticsResponse)
+def get_router_diagnostics_endpoint(
+    router_id: UUID,
+    tenant_ctx: Annotated[VerifiedTenantContext, Depends(require_tenant_permission("ops.read"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    history_limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    coa_window_hours: Annotated[int | None, Query(ge=1, le=168)] = None,
+) -> RouterDiagnosticsResponse:
+    """Tenant-scoped read-only detailed operational diagnostics for one router."""
+    try:
+        diag = get_tenant_router_diagnostics(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            settings=settings,
+            router_id=router_id,
+            history_limit=history_limit,
+            coa_window_hours=coa_window_hours,
+        )
+    except AuthError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    return RouterDiagnosticsResponse.model_validate(diag)
+
+
+@ops_router.get("/network/radius", response_model=RadiusOperationalSummaryResponse)
+def get_radius_operational_summary_endpoint(
+    tenant_ctx: Annotated[VerifiedTenantContext, Depends(require_tenant_permission("ops.read"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    window_hours: Annotated[int | None, Query(ge=1, le=168)] = None,
+) -> RadiusOperationalSummaryResponse:
+    """Tenant-scoped read-only FreeRADIUS, accounting, NAS sync & CoA operational summary."""
+    summary = get_tenant_radius_operational_summary(
+        session_factory,
+        tenant_ctx=tenant_ctx,
+        settings=settings,
+        window_hours=window_hours,
+    )
+    return RadiusOperationalSummaryResponse.model_validate(summary)
+
+
+@ops_router.post("/network/routers/poll", response_model=RouterPollSweepResponse)
+def poll_tenant_routers_endpoint(
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("network.routers.check"))
+    ],
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    adapter: Annotated[RouterAdapter, Depends(get_router_adapter)],
+    payload: RouterPollRequest | None = None,
+) -> RouterPollSweepResponse:
+    """Bounded on-demand router health poll (requires separate network.routers.check permission)."""
+    req = payload or RouterPollRequest()
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID")
+    sweep = poll_tenant_routers_health(
+        session_factory,
+        settings=settings,
+        adapter=adapter,
+        tenant_ctx=tenant_ctx,
+        batch_size=req.batch_size,
+        max_routers=req.max_routers,
+        max_concurrency=req.max_concurrency,
+        request_id=request_id,
+    )
+    return RouterPollSweepResponse.model_validate(sweep)

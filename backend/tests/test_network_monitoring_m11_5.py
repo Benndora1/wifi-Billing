@@ -1,0 +1,798 @@
+import threading
+import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, select, text
+from sqlalchemy.orm import Session, sessionmaker
+
+import workers.celery_app as celery_mod
+from app.api.v1.auth import get_login_throttler
+from app.api.v1.routers import get_router_adapter
+from app.core.config import Settings, get_settings
+from app.db.session import create_db_engine, create_session_factory
+from app.db.tenant_context import (
+    VerifiedPlatformAdminContext,
+    VerifiedTenantContext,
+    platform_admin_transaction,
+    tenant_scoped_transaction,
+)
+from app.integrations.routers.base import RouterConnectionConfig, RouterHealthResult
+from app.main import create_app
+from app.modules.identity.dependencies import get_db_session_factory
+from app.modules.identity.models import User
+from app.modules.identity.security import hash_password
+from app.modules.identity.throttling import LoginThrottler
+from app.modules.monitoring.network_monitoring_service import poll_tenant_routers_health
+from app.modules.network.models import (
+    NetworkSession,
+    NetworkSite,
+    Router,
+    RouterHealthMetric,
+)
+from app.modules.radius.models import RadiusNas
+from app.modules.subscriptions.models import (
+    AccountingAnomaly,
+    AccountingEventReceipt,
+    DisconnectAttempt,
+    Subscription,
+)
+
+
+class _StubRouterAdapter:
+    """Deterministic in-memory RouterAdapter for bounded polling & overlap tests."""
+
+    def __init__(
+        self,
+        *,
+        slow_host: str | None = None,
+        delay_seconds: float = 0.0,
+        fail_host: str | None = None,
+        entered_event: threading.Event | None = None,
+    ) -> None:
+        self.slow_host = slow_host
+        self.delay_seconds = delay_seconds
+        self.fail_host = fail_host
+        self.entered_event = entered_event
+        self.seen_hosts: list[str] = []
+        self._lock = threading.Lock()
+
+    def check_health(self, config: RouterConnectionConfig) -> RouterHealthResult:
+        with self._lock:
+            self.seen_hosts.append(config.host)
+        if self.slow_host and config.host == self.slow_host:
+            if self.entered_event is not None:
+                self.entered_event.set()
+            time.sleep(self.delay_seconds)
+        if self.fail_host and config.host == self.fail_host:
+            raise RuntimeError(
+                f"Failed connecting to https://admin:TOP_SECRET_PW@{config.host}:8729/rest"
+            )
+        return RouterHealthResult(
+            reachable=True,
+            status="ONLINE",
+            latency_ms=28,
+            cpu_load_pct=22,
+            memory_used_pct=41,
+            uptime_seconds=86400,
+            reported_identity=config.expected_identity or "mt-stub",
+            reported_version="7.16.1",
+            identity_verified=True,
+        )
+
+
+@pytest.fixture(scope="module")
+def m11_5_engine() -> Iterator[Engine]:
+    settings = get_settings()
+    engine = create_db_engine(settings.database_url, pool_size=6, max_overflow=6)
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as exc:  # pragma: no cover
+        engine.dispose()
+        pytest.skip(f"PostgreSQL unavailable for M11.5 tests: {exc}")
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture()
+def m11_5_session_factory(m11_5_engine: Engine) -> sessionmaker[Session]:
+    return create_session_factory(m11_5_engine)
+
+
+@pytest.fixture()
+def m11_5_env(
+    m11_5_session_factory: sessionmaker[Session],
+) -> Iterator[dict[str, object]]:
+    base = get_settings()
+    settings = Settings(
+        app_name="WiFiFlow M11.5 Network Monitoring API",
+        app_env="test",
+        database_url=base.database_url,
+        redis_url="redis://127.0.0.1:1/0",
+        app_secret_key="test-secret-key-at-least-32-bytes-long-012345",
+        login_max_attempts_per_window=100,
+        router_health_stale_seconds=300,
+        router_cpu_warning_pct=85,
+        router_memory_warning_pct=85,
+        router_latency_warning_ms=500,
+        network_session_interim_stale_seconds=600,
+        coa_metrics_window_hours=24,
+        cookie_secure=False,
+        auth_expose_dev_tokens=True,
+    )
+    stub_adapter = _StubRouterAdapter()
+    app = create_app(settings)
+    throttler = LoginThrottler(settings)
+    app.dependency_overrides[get_db_session_factory] = lambda: m11_5_session_factory
+    app.dependency_overrides[get_login_throttler] = lambda: throttler
+    app.dependency_overrides[get_router_adapter] = lambda: stub_adapter
+    client = TestClient(app)
+
+    suffix = uuid4().hex[:8]
+    password = "StrongPassword123!"
+    admin_email = f"m115-admin-{suffix}@example.com"
+    owner_a_email = f"m115-owner-a-{suffix}@example.com"
+    owner_b_email = f"m115-owner-b-{suffix}@example.com"
+    plan_code = f"m115-plan-{suffix}"
+
+    with m11_5_session_factory() as session, session.begin():
+        admin = User(
+            email=admin_email,
+            full_name="M11.5 Admin",
+            password_hash=hash_password(password),
+            is_active=True,
+            is_platform_admin=True,
+        )
+        session.add(admin)
+        session.flush()
+        admin_id = admin.id
+
+    admin_tok = client.post(
+        "/api/v1/auth/token", json={"email": admin_email, "password": password}
+    ).json()["access_token"]
+    admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+
+    plan_id = client.post(
+        "/api/v1/platform/saas-plans",
+        headers=admin_hdr,
+        json={
+            "code": plan_code,
+            "name": "M11.5 Plan",
+            "monthly_price": "5000.00",
+            "currency_code": "KES",
+        },
+    ).json()["id"]
+
+    t_a = client.post(
+        "/api/v1/platform/tenants",
+        headers=admin_hdr,
+        json={
+            "name": "M11.5 ISP A",
+            "slug": f"m115-a-{suffix}",
+            "saas_plan_code": plan_code,
+            "subscription_status": "ACTIVE",
+            "owner_email": owner_a_email,
+            "owner_full_name": "Owner A",
+            "owner_password": password,
+        },
+    ).json()
+    t_b = client.post(
+        "/api/v1/platform/tenants",
+        headers=admin_hdr,
+        json={
+            "name": "M11.5 ISP B",
+            "slug": f"m115-b-{suffix}",
+            "saas_plan_code": plan_code,
+            "subscription_status": "ACTIVE",
+            "owner_email": owner_b_email,
+            "owner_full_name": "Owner B",
+            "owner_password": password,
+        },
+    ).json()
+    tenant_a_id = UUID(t_a["tenant"]["id"])
+    tenant_b_id = UUID(t_b["tenant"]["id"])
+
+    tok_a = client.post(
+        "/api/v1/auth/token", json={"email": owner_a_email, "password": password}
+    ).json()["access_token"]
+    tok_b = client.post(
+        "/api/v1/auth/token", json={"email": owner_b_email, "password": password}
+    ).json()["access_token"]
+    hdr_a = {"Authorization": f"Bearer {tok_a}"}
+    hdr_b = {"Authorization": f"Bearer {tok_b}"}
+
+    ctx_a = VerifiedTenantContext(
+        tenant_id=tenant_a_id, user_id=UUID(int=0), membership_id=UUID(int=0)
+    )
+    ctx_b = VerifiedTenantContext(
+        tenant_id=tenant_b_id, user_id=UUID(int=0), membership_id=UUID(int=0)
+    )
+
+    yield {
+        "app": app,
+        "client": client,
+        "settings": settings,
+        "stub_adapter": stub_adapter,
+        "hdr_a": hdr_a,
+        "hdr_b": hdr_b,
+        "tenant_a_id": tenant_a_id,
+        "tenant_b_id": tenant_b_id,
+        "ctx_a": ctx_a,
+        "ctx_b": ctx_b,
+        "suffix": suffix,
+        "password": password,
+    }
+
+    admin_ctx = VerifiedPlatformAdminContext(actor_user_id=admin_id, reason="M11.5 test cleanup")
+    with platform_admin_transaction(
+        m11_5_session_factory, admin_ctx, record_audit=False
+    ) as session:
+        tids = [tenant_a_id, tenant_b_id]
+        for stmt in [
+            "DELETE FROM public.disconnect_attempts WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.accounting_anomalies WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.accounting_event_receipts WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.subscriptions WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.package_snapshots WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.internet_packages WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.bandwidth_profiles WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM network.network_sessions WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM network.router_health_metrics WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM radius.nas WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM network.router_credentials WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM network.routers WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM network.network_sites WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.network_accounts WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.customers WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.tenant_subscriptions WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.tenant_settings WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.tenant_domains WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.user_roles WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.tenant_memberships WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM audit.audit_logs WHERE tenant_id = ANY(:tids)",
+            "DELETE FROM public.tenants WHERE id = ANY(:tids)",
+        ]:
+            session.execute(text(stmt), {"tids": tids})
+        session.execute(
+            text("DELETE FROM public.saas_plans WHERE id = :pid"), {"pid": UUID(plan_id)}
+        )
+
+
+def test_m11_5_fleet_summary_diagnostics_reboot_radius_and_security(
+    m11_5_session_factory: sessionmaker[Session],
+    m11_5_env: dict[str, object],
+) -> None:
+    """Verify fleet summary, pagination, diagnostics, reboot detection, RADIUS/CoA & RLS."""
+    client = m11_5_env["client"]
+    hdr_a = m11_5_env["hdr_a"]
+    hdr_b = m11_5_env["hdr_b"]
+    tenant_a_id = m11_5_env["tenant_a_id"]
+    ctx_a = m11_5_env["ctx_a"]
+    suffix = str(m11_5_env["suffix"])
+    assert isinstance(client, TestClient) and isinstance(hdr_a, dict) and isinstance(hdr_b, dict)
+    assert isinstance(tenant_a_id, UUID) and isinstance(ctx_a, VerifiedTenantContext)
+
+    # Seed customer/account/package/snapshot/subscription for DisconnectAttempt FK
+    cust_id = UUID(
+        client.post(
+            "/api/v1/customers",
+            headers=hdr_a,
+            json={
+                "customer_code": f"M115-{suffix}",
+                "customer_type": "REGISTERED",
+                "full_name": "NetOps User",
+            },
+        ).json()["id"]
+    )
+    acct_id = UUID(
+        client.post(
+            f"/api/v1/customers/{cust_id}/network-accounts",
+            headers=hdr_a,
+            json={"account_type": "HOTSPOT", "username": f"m115u_{suffix}"},
+        ).json()["id"]
+    )
+    bw_id = client.post(
+        "/api/v1/bandwidth-profiles",
+        headers=hdr_a,
+        json={
+            "name": "M11.5 10M",
+            "code": f"m115-10m-{suffix}",
+            "download_kbps": 10240,
+            "upload_kbps": 5120,
+        },
+    ).json()["id"]
+    pkg_id = client.post(
+        "/api/v1/internet-packages",
+        headers=hdr_a,
+        json={
+            "bandwidth_profile_id": bw_id,
+            "name": "M11.5 Daily",
+            "code": f"m115-day-{suffix}",
+            "package_type": "TIME_BASED",
+            "price": "100.00",
+            "currency_code": "KES",
+            "validity_minutes": 1440,
+            "validity_start_policy": "PAYMENT_CONFIRMATION",
+            "is_unlimited": False,
+        },
+    ).json()["id"]
+    snap_id = UUID(
+        client.post(f"/api/v1/internet-packages/{pkg_id}/snapshots", headers=hdr_a).json()["id"]
+    )
+
+    with tenant_scoped_transaction(m11_5_session_factory, ctx_a) as session:
+        site_1 = NetworkSite(
+            tenant_id=tenant_a_id,
+            name="POP Nairobi West",
+            code=f"pop-nw-{suffix}",
+            status="ACTIVE",
+        )
+        session.add(site_1)
+        session.flush()
+        site_1_id = site_1.id
+
+    # Register 3 routers via real API (AES-256-GCM encrypted credentials)
+    api_secret = "ULTRA_SECRET_ROUTER_PW_999"
+    rad_secret = "ULTRA_SECRET_RADIUS_KEY_888"
+
+    def _reg_router(name: str, nas_id: str, ip: str, site: UUID | None) -> UUID:
+        res = client.post(
+            "/api/v1/routers",
+            headers=hdr_a,
+            json={
+                "name": name,
+                "vendor": "MIKROTIK",
+                "site_id": str(site) if site else None,
+                "management_host": ip,
+                "management_port": 8729,
+                "use_tls": True,
+                "nas_identifier": nas_id,
+                "nas_ip_address": ip,
+                "coa_port": 3799,
+                "api_username": "wiflow_ro",
+                "api_password": api_secret,
+                "radius_shared_secret": rad_secret,
+            },
+        )
+        assert res.status_code == 201
+        return UUID(res.json()["id"])
+
+    r_ok_id = _reg_router("Core-A", f"nas-ok-{suffix}", "10.10.0.1", site_1_id)
+    r_warn_id = _reg_router("Edge-B", f"nas-warn-{suffix}", "10.10.0.2", site_1_id)
+    r_off_id = _reg_router("Relay-C", f"nas-off-{suffix}", "10.10.0.3", None)
+    r_maint_id = _reg_router("Spare-D", f"nas-maint-{suffix}", "10.10.0.4", None)
+
+    now = datetime.now(UTC)
+    with tenant_scoped_transaction(m11_5_session_factory, ctx_a) as session:
+        sub = Subscription(
+            tenant_id=tenant_a_id,
+            customer_id=cust_id,
+            network_account_id=acct_id,
+            package_snapshot_id=snap_id,
+            status="ACTIVE",
+            validity_start_policy="PAYMENT_CONFIRMATION",
+        )
+        session.add(sub)
+        session.flush()
+
+        # Sync radius.nas ONLY for r_ok and r_warn (leave r_off unsynced)
+        session.add_all(
+            [
+                RadiusNas(
+                    nasname="10.10.0.1",
+                    shortname=f"nas-ok-{suffix}",
+                    type="other",
+                    secret=rad_secret,
+                    tenant_id=tenant_a_id,
+                    router_id=r_ok_id,
+                ),
+                RadiusNas(
+                    nasname="10.10.0.2",
+                    shortname=f"nas-warn-{suffix}",
+                    type="other",
+                    secret=rad_secret,
+                    tenant_id=tenant_a_id,
+                    router_id=r_warn_id,
+                ),
+            ]
+        )
+
+        # Update router states
+        for rid, st, lhc, err in [
+            (r_ok_id, "ONLINE", now - timedelta(seconds=30), None),
+            (r_warn_id, "ONLINE", now - timedelta(seconds=20), None),
+            (
+                r_off_id,
+                "OFFLINE",
+                now - timedelta(minutes=15),
+                f"Failed connecting to https://wiflow_ro:{api_secret}@10.10.0.3:8729/rest",
+            ),
+            (r_maint_id, "MAINTENANCE", None, None),
+        ]:
+            row = session.scalar(select(Router).where(Router.id == rid))
+            assert row is not None
+            row.status = st
+            row.last_health_check_at = lhc
+            row.last_health_error = err
+
+        # Metrics:
+        # - r_ok: 2 consecutive ONLINE checks with increasing uptime (NO reboot!)
+        # - r_warn: 2 consecutive ONLINE checks with uptime DROP (50000 -> 120) + pressure
+        # - r_off: 2 consecutive OFFLINE checks (consecutive_failures == 2, NO false reboot!)
+        session.add_all(
+            [
+                RouterHealthMetric(
+                    tenant_id=tenant_a_id,
+                    router_id=r_ok_id,
+                    status="ONLINE",
+                    latency_ms=15,
+                    cpu_load_pct=20,
+                    memory_used_pct=30,
+                    uptime_seconds=1000,
+                    checked_at=now - timedelta(minutes=2),
+                ),
+                RouterHealthMetric(
+                    tenant_id=tenant_a_id,
+                    router_id=r_ok_id,
+                    status="ONLINE",
+                    latency_ms=18,
+                    cpu_load_pct=25,
+                    memory_used_pct=35,
+                    uptime_seconds=1120,
+                    checked_at=now - timedelta(seconds=30),
+                ),
+                RouterHealthMetric(
+                    tenant_id=tenant_a_id,
+                    router_id=r_warn_id,
+                    status="ONLINE",
+                    latency_ms=120,
+                    cpu_load_pct=50,
+                    memory_used_pct=60,
+                    uptime_seconds=50000,
+                    checked_at=now - timedelta(minutes=3),
+                ),
+                RouterHealthMetric(
+                    tenant_id=tenant_a_id,
+                    router_id=r_warn_id,
+                    status="ONLINE",
+                    latency_ms=650,
+                    cpu_load_pct=92,
+                    memory_used_pct=88,
+                    uptime_seconds=120,
+                    checked_at=now - timedelta(seconds=20),
+                ),
+                RouterHealthMetric(
+                    tenant_id=tenant_a_id,
+                    router_id=r_off_id,
+                    status="OFFLINE",
+                    error_message=f"Timeout for https://user:{api_secret}@10.10.0.3:8729",
+                    checked_at=now - timedelta(minutes=20),
+                ),
+                RouterHealthMetric(
+                    tenant_id=tenant_a_id,
+                    router_id=r_off_id,
+                    status="OFFLINE",
+                    error_message=f"Timeout for https://user:{api_secret}@10.10.0.3:8729",
+                    checked_at=now - timedelta(minutes=15),
+                ),
+            ]
+        )
+
+        # Active sessions: 1 fresh on r_ok, 1 suspected stale on r_warn
+        session.add_all(
+            [
+                NetworkSession(
+                    tenant_id=tenant_a_id,
+                    router_id=r_ok_id,
+                    network_account_id=acct_id,
+                    acct_unique_id=f"u-fresh-{suffix}",
+                    acct_session_id="s-fresh",
+                    username=f"m115u_{suffix}",
+                    nas_ip_address="10.10.0.1",
+                    status="ACTIVE",
+                    started_at=now - timedelta(minutes=5),
+                    last_interim_at=now - timedelta(seconds=60),
+                ),
+                NetworkSession(
+                    tenant_id=tenant_a_id,
+                    router_id=r_warn_id,
+                    network_account_id=acct_id,
+                    acct_unique_id=f"u-stale-{suffix}",
+                    acct_session_id="s-stale",
+                    username=f"m115u_{suffix}",
+                    nas_ip_address="10.10.0.2",
+                    status="ACTIVE",
+                    started_at=now - timedelta(hours=2),
+                    last_interim_at=now - timedelta(minutes=30),
+                ),
+            ]
+        )
+
+        # Accounting receipts (T1 & T3) + 1 open anomaly on r_warn
+        session.add_all(
+            [
+                AccountingEventReceipt(
+                    tenant_id=tenant_a_id,
+                    router_id=r_ok_id,
+                    event_key=f"ev-t1-{suffix}",
+                    tier="T1",
+                    confidence_level="DETERMINISTIC",
+                    acct_status_type="Interim-Update",
+                    acct_session_id="s-fresh",
+                    processing_status="APPLIED",
+                    received_at=now - timedelta(seconds=60),
+                ),
+                AccountingEventReceipt(
+                    tenant_id=tenant_a_id,
+                    router_id=r_warn_id,
+                    event_key=f"ev-t3-{suffix}",
+                    tier="T3",
+                    confidence_level="BEST_EFFORT_HEURISTIC",
+                    acct_status_type="Interim-Update",
+                    acct_session_id="s-stale",
+                    processing_status="APPLIED",
+                    received_at=now - timedelta(minutes=10),
+                ),
+                AccountingAnomaly(
+                    tenant_id=tenant_a_id,
+                    router_id=r_warn_id,
+                    subscription_id=sub.id,
+                    anomaly_type="AMBIGUOUS_COUNTER_REGRESSION",
+                    resolution_status="OPEN",
+                ),
+            ]
+        )
+
+        # CoA attempts in 24h window: 1 ACKED (40ms) on r_ok, 1 TIMED_OUT (3000ms) on r_warn
+        session.add_all(
+            [
+                DisconnectAttempt(
+                    tenant_id=tenant_a_id,
+                    subscription_id=sub.id,
+                    router_id=r_ok_id,
+                    acct_session_id="s-fresh",
+                    outcome="ACKED",
+                    latency_ms=40,
+                    created_at=now - timedelta(minutes=5),
+                ),
+                DisconnectAttempt(
+                    tenant_id=tenant_a_id,
+                    subscription_id=sub.id,
+                    router_id=r_warn_id,
+                    acct_session_id="s-stale",
+                    outcome="TIMED_OUT",
+                    latency_ms=3000,
+                    created_at=now - timedelta(minutes=4),
+                ),
+            ]
+        )
+
+    # 1. Fleet & site summary
+    sum_res = client.get("/api/v1/ops/network/summary", headers=hdr_a)
+    assert sum_res.status_code == 200
+    body = sum_res.json()
+    assert body["overall_status"] == "DEGRADED"
+    assert body["total_routers"] == 4
+    assert body["online_routers"] == 2
+    assert body["offline_routers"] == 1
+    assert body["maintenance_routers"] == 1
+    assert body["stale_health_check_routers"] == 1  # r_off only (MAINTENANCE excluded)
+    assert body["resource_pressure_routers"] == 1  # r_warn
+    assert body["active_sessions"] == 2
+    assert body["suspected_stale_sessions"] == 1
+    assert body["suspected_stale_session_threshold_seconds"] == 600
+    assert body["open_accounting_anomalies"] == 1
+    assert body["coa_summary"]["window_hours"] == 24
+    assert body["coa_summary"]["total_attempts"] == 2
+    assert body["coa_summary"]["acked"] == 1
+    assert body["coa_summary"]["timed_out"] == 1
+    assert body["coa_summary"]["ack_rate_pct"] == 50.0
+    assert len(body["sites"]) == 2
+
+    # 2. Paginated router list & filters
+    page1 = client.get("/api/v1/ops/network/routers?limit=2&offset=0", headers=hdr_a).json()
+    page2 = client.get("/api/v1/ops/network/routers?limit=2&offset=2", headers=hdr_a).json()
+    assert page1["total"] == 4
+    assert len(page1["items"]) == 2 and len(page2["items"]) == 2
+    unhealthy = client.get(
+        "/api/v1/ops/network/routers?only_unhealthy=true", headers=hdr_a
+    ).json()
+    assert {UUID(i["router_id"]) for i in unhealthy["items"]} == {r_warn_id, r_off_id}
+    site_filtered = client.get(
+        f"/api/v1/ops/network/routers?site_id={site_1_id}", headers=hdr_a
+    ).json()
+    assert {UUID(i["router_id"]) for i in site_filtered["items"]} == {r_ok_id, r_warn_id}
+
+    # 3. Detailed per-router diagnostics: reboot, pressure, consecutive failures, secret redaction
+    diag_warn = client.get(f"/api/v1/ops/network/routers/{r_warn_id}", headers=hdr_a).json()
+    assert diag_warn["reboot_detected"] is True
+    assert diag_warn["previous_uptime_seconds"] == 50000
+    assert diag_warn["current_uptime_seconds"] == 120
+    assert diag_warn["cpu_pressure"] is True
+    assert diag_warn["memory_pressure"] is True
+    assert diag_warn["latency_pressure"] is True
+    assert diag_warn["suspected_stale_sessions"] == 1
+    assert diag_warn["credential_readiness"]["has_api_credential"] is True
+    assert diag_warn["credential_readiness"]["has_radius_nas_secret"] is True
+    assert diag_warn["credential_readiness"]["nas_synchronized"] is True
+
+    diag_ok = client.get(f"/api/v1/ops/network/routers/{r_ok_id}", headers=hdr_a).json()
+    assert diag_ok["reboot_detected"] is False
+    assert diag_ok["consecutive_failures"] == 0
+
+    diag_off_res = client.get(f"/api/v1/ops/network/routers/{r_off_id}", headers=hdr_a)
+    assert diag_off_res.status_code == 200
+    diag_off = diag_off_res.json()
+    assert diag_off["consecutive_failures"] == 2
+    assert diag_off["reboot_detected"] is False
+    assert diag_off["credential_readiness"]["nas_synchronized"] is False
+    # Zero secrets or passwords leaked in ANY response!
+    raw_text = diag_off_res.text + sum_res.text
+    assert api_secret not in raw_text
+    assert rad_secret not in raw_text
+
+    # 4. FreeRADIUS, accounting, NAS sync & CoA summary
+    rad_res = client.get("/api/v1/ops/network/radius", headers=hdr_a)
+    assert rad_res.status_code == 200
+    rad_body = rad_res.json()
+    assert rad_body["total_non_maintenance_routers"] == 3
+    assert rad_body["nas_synchronized_routers"] == 2
+    assert rad_body["nas_unsynchronized_router_ids"] == [str(r_off_id)]
+    assert rad_body["accounting_receipts_in_window"] == 2
+    assert rad_body["accounting_receipts_by_tier"] == {"T1": 1, "T3": 1}
+    assert rad_body["open_accounting_anomalies"] == 1
+    assert rad_body["open_anomalies_by_type"] == {"AMBIGUOUS_COUNTER_REGRESSION": 1}
+    assert rad_body["coa_summary"]["total_attempts"] == 2
+
+    # 5. Strict tenant isolation & unauthenticated rejection
+    for path in [
+        "/api/v1/ops/network/summary",
+        "/api/v1/ops/network/routers",
+        f"/api/v1/ops/network/routers/{r_ok_id}",
+        "/api/v1/ops/network/radius",
+    ]:
+        assert client.get(path).status_code == 401
+    assert client.post("/api/v1/ops/network/routers/poll").status_code == 401
+
+    assert client.get(f"/api/v1/ops/network/routers/{r_ok_id}", headers=hdr_b).status_code == 404
+    assert client.get("/api/v1/ops/network/summary", headers=hdr_b).json()["total_routers"] == 0
+    assert client.get("/api/v1/ops/network/routers", headers=hdr_b).json()["items"] == []
+    assert (
+        client.get("/api/v1/ops/network/radius", headers=hdr_b).json()[
+            "total_non_maintenance_routers"
+        ]
+        == 0
+    )
+
+
+def test_m11_5_bounded_polling_overlap_protection_and_celery_task(
+    m11_5_session_factory: sessionmaker[Session],
+    m11_5_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify bounded polling, MAINTENANCE skip, overlap protection, error sanitization & Celery."""
+    client = m11_5_env["client"]
+    settings = m11_5_env["settings"]
+    hdr_a = m11_5_env["hdr_a"]
+    hdr_b = m11_5_env["hdr_b"]
+    tenant_a_id = m11_5_env["tenant_a_id"]
+    ctx_a = m11_5_env["ctx_a"]
+    suffix = str(m11_5_env["suffix"])
+    assert isinstance(client, TestClient) and isinstance(settings, Settings)
+    assert isinstance(hdr_a, dict) and isinstance(hdr_b, dict)
+    assert isinstance(tenant_a_id, UUID) and isinstance(ctx_a, VerifiedTenantContext)
+
+    # Verify Celery task is registered and discoverable (and NOT on beat_schedule!)
+    task_name = "workers.celery_app.poll_tenant_routers_health_task"
+    assert task_name in celery_mod.celery_app.tasks
+    assert celery_mod.celery_app.tasks[task_name].name == task_name
+    assert all(
+        entry.get("task") != task_name
+        for entry in celery_mod.celery_app.conf.beat_schedule.values()
+    )
+
+    # Seed 3 routers in Tenant A (1 slow, 1 failing, 1 MAINTENANCE) + 1 router in Tenant B
+    def _reg(hdr: dict[str, str], name: str, nas: str, ip: str) -> UUID:
+        res = client.post(
+            "/api/v1/routers",
+            headers=hdr,
+            json={
+                "name": name,
+                "vendor": "MIKROTIK",
+                "management_host": ip,
+                "management_port": 8729,
+                "use_tls": True,
+                "nas_identifier": nas,
+                "nas_ip_address": ip,
+                "coa_port": 3799,
+                "api_username": "ro",
+                "api_password": "POLL_SECRET_PASSWORD_777",
+                "radius_shared_secret": "POLL_RADIUS_SECRET_777",
+            },
+        )
+        assert res.status_code == 201
+        return UUID(res.json()["id"])
+
+    _reg(hdr_a, "Poll-1", f"p1-{suffix}", "10.20.0.1")
+    _reg(hdr_a, "Poll-2", f"p2-{suffix}", "10.20.0.2")
+    r_maint_id = _reg(hdr_a, "Poll-Maint", f"pm-{suffix}", "10.20.0.3")
+    _reg(hdr_b, "TenantB-Router", f"pb-{suffix}", "10.30.0.1")
+
+    with tenant_scoped_transaction(m11_5_session_factory, ctx_a) as session:
+        rm = session.scalar(select(Router).where(Router.id == r_maint_id))
+        assert rm is not None
+        rm.status = "MAINTENANCE"
+
+    # 1. On-demand API poll with max_routers=1 enforces invocation bound & sets truncated_by_limit
+    poll_res = client.post(
+        "/api/v1/ops/network/routers/poll",
+        headers=hdr_a,
+        json={"batch_size": 1, "max_routers": 1, "max_concurrency": 1},
+    )
+    assert poll_res.status_code == 200
+    poll_body = poll_res.json()
+    assert poll_body["total_eligible"] == 1
+    assert poll_body["polled"] == 1
+    assert poll_body["online"] == 1
+    assert poll_body["truncated_by_limit"] is True
+
+    # 2. Overlapping polls on the same router skip in-progress checks cleanly (zero overlap!)
+    entered = threading.Event()
+    slow_adapter = _StubRouterAdapter(
+        slow_host="10.20.0.1",
+        delay_seconds=0.5,
+        fail_host="10.20.0.2",
+        entered_event=entered,
+    )
+
+    def _run_second_poll() -> dict[str, Any]:
+        assert entered.wait(timeout=5.0)
+        return poll_tenant_routers_health(
+            m11_5_session_factory,
+            settings=settings,
+            adapter=slow_adapter,
+            tenant_ctx=ctx_a,
+            batch_size=10,
+            max_routers=10,
+            max_concurrency=2,
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(_run_second_poll)
+        first_sweep = poll_tenant_routers_health(
+            m11_5_session_factory,
+            settings=settings,
+            adapter=slow_adapter,
+            tenant_ctx=ctx_a,
+            batch_size=10,
+            max_routers=10,
+            max_concurrency=2,
+        )
+        second_sweep = fut.result()
+
+    # Poll-Maint was skipped; Poll-2 error sanitized (no password leak); Poll-1 skipped on overlap!
+    assert first_sweep["total_eligible"] == 2
+    assert first_sweep["online"] == 1
+    assert first_sweep["errors"] == 1
+    assert "TOP_SECRET_PW" not in str(first_sweep["results"])
+    assert "POLL_SECRET_PASSWORD_777" not in str(first_sweep["results"])
+    assert second_sweep["skipped_in_progress"] >= 1
+
+    # 3. Actual Celery task execution polls ONLY Tenant A (never touches Tenant B's router!)
+    celery_adapter = _StubRouterAdapter()
+    monkeypatch.setattr(celery_mod, "_worker_session_factory", m11_5_session_factory)
+    monkeypatch.setattr(celery_mod, "_get_worker_router_adapter", lambda: celery_adapter)
+    cel_res = celery_mod.poll_tenant_routers_health_task.apply(
+        args=[str(tenant_a_id), 10, 50, 2]
+    ).get()
+    assert cel_res["tenant_id"] == str(tenant_a_id)
+    assert cel_res["total_eligible"] == 2
+    assert cel_res["polled"] == 2
+    assert cel_res["online"] == 2
+    assert "10.30.0.1" not in celery_adapter.seen_hosts

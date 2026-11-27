@@ -63,6 +63,18 @@ class Settings(BaseSettings):
     stuck_job_threshold_seconds: int = 300
     outbox_delay_threshold_seconds: int = 120
 
+    # Milestone 11.5: Network Infrastructure Monitoring & Bounded Polling Thresholds
+    router_health_stale_seconds: int = 300
+    router_cpu_warning_pct: int = 85
+    router_memory_warning_pct: int = 85
+    router_latency_warning_ms: int = 500
+    network_session_interim_stale_seconds: int = 600
+    coa_metrics_window_hours: int = 24
+    router_poll_max_batch_size: int = 20
+    router_poll_max_routers_per_invocation: int = 100
+    router_poll_max_concurrency: int = 4
+    router_poll_lock_ttl_seconds: int = 60
+
     @property
     def coa_allowed_cidr_list(self) -> list[str]:
         return [c.strip() for c in self.coa_allowed_management_cidrs.split(",") if c.strip()]

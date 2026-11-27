@@ -159,3 +159,204 @@ class ReconciliationSummaryResponse(BaseModel):
     open_by_severity: dict[str, int]
     open_by_rule_code: dict[str, int]
     latest_run: ReconciliationRunResponse | None = None
+
+
+# ---------------------------------------------------------------------------
+# Milestone 11.5: Network Infrastructure Monitoring & Bounded Polling Schemas
+# ---------------------------------------------------------------------------
+NetworkHealthClassification = Literal["HEALTHY", "DEGRADED", "UNAVAILABLE"]
+
+
+class CoaWindowSummary(BaseModel):
+    window_hours: int
+    window_start: datetime
+    window_end: datetime
+    total_attempts: int
+    acked: int
+    naked: int
+    timed_out: int
+    network_blocked: int
+    error: int
+    ack_rate_pct: float | None = None
+    avg_latency_ms: float | None = None
+
+
+class SiteHealthSummaryItem(BaseModel):
+    site_id: UUID | None = None
+    site_name: str
+    site_code: str | None = None
+    site_status: str | None = None
+    total_routers: int
+    online: int
+    degraded: int
+    offline: int
+    registered: int
+    maintenance: int
+    stale_health_checks: int
+
+
+class NetworkFleetSummaryResponse(BaseModel):
+    tenant_id: UUID
+    evaluated_at: datetime
+    overall_status: NetworkHealthClassification
+    total_routers: int
+    online_routers: int
+    degraded_routers: int
+    offline_routers: int
+    registered_routers: int
+    maintenance_routers: int
+    stale_health_check_routers: int
+    resource_pressure_routers: int
+    active_sessions: int
+    suspected_stale_sessions: int
+    suspected_stale_session_threshold_seconds: int
+    open_accounting_anomalies: int
+    coa_summary: CoaWindowSummary
+    sites: list[SiteHealthSummaryItem]
+
+
+class MonitoredRouterItem(BaseModel):
+    router_id: UUID
+    name: str
+    vendor: str
+    site_id: UUID | None = None
+    site_name: str | None = None
+    nas_identifier: str
+    status: str
+    is_unhealthy: bool
+    health_check_stale: bool
+    last_seen_at: datetime | None = None
+    last_health_check_at: datetime | None = None
+    last_health_error: str | None = None
+    latest_latency_ms: int | None = None
+    latest_cpu_load_pct: int | None = None
+    latest_memory_used_pct: int | None = None
+    latest_uptime_seconds: int | None = None
+    cpu_pressure: bool = False
+    memory_pressure: bool = False
+    latency_pressure: bool = False
+    active_sessions: int = 0
+    suspected_stale_sessions: int = 0
+    open_accounting_anomalies: int = 0
+    coa_attempts_in_window: int = 0
+    coa_failures_in_window: int = 0
+
+
+class MonitoredRoutersPageResponse(BaseModel):
+    tenant_id: UUID
+    evaluated_at: datetime
+    total: int
+    limit: int
+    offset: int
+    items: list[MonitoredRouterItem]
+
+
+class RouterMetricPoint(BaseModel):
+    id: UUID
+    status: str
+    latency_ms: int | None = None
+    cpu_load_pct: int | None = None
+    memory_used_pct: int | None = None
+    uptime_seconds: int | None = None
+    reported_identity: str | None = None
+    reported_version: str | None = None
+    error_message: str | None = None
+    checked_at: datetime
+
+
+class RouterCredentialReadiness(BaseModel):
+    has_api_credential: bool
+    api_key_version: int | None = None
+    has_radius_nas_secret: bool
+    radius_secret_key_version: int | None = None
+    has_radius_coa_secret: bool
+    coa_secret_key_version: int | None = None
+    nas_synchronized: bool
+    nas_sync_issue: str | None = None
+
+
+class RouterDiagnosticsResponse(BaseModel):
+    tenant_id: UUID
+    evaluated_at: datetime
+    router_id: UUID
+    name: str
+    vendor: str
+    model: str | None = None
+    routeros_version: str | None = None
+    site_id: UUID | None = None
+    site_name: str | None = None
+    nas_identifier: str
+    nas_ip_address: str | None = None
+    status: str
+    health_check_stale: bool
+    last_seen_at: datetime | None = None
+    last_health_check_at: datetime | None = None
+    last_health_error: str | None = None
+    consecutive_failures: int
+    cpu_pressure: bool
+    memory_pressure: bool
+    latency_pressure: bool
+    avg_latency_ms: float | None = None
+    max_latency_ms: int | None = None
+    reboot_detected: bool
+    reboot_detected_at: datetime | None = None
+    previous_uptime_seconds: int | None = None
+    current_uptime_seconds: int | None = None
+    active_sessions: int
+    suspected_stale_sessions: int
+    suspected_stale_session_threshold_seconds: int
+    open_accounting_anomalies: int
+    accounting_receipts_in_window: int
+    coa_summary: CoaWindowSummary
+    credential_readiness: RouterCredentialReadiness
+    recent_metrics: list[RouterMetricPoint]
+
+
+class RadiusOperationalSummaryResponse(BaseModel):
+    tenant_id: UUID
+    evaluated_at: datetime
+    window_hours: int
+    total_non_maintenance_routers: int
+    nas_synchronized_routers: int
+    nas_unsynchronized_router_ids: list[UUID]
+    active_sessions: int
+    suspected_stale_sessions: int
+    suspected_stale_session_threshold_seconds: int
+    accounting_receipts_in_window: int
+    accounting_receipts_by_tier: dict[str, int]
+    last_accounting_event_at: datetime | None = None
+    open_accounting_anomalies: int
+    open_anomalies_by_type: dict[str, int]
+    coa_summary: CoaWindowSummary
+
+
+class RouterPollRequest(BaseModel):
+    batch_size: int = Field(default=20, ge=1, le=20)
+    max_routers: int = Field(default=100, ge=1, le=100)
+    max_concurrency: int = Field(default=4, ge=1, le=4)
+
+
+class RouterPollItemResult(BaseModel):
+    router_id: UUID
+    router_name: str
+    outcome: Literal["ONLINE", "DEGRADED", "OFFLINE", "SKIPPED_IN_PROGRESS", "ERROR"]
+    latency_ms: int | None = None
+    error: str | None = None
+
+
+class RouterPollSweepResponse(BaseModel):
+    tenant_id: UUID
+    started_at: datetime
+    finished_at: datetime
+    batch_size: int
+    max_routers: int
+    max_concurrency: int
+    total_eligible: int
+    polled: int
+    online: int
+    degraded: int
+    offline: int
+    skipped_in_progress: int
+    errors: int
+    truncated_by_limit: bool
+    results: list[RouterPollItemResult]
