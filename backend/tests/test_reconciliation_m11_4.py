@@ -1217,3 +1217,128 @@ def test_m11_4_stale_run_progress_lease_fencing_and_race_protection(
     monkeypatch.undo()
     assert post_res.status == "FAILED"
     assert post_res.error_summary == "Marked FAILED right before finalization"
+
+
+def test_m11_4_slow_batch_exceeding_timeout_is_not_reclaimed_and_proceeds(
+    m11_4_session_factory: sessionmaker[Session],
+    m11_4_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A batch exceeding stale_run_timeout_seconds is NOT reclaimed mid-batch or post-commit."""
+    import time
+
+    settings = m11_4_env["settings"]
+    tenant_a_id = m11_4_env["tenant_a_id"]
+    gw_id = m11_4_env["gw_id"]
+    cust_id = m11_4_env["cust_id"]
+    snap_id = m11_4_env["snap_id"]
+    ctx_a = m11_4_env["ctx_a"]
+    assert isinstance(settings, Settings) and isinstance(ctx_a, VerifiedTenantContext)
+    assert isinstance(tenant_a_id, UUID) and isinstance(gw_id, UUID)
+    assert isinstance(cust_id, UUID) and isinstance(snap_id, UUID)
+
+    # Seed 2 discrepant payments so batch_size=1 requires multiple sequential payment batches
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        for idx in range(2):
+            intent = _make_intent(tenant_a_id, gw_id, cust_id, snap_id, tag=f"slow-{idx}")
+            session.add(intent)
+            session.flush()
+            session.add(
+                Payment(
+                    tenant_id=tenant_a_id,
+                    payment_intent_id=intent.id,
+                    gateway_account_id=gw_id,
+                    customer_id=cust_id,
+                    provider_code="MPESA_DARAJA",
+                    provider_transaction_ref=f"ws_slow_{idx}_{uuid4().hex[:6]}",
+                    amount=Decimal("100.00"),
+                    currency_code="KES",
+                    settlement_status="CONFIRMED",
+                )
+            )
+
+    in_slow_batch = threading.Event()
+    mid_batch_attempt_done = threading.Event()
+    mid_batch_outcome: list[str] = []
+    post_batch1_outcome: list[str] = []
+    batch_counter = {"payment_batches": 0}
+    real_upsert = recon_mod._upsert_findings_in_tx
+
+    def _slow_first_payment_batch(
+        session: Session,
+        *,
+        tenant_id: UUID,
+        run_id: UUID,
+        lease_token: UUID,
+        drafts: list[recon_mod.FindingDraft],
+        now: datetime,
+    ) -> tuple[int, int, int]:
+        if drafts and drafts[0].rule_code == "PAY_CONFIRMED_MISSING_ALLOCATION":
+            batch_counter["payment_batches"] += 1
+            if batch_counter["payment_batches"] == 1:
+                # Hold batch 1 open LONGER than stale_run_timeout_seconds=1
+                in_slow_batch.set()
+                time.sleep(1.25)
+                assert mid_batch_attempt_done.wait(timeout=3.0)
+            elif batch_counter["payment_batches"] == 2:
+                # Immediately after batch 1 committed, verify another worker STILL cannot reclaim
+                # because last_progress_at was refreshed at the END of batch 1 before commit!
+                try:
+                    run_tenant_reconciliation(
+                        m11_4_session_factory,
+                        tenant_ctx=ctx_a,
+                        settings=settings,
+                        stale_run_timeout_seconds=1,
+                        rule_groups=("payments",),
+                    )
+                    post_batch1_outcome.append("UNEXPECTED_SUCCESS")
+                except ConflictError:
+                    post_batch1_outcome.append("CONFLICT")
+        return real_upsert(
+            session,
+            tenant_id=tenant_id,
+            run_id=run_id,
+            lease_token=lease_token,
+            drafts=drafts,
+            now=now,
+        )
+
+    def _competing_recovery_mid_batch() -> None:
+        assert in_slow_batch.wait(timeout=5.0)
+        # Wait past stale_run_timeout_seconds=1 while batch 1 still holds its FOR UPDATE lock
+        time.sleep(1.05)
+        try:
+            run_tenant_reconciliation(
+                m11_4_session_factory,
+                tenant_ctx=ctx_a,
+                settings=settings,
+                stale_run_timeout_seconds=1,
+                rule_groups=("payments",),
+            )
+            mid_batch_outcome.append("UNEXPECTED_SUCCESS")
+        except ConflictError:
+            mid_batch_outcome.append("CONFLICT")
+        finally:
+            mid_batch_attempt_done.set()
+
+    monkeypatch.setattr(recon_mod, "_upsert_findings_in_tx", _slow_first_payment_batch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        rival = pool.submit(_competing_recovery_mid_batch)
+        slow_run = run_tenant_reconciliation(
+            m11_4_session_factory,
+            tenant_ctx=ctx_a,
+            settings=settings,
+            batch_size=1,
+            stale_run_timeout_seconds=1,
+            rule_groups=("payments",),
+        )
+        rival.result()
+    monkeypatch.undo()
+
+    # Neither mid-batch nor post-batch-1 recovery reclaimed the active run!
+    assert mid_batch_outcome == ["CONFLICT"]
+    assert post_batch1_outcome == ["CONFLICT"]
+    assert batch_counter["payment_batches"] == 2
+    assert slow_run.status == "COMPLETED"
+    assert slow_run.findings_created == 2
+    assert (slow_run.last_progress_at - slow_run.started_at).total_seconds() >= 1.2

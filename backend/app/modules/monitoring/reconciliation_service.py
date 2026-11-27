@@ -13,7 +13,8 @@ Architecture guarantees:
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -83,6 +84,35 @@ def _q(val: Decimal | None) -> Decimal:
     return (val or ZERO).quantize(Decimal("0.01"))
 
 
+def _acquire_run_lease_lock_in_tx(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    run_id: UUID,
+    lease_token: UUID,
+) -> None:
+    """Lock the RUNNING reconciliation_runs row FOR UPDATE and verify lease ownership.
+
+    Holding this row lock throughout the batch transaction prevents stale-run recovery
+    (`FOR UPDATE SKIP LOCKED`) from reclaiming an actively executing batch, and ensures a
+    zombie task that already lost ownership fails immediately before any writes.
+    """
+    locked_id = session.scalar(
+        select(ReconciliationRun.id)
+        .where(
+            ReconciliationRun.tenant_id == tenant_id,
+            ReconciliationRun.id == run_id,
+            ReconciliationRun.status == "RUNNING",
+            ReconciliationRun.lease_token == lease_token,
+        )
+        .with_for_update()
+    )
+    if locked_id is None:
+        raise RunLeaseLostError(
+            f"Reconciliation run {run_id} lost RUNNING lease ownership; aborting batch."
+        )
+
+
 def _refresh_run_lease_in_tx(
     session: Session,
     *,
@@ -90,11 +120,7 @@ def _refresh_run_lease_in_tx(
     run_id: UUID,
     lease_token: UUID,
 ) -> None:
-    """Atomically verify RUNNING + lease_token ownership and refresh last_progress_at.
-
-    Raises RunLeaseLostError if the run was marked FAILED (stale recovery) or otherwise
-    lost ownership, preventing a zombie task from continuing to write findings.
-    """
+    """Update `last_progress_at` at the end of a completed batch before commit."""
     result = session.execute(
         update(ReconciliationRun)
         .where(
@@ -107,7 +133,33 @@ def _refresh_run_lease_in_tx(
     )
     if result.rowcount != 1:
         raise RunLeaseLostError(
-            f"Reconciliation run {run_id} lost RUNNING lease ownership; aborting batch."
+            f"Reconciliation run {run_id} lost RUNNING lease ownership before commit."
+        )
+
+
+@contextmanager
+def _fenced_batch_transaction(
+    session_factory: sessionmaker[Session],
+    tenant_ctx: VerifiedTenantContext,
+    *,
+    run_id: UUID,
+    lease_token: UUID,
+) -> Iterator[Session]:
+    """Run one tenant-scoped batch with active lease locking and end-of-batch progress update."""
+    with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        _acquire_run_lease_lock_in_tx(
+            session,
+            tenant_id=tenant_ctx.tenant_id,
+            run_id=run_id,
+            lease_token=lease_token,
+        )
+        yield session
+        # Record completed batch progress immediately before transaction commit.
+        _refresh_run_lease_in_tx(
+            session,
+            tenant_id=tenant_ctx.tenant_id,
+            run_id=run_id,
+            lease_token=lease_token,
         )
 
 
@@ -120,8 +172,8 @@ def _upsert_findings_in_tx(
     drafts: list[FindingDraft],
     now: datetime,
 ) -> tuple[int, int, int]:
-    """Verify run lease ownership, refresh progress, and idempotently persist findings."""
-    _refresh_run_lease_in_tx(
+    """Verify run lease ownership and idempotently persist findings."""
+    _acquire_run_lease_lock_in_tx(
         session,
         tenant_id=tenant_id,
         run_id=run_id,
@@ -215,7 +267,9 @@ def _evaluate_payment_rules(
     # 1. Inspect confirmed PaymentIntents (keyset pagination by id)
     last_intent_id: UUID | None = None
     while True:
-        with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        with _fenced_batch_transaction(
+            session_factory, tenant_ctx, run_id=run_id, lease_token=lease_token
+        ) as session:
             stmt = (
                 select(PaymentIntent)
                 .where(PaymentIntent.tenant_id == tenant_ctx.tenant_id)
@@ -281,7 +335,9 @@ def _evaluate_payment_rules(
     # 2. Inspect Payments, PaymentAllocations, Overpayments & Refunds vs Payment
     last_payment_id: UUID | None = None
     while True:
-        with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        with _fenced_batch_transaction(
+            session_factory, tenant_ctx, run_id=run_id, lease_token=lease_token
+        ) as session:
             stmt_p = (
                 select(Payment)
                 .where(Payment.tenant_id == tenant_ctx.tenant_id)
@@ -618,7 +674,9 @@ def _evaluate_refund_rules(
     # 1. Inspect PaymentRefunds vs PaymentRefundAllocations
     last_refund_id: UUID | None = None
     while True:
-        with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        with _fenced_batch_transaction(
+            session_factory, tenant_ctx, run_id=run_id, lease_token=lease_token
+        ) as session:
             stmt = (
                 select(PaymentRefund)
                 .where(PaymentRefund.tenant_id == tenant_ctx.tenant_id)
@@ -759,7 +817,9 @@ def _evaluate_refund_rules(
     # 2. Inspect cumulative non-failed refund allocations per PaymentAllocation
     last_alloc_id: UUID | None = None
     while True:
-        with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        with _fenced_batch_transaction(
+            session_factory, tenant_ctx, run_id=run_id, lease_token=lease_token
+        ) as session:
             stmt_a = (
                 select(PaymentAllocation)
                 .where(PaymentAllocation.tenant_id == tenant_ctx.tenant_id)
@@ -860,7 +920,9 @@ def _evaluate_subscription_rules(
     # 1. Inspect subscriptions in bounded batches
     last_sub_id: UUID | None = None
     while True:
-        with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        with _fenced_batch_transaction(
+            session_factory, tenant_ctx, run_id=run_id, lease_token=lease_token
+        ) as session:
             stmt = (
                 select(Subscription)
                 .where(Subscription.tenant_id == tenant_ctx.tenant_id)
@@ -1206,7 +1268,9 @@ def _evaluate_subscription_rules(
                 break
 
     # 2. Multiple simultaneously ACTIVE subscriptions for the same network_account_id
-    with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+    with _fenced_batch_transaction(
+        session_factory, tenant_ctx, run_id=run_id, lease_token=lease_token
+    ) as session:
         multi_rows = session.execute(
             select(
                 Subscription.network_account_id,
@@ -1272,7 +1336,9 @@ def _evaluate_provisioning_rules(
     # 1. Subscriptions requiring provisioning (PENDING_ACTIVATION / READY_FOR_FIRST_USE) lacking job
     last_sub_id: UUID | None = None
     while True:
-        with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        with _fenced_batch_transaction(
+            session_factory, tenant_ctx, run_id=run_id, lease_token=lease_token
+        ) as session:
             stmt_s = (
                 select(Subscription)
                 .where(
@@ -1367,7 +1433,9 @@ def _evaluate_provisioning_rules(
     # 2. Provisioning jobs stuck in RUNNING or DEAD_LETTER on active/entitled subscriptions
     last_job_id: UUID | None = None
     while True:
-        with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        with _fenced_batch_transaction(
+            session_factory, tenant_ctx, run_id=run_id, lease_token=lease_token
+        ) as session:
             stmt_j = (
                 select(ProvisioningJob)
                 .where(
@@ -1465,7 +1533,9 @@ def _evaluate_provisioning_rules(
     # 3. Open accounting anomalies linked to ACTIVE subscriptions
     last_anom_id: UUID | None = None
     while True:
-        with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        with _fenced_batch_transaction(
+            session_factory, tenant_ctx, run_id=run_id, lease_token=lease_token
+        ) as session:
             stmt_an = (
                 select(AccountingAnomaly)
                 .where(
@@ -1574,6 +1644,8 @@ def run_tenant_reconciliation(
     lease_token = uuid4()
     try:
         with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+            # SKIP LOCKED guarantees stale-run recovery NEVER blocks on or reclaims a run
+            # whose lease row lock is actively held by an executing batch transaction.
             stale_runs = session.scalars(
                 select(ReconciliationRun)
                 .where(
@@ -1581,7 +1653,7 @@ def run_tenant_reconciliation(
                     ReconciliationRun.status == "RUNNING",
                     ReconciliationRun.last_progress_at < stale_cutoff,
                 )
-                .with_for_update()
+                .with_for_update(skip_locked=True)
             ).all()
             for stale in stale_runs:
                 stale.status = "FAILED"
