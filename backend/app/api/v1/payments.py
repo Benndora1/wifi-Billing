@@ -1,0 +1,322 @@
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import Settings, get_settings
+from app.db.tenant_context import VerifiedTenantContext
+from app.integrations.payments.base import PaymentProviderAdapter
+from app.integrations.payments.mpesa.daraja import DarajaMpesaAdapter
+from app.modules.identity.dependencies import (
+    get_db_session_factory,
+    require_tenant_permission,
+)
+from app.modules.identity.service import AuthError
+from app.modules.payments.schemas import (
+    CallbackAckResponse,
+    GatewayAccountCreatedResponse,
+    GatewayAccountCreateRequest,
+    GatewayAccountResponse,
+    ManualReconciliationRequest,
+    OutboxEventResponse,
+    PaymentAllocationResponse,
+    PaymentIntentResponse,
+    PaymentReconciliationResponse,
+    PaymentRefundCreateRequest,
+    PaymentRefundResponse,
+    PaymentResponse,
+    StkPushInitiateRequest,
+)
+from app.modules.payments.service import (
+    initiate_stk_push_payment,
+    list_gateway_accounts,
+    list_outbox_events,
+    list_payment_allocations,
+    list_payments,
+    list_reconciliations,
+    process_mpesa_callback,
+    reconcile_intent_via_status_query,
+    record_manual_reconciliation,
+    record_payment_refund,
+    register_gateway_account,
+)
+
+payments_router = APIRouter(prefix="/payments", tags=["payments"])
+
+
+def get_payment_adapter() -> PaymentProviderAdapter:
+    return DarajaMpesaAdapter()
+
+
+def _raise_http(exc: AuthError) -> None:
+    raise HTTPException(
+        status_code=exc.status_code,
+        detail={"code": exc.code, "message": exc.message},
+    ) from exc
+
+
+@payments_router.post(
+    "/gateways",
+    response_model=GatewayAccountCreatedResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_gateway_endpoint(
+    payload: GatewayAccountCreateRequest,
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.manage"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> GatewayAccountCreatedResponse:
+    try:
+        account, callback_url = register_gateway_account(
+            session_factory,
+            settings=settings,
+            tenant_ctx=tenant_ctx,
+            provider_code=payload.provider_code,
+            environment=payload.environment,
+            shortcode=payload.shortcode,
+            shortcode_type=payload.shortcode_type,
+            callback_base_url=payload.callback_base_url,
+            consumer_key=payload.consumer_key,
+            consumer_secret=payload.consumer_secret,
+            passkey=payload.passkey,
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+
+    base = GatewayAccountResponse.model_validate(account)
+    return GatewayAccountCreatedResponse(**base.model_dump(), callback_url=callback_url)
+
+
+@payments_router.get("/gateways", response_model=list[GatewayAccountResponse])
+def list_gateways_endpoint(
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.read"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> list[GatewayAccountResponse]:
+    rows = list_gateway_accounts(session_factory, tenant_ctx=tenant_ctx)
+    return [GatewayAccountResponse.model_validate(row) for row in rows]
+
+
+@payments_router.post(
+    "/stk-push",
+    response_model=PaymentIntentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def initiate_stk_push_endpoint(
+    payload: StkPushInitiateRequest,
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.manage"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PaymentProviderAdapter, Depends(get_payment_adapter)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> PaymentIntentResponse:
+    if not idempotency_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "missing_idempotency_key",
+                "message": "Idempotency-Key header required.",
+            },
+        )
+    try:
+        intent = initiate_stk_push_payment(
+            session_factory,
+            settings=settings,
+            adapter=adapter,
+            tenant_ctx=tenant_ctx,
+            idempotency_key=idempotency_key,
+            gateway_account_id=payload.gateway_account_id,
+            customer_id=payload.customer_id,
+            internet_package_id=payload.internet_package_id,
+            expected_amount=payload.expected_amount,
+            currency_code=payload.currency_code,
+            payer_phone_e164=payload.payer_phone_e164,
+            description=payload.description,
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return PaymentIntentResponse.model_validate(intent)
+
+
+@payments_router.post(
+    "/callbacks/mpesa/{gateway_account_id}/{callback_secret}",
+    response_model=CallbackAckResponse,
+)
+def mpesa_callback_endpoint(
+    gateway_account_id: UUID,
+    callback_secret: str,
+    raw_payload: dict[str, Any],
+    request: Request,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PaymentProviderAdapter, Depends(get_payment_adapter)],
+) -> CallbackAckResponse:
+    try:
+        result = process_mpesa_callback(
+            session_factory,
+            settings=settings,
+            adapter=adapter,
+            gateway_account_id=gateway_account_id,
+            callback_secret=callback_secret,
+            raw_payload=raw_payload,
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return CallbackAckResponse(
+        ResultCode=0,
+        ResultDesc="Accepted",
+        already_processed=result.already_processed,
+        intent_status=result.intent_status,
+        payment_id=result.payment_id,
+        settlement_status=result.settlement_status,
+        verification_status=result.verification_status,
+    )
+
+
+@payments_router.get("", response_model=list[PaymentResponse])
+def list_payments_endpoint(
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.read"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> list[PaymentResponse]:
+    rows = list_payments(session_factory, tenant_ctx=tenant_ctx)
+    return [PaymentResponse.model_validate(r) for r in rows]
+
+
+@payments_router.get("/{payment_id}/allocations", response_model=list[PaymentAllocationResponse])
+def list_payment_allocations_endpoint(
+    payment_id: UUID,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.read"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> list[PaymentAllocationResponse]:
+    try:
+        rows = list_payment_allocations(
+            session_factory, tenant_ctx=tenant_ctx, payment_id=payment_id
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return [PaymentAllocationResponse.model_validate(r) for r in rows]
+
+
+@payments_router.get("/reconciliations", response_model=list[PaymentReconciliationResponse])
+def list_reconciliations_endpoint(
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.read"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> list[PaymentReconciliationResponse]:
+    rows = list_reconciliations(session_factory, tenant_ctx=tenant_ctx)
+    return [PaymentReconciliationResponse.model_validate(r) for r in rows]
+
+
+@payments_router.post(
+    "/intents/{intent_id}/reconcile",
+    response_model=PaymentReconciliationResponse,
+)
+def reconcile_intent_endpoint(
+    intent_id: UUID,
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.reconcile"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PaymentProviderAdapter, Depends(get_payment_adapter)],
+) -> PaymentReconciliationResponse:
+    try:
+        recon = reconcile_intent_via_status_query(
+            session_factory,
+            settings=settings,
+            adapter=adapter,
+            tenant_ctx=tenant_ctx,
+            intent_id=intent_id,
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return PaymentReconciliationResponse.model_validate(recon)
+
+
+@payments_router.post(
+    "/reconciliations/manual",
+    response_model=PaymentReconciliationResponse,
+)
+def manual_reconciliation_endpoint(
+    payload: ManualReconciliationRequest,
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.reconcile"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> PaymentReconciliationResponse:
+    try:
+        recon = record_manual_reconciliation(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            reconciliation_id=payload.reconciliation_id,
+            payment_intent_id=payload.payment_intent_id,
+            payment_id=payload.payment_id,
+            status=payload.status,
+            discrepancy_amount=payload.discrepancy_amount,
+            currency_code=payload.currency_code,
+            reason=payload.reason,
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return PaymentReconciliationResponse.model_validate(recon)
+
+
+@payments_router.post(
+    "/{payment_id}/refunds",
+    response_model=PaymentRefundResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_refund_endpoint(
+    payment_id: UUID,
+    payload: PaymentRefundCreateRequest,
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.refund"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> PaymentRefundResponse:
+    try:
+        refund = record_payment_refund(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            payment_id=payment_id,
+            refund_type=payload.refund_type,
+            amount=payload.amount,
+            reason=payload.reason,
+            provider_reference=payload.provider_reference,
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return PaymentRefundResponse.model_validate(refund)
+
+
+@payments_router.get("/outbox", response_model=list[OutboxEventResponse])
+def list_outbox_endpoint(
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.read"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> list[OutboxEventResponse]:
+    rows = list_outbox_events(session_factory, tenant_ctx=tenant_ctx)
+    return [OutboxEventResponse.model_validate(r) for r in rows]

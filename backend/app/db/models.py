@@ -24,6 +24,17 @@ from app.modules.network.models import (
     UsageAggregate,
 )
 from app.modules.packages.models import BandwidthProfile, InternetPackage, PackageSnapshot
+from app.modules.payments.models import (
+    OutboxEvent,
+    Payment,
+    PaymentAllocation,
+    PaymentCallback,
+    PaymentGatewayAccount,
+    PaymentIntent,
+    PaymentReconciliation,
+    PaymentRefund,
+    Receipt,
+)
 from app.modules.radius.models import (
     RadAcct,
     RadCheck,
@@ -55,7 +66,15 @@ __all__ = [
     "NetworkAccount",
     "NetworkSession",
     "NetworkSite",
+    "OutboxEvent",
     "PackageSnapshot",
+    "Payment",
+    "PaymentAllocation",
+    "PaymentCallback",
+    "PaymentGatewayAccount",
+    "PaymentIntent",
+    "PaymentReconciliation",
+    "PaymentRefund",
     "Permission",
     "RadAcct",
     "RadCheck",
@@ -65,6 +84,7 @@ __all__ = [
     "RadReply",
     "RadUserGroup",
     "RadiusNas",
+    "Receipt",
     "RefreshToken",
     "Role",
     "RolePermission",
