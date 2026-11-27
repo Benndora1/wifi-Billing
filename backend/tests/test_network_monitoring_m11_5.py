@@ -1369,3 +1369,114 @@ def test_m11_5_lease_loss_boundary_during_io_tx2_and_worker_b_recovery(
         close_fn: Any = getattr(r_client, "close", None)
         if callable(close_fn):
             close_fn()
+
+
+def test_m11_5_db_fencing_epoch_prevents_stale_commit_after_worker_b_takeover(
+    m11_5_session_factory: sessionmaker[Session],
+    m11_5_env: dict[str, object],
+) -> None:
+    """DB health_poll_epoch fence rejects Worker A's stale TX2 even if Redis check passed."""
+    from app.modules.audit.models import AuditLog
+    from app.modules.network.router_service import (
+        RouterPollLeaseLostError,
+        run_router_health_check,
+    )
+
+    client = m11_5_env["client"]
+    settings = m11_5_env["settings"]
+    hdr_a = m11_5_env["hdr_a"]
+    tenant_a_id = m11_5_env["tenant_a_id"]
+    ctx_a = m11_5_env["ctx_a"]
+    suffix = str(m11_5_env["suffix"])
+    assert isinstance(client, TestClient) and isinstance(settings, Settings)
+    assert isinstance(hdr_a, dict) and isinstance(tenant_a_id, UUID)
+    assert isinstance(ctx_a, VerifiedTenantContext)
+
+    res = client.post(
+        "/api/v1/routers",
+        headers=hdr_a,
+        json={
+            "name": "FencedRouter-1",
+            "vendor": "MIKROTIK",
+            "management_host": "10.90.0.1",
+            "management_port": 8729,
+            "use_tls": True,
+            "nas_identifier": f"fr1-{suffix}",
+            "nas_ip_address": "10.90.0.1",
+            "coa_port": 3799,
+            "api_username": "ro",
+            "api_password": "FENCED_SECRET_PASSWORD_123",
+            "radius_shared_secret": "FENCED_RAD_SECRET_123",
+        },
+    )
+    assert res.status_code == 201
+    router_id = UUID(res.json()["id"])
+
+    # 1. Worker A claims epoch=1 in TX1; during network I/O, Worker B runs and claims epoch=2
+    #    and persists ONLINE (latency=12ms). Worker A then tries to commit stale OFFLINE even
+    #    with verify_lease_before_commit=lambda: True -> DB epoch fence MUST reject & roll back!
+    eff_settings: Settings = settings
+    eff_ctx: VerifiedTenantContext = ctx_a
+
+    class _WorkerBTakeoverAdapter:
+        def check_health(self, config: RouterConnectionConfig) -> RouterHealthResult:
+            del config
+            # Worker B executes a full health check, incrementing health_poll_epoch 1 -> 2
+            worker_b_adapter = _StubRouterAdapter()
+            run_router_health_check(
+                m11_5_session_factory,
+                eff_settings,
+                worker_b_adapter,
+                tenant_ctx=eff_ctx,
+                router_id=router_id,
+            )
+            return RouterHealthResult(
+                reachable=False,
+                status="OFFLINE",
+                latency_ms=9999,
+                error_message="Stale Worker A result that DB fencing MUST reject",
+            )
+
+    with pytest.raises(RouterPollLeaseLostError, match="DB fencing epoch 1 was superseded"):
+        run_router_health_check(
+            m11_5_session_factory,
+            settings,
+            _WorkerBTakeoverAdapter(),
+            tenant_ctx=ctx_a,
+            router_id=router_id,
+            verify_lease_before_commit=lambda: True,
+        )
+
+    # Confirm ONLY Worker B's ONLINE state, 1 metric, and 1 health_checked audit row exist!
+    with tenant_scoped_transaction(m11_5_session_factory, ctx_a) as session:
+        r_row = session.scalar(select(Router).where(Router.id == router_id))
+        assert r_row is not None
+        assert r_row.status == "ONLINE"
+        assert r_row.health_poll_epoch == 2
+        metrics = session.scalars(
+            select(RouterHealthMetric).where(RouterHealthMetric.router_id == router_id)
+        ).all()
+        assert len(metrics) == 1
+        assert metrics[0].status == "ONLINE"
+        assert metrics[0].latency_ms == 28
+        audits = session.scalars(
+            select(AuditLog).where(
+                AuditLog.tenant_id == tenant_a_id,
+                AuditLog.action == "network.router_health_checked",
+                AuditLog.resource_id == str(router_id),
+            )
+        ).all()
+        assert len(audits) == 1
+
+    # 2. Normal uncontended completion advances health_poll_epoch 2 -> 3 and persists cleanly
+    r_ok, m_ok = run_router_health_check(
+        m11_5_session_factory,
+        settings,
+        _StubRouterAdapter(),
+        tenant_ctx=ctx_a,
+        router_id=router_id,
+        verify_lease_before_commit=lambda: True,
+    )
+    assert r_ok.status == "ONLINE"
+    assert r_ok.health_poll_epoch == 3
+    assert m_ok.status == "ONLINE"

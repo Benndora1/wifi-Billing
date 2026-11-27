@@ -313,9 +313,14 @@ def run_router_health_check(
             text("SELECT set_config('statement_timeout', :st, true)"),
             {"st": f"{db_timeout_ms}ms"},
         )
-        router = session.scalar(select(Router).where(Router.id == router_id))
+        router = session.scalar(select(Router).where(Router.id == router_id).with_for_update())
         if router is None:
             raise AuthError("Router not found.", status_code=404)
+
+        # Claim a monotonic database-level fencing token in TX1 before releasing DB locks.
+        router.health_poll_epoch += 1
+        session.flush()
+        claimed_epoch = router.health_poll_epoch
 
         api_cred = session.scalar(
             select(RouterCredential).where(
@@ -373,9 +378,23 @@ def run_router_health_check(
             text("SELECT set_config('statement_timeout', :st, true)"),
             {"st": f"{db_timeout_ms}ms"},
         )
-        router = session.scalar(select(Router).where(Router.id == router_id).with_for_update())
+        # Database-level fencing check: ONLY commit if no newer worker has claimed a higher epoch.
+        router = session.scalar(
+            select(Router)
+            .where(
+                Router.id == router_id,
+                Router.health_poll_epoch == claimed_epoch,
+            )
+            .with_for_update()
+        )
         if router is None:
-            raise AuthError("Router not found.", status_code=404)
+            exists = session.scalar(select(Router.id).where(Router.id == router_id))
+            if exists is None:
+                raise AuthError("Router not found.", status_code=404)
+            raise RouterPollLeaseLostError(
+                f"Router health check aborted in TX2: DB fencing epoch {claimed_epoch} "
+                f"was superseded for router {router_id}."
+            )
 
         # Monotonic guard: never overwrite Router summary with an older check timestamp.
         if router.last_health_check_at is None or checked_at >= router.last_health_check_at:

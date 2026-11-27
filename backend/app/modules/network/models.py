@@ -115,6 +115,10 @@ class Router(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         DateTime(timezone=True), nullable=True
     )
     last_health_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Monotonic database-level fencing token incremented in TX1 and verified in TX2.
+    health_poll_epoch: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
 
 
 class RouterCredential(UUIDPrimaryKeyMixin, TimestampMixin, Base):
