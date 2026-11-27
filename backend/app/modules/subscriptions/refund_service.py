@@ -68,12 +68,30 @@ def record_allocated_refund(
         if payment is None:
             raise AuthError("Payment not found.", status_code=404)
 
-        # Deterministic transaction-scoped advisory locks serialize concurrent refunds per
-        # allocation without requiring an UPDATE RLS policy on immutable `payment_allocations`.
+        # Payment-level + deterministic per-allocation transaction-scoped advisory locks
+        # serialize concurrent refunds without requiring an UPDATE RLS policy on immutable tables.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": f"refund_pay:{tenant_ctx.tenant_id}:{payment.id}"},
+        )
         for alloc_id in sorted_alloc_ids:
             session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
                 {"lock_key": f"refund_alloc:{tenant_ctx.tenant_id}:{alloc_id}"},
+            )
+
+        payment_already_refunded = session.scalar(
+            select(func.coalesce(func.sum(PaymentRefund.amount), Decimal("0.00"))).where(
+                PaymentRefund.tenant_id == tenant_ctx.tenant_id,
+                PaymentRefund.payment_id == payment.id,
+                PaymentRefund.status != "FAILED",
+            )
+        ) or Decimal("0.00")
+        if payment_already_refunded + total_refund_amount > payment.amount:
+            raise AuthError(
+                "Total refunded amount cannot exceed original payment amount.",
+                status_code=422,
+                code="refund_exceeds_payment",
             )
 
         locked_allocs = list(

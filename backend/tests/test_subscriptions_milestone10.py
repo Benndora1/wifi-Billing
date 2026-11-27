@@ -1196,3 +1196,22 @@ def test_m10_provisioning_partial_retry_dead_letter_and_coa_network_restrictions
     outcomes = {a["outcome"] for a in attempts}
     assert "NETWORK_BLOCKED" in outcomes
     assert "TIMED_OUT" in outcomes
+
+    # 4. Even a misconfigured 0.0.0.0/0 allowlist must NEVER permit public IP CoA targets!
+    from app.integrations.radius.coa import validate_coa_target_ip
+
+    pub_ok, pub_reason = validate_coa_target_ip(
+        nas_ip_address="8.8.8.8",
+        allowed_cidrs=["0.0.0.0/0"],
+        require_allowlist=True,
+    )
+    assert pub_ok is False
+    assert pub_reason == "public_coa_target_forbidden"
+
+    cgnat_ok, cgnat_reason = validate_coa_target_ip(
+        nas_ip_address="100.64.10.5",
+        allowed_cidrs=["100.64.0.0/10"],
+        require_allowlist=True,
+    )
+    assert cgnat_ok is True
+    assert cgnat_reason is None

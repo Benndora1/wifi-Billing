@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
@@ -1745,6 +1745,11 @@ def record_payment_refund(
         if payment is None:
             raise AuthError("Payment not found.", status_code=404)
 
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": f"refund_pay:{tenant_ctx.tenant_id}:{payment.id}"},
+        )
+
         already_refunded = session.scalar(
             select(func.coalesce(func.sum(PaymentRefund.amount), Decimal("0.00"))).where(
                 PaymentRefund.payment_id == payment.id,
@@ -1829,6 +1834,11 @@ def list_payment_allocations(
         payment = session.scalar(select(Payment).where(Payment.id == payment_id))
         if payment is None:
             raise AuthError("Payment not found.", status_code=404)
+
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": f"refund_pay:{tenant_ctx.tenant_id}:{payment.id}"},
+        )
         return list(
             session.scalars(
                 select(PaymentAllocation)

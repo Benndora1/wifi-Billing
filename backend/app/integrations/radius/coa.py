@@ -29,13 +29,16 @@ class CoaDisconnectResult:
     error_code: str | None = None
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
 def validate_coa_target_ip(
     *,
     nas_ip_address: str | None,
     allowed_cidrs: list[str],
     require_allowlist: bool = True,
 ) -> tuple[bool, str | None]:
-    """Fail-closed validation ensuring CoA target IP belongs to approved management CIDRs."""
+    """Fail-closed validation ensuring CoA target IP is in approved private management CIDRs."""
     if not nas_ip_address or not nas_ip_address.strip():
         return False, "missing_nas_ip_address"
 
@@ -49,6 +52,12 @@ def validate_coa_target_ip(
 
     if ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_link_local:
         return False, "disallowed_nas_ip_scope"
+
+    is_private_or_cgnat = ip.is_private or (
+        isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET
+    )
+    if not is_private_or_cgnat:
+        return False, "public_coa_target_forbidden"
 
     if allowed_cidrs:
         matched = False

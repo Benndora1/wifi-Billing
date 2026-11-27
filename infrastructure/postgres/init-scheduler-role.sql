@@ -28,6 +28,9 @@ GRANT SELECT (tenant_id, queue_kind, due_at)
     ON public.scheduler_tenant_queue
     TO wiflow_scheduler_definer;
 
+-- Prevent the application role from directly enumerating other tenants via SELECT on the queue.
+REVOKE SELECT ON public.scheduler_tenant_queue FROM wiflow;
+
 ALTER FUNCTION public.app_list_tenants_with_pending_outbox(integer)
     OWNER TO wiflow_scheduler_definer;
 ALTER FUNCTION public.app_list_tenants_with_due_subscriptions(integer)
