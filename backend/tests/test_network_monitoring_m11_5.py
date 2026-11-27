@@ -937,3 +937,133 @@ def test_m11_5_concurrent_dual_tenant_polling_and_fail_closed_distributed_lock(
         close_fn: Any = getattr(r_client, "close", None)
         if callable(close_fn):
             close_fn()
+
+
+def test_m11_5_router_poll_lock_renewal_prevents_overlap_past_initial_ttl(
+    m11_5_session_factory: sessionmaker[Session],
+    m11_5_env: dict[str, object],
+) -> None:
+    """Lock renewal keeps ownership alive past initial TTL so concurrent polls cannot overlap."""
+    import redis
+
+    from app.modules.monitoring.network_monitoring_service import _renew_router_poll_lock
+
+    client = m11_5_env["client"]
+    settings = m11_5_env["settings"]
+    hdr_a = m11_5_env["hdr_a"]
+    tenant_a_id = m11_5_env["tenant_a_id"]
+    ctx_a = m11_5_env["ctx_a"]
+    suffix = str(m11_5_env["suffix"])
+    assert isinstance(client, TestClient) and isinstance(settings, Settings)
+    assert isinstance(hdr_a, dict) and isinstance(tenant_a_id, UUID)
+    assert isinstance(ctx_a, VerifiedTenantContext)
+
+    res = client.post(
+        "/api/v1/routers",
+        headers=hdr_a,
+        json={
+            "name": "SlowRenew-1",
+            "vendor": "MIKROTIK",
+            "management_host": "10.60.0.1",
+            "management_port": 8729,
+            "use_tls": True,
+            "nas_identifier": f"sr1-{suffix}",
+            "nas_ip_address": "10.60.0.1",
+            "coa_port": 3799,
+            "api_username": "ro",
+            "api_password": "RENEW_SECRET_PASSWORD_123",
+            "radius_shared_secret": "RENEW_RAD_SECRET_123",
+        },
+    )
+    assert res.status_code == 201
+    router_id = UUID(res.json()["id"])
+
+    short_ttl_settings = settings.model_copy(update={"router_poll_lock_ttl_seconds": 1})
+    lock_key = f"wiflow:router_poll_lock:{tenant_a_id}:{router_id}"
+    entered = threading.Event()
+    slow_adapter = _StubRouterAdapter(
+        slow_host="10.60.0.1",
+        delay_seconds=1.6,  # Exceeds initial 1s TTL!
+        entered_event=entered,
+    )
+    rival_adapter = _StubRouterAdapter()
+    rival_results: dict[str, Any] = {}
+
+    def _competing_check_past_initial_ttl() -> None:
+        assert entered.wait(timeout=5.0)
+        # Wait 1.2s — strictly past the initial 1s TTL while check #1 is STILL executing!
+        time.sleep(1.2)
+        r_client = redis.Redis.from_url(short_ttl_settings.redis_url, decode_responses=True)
+        try:
+            # 1. Redis key MUST still be alive (renewed by background renewal thread)
+            held_token = r_client.get(lock_key)
+            rival_results["held_token_after_ttl"] = held_token
+            # 2. A second process attempting raw Redis SET NX MUST be rejected!
+            rival_results["cross_process_nx_acquired"] = bool(
+                r_client.set(lock_key, "other-proc-token", nx=True, ex=10)
+            )
+            # 3. Ownership-verified renewal with wrong token MUST return False!
+            rival_results["wrong_token_renewed"] = _renew_router_poll_lock(
+                redis_url=short_ttl_settings.redis_url,
+                tenant_id=tenant_a_id,
+                router_id=router_id,
+                token="wrong-token",
+                ttl_seconds=10,
+            )
+        finally:
+            close_fn: Any = getattr(r_client, "close", None)
+            if callable(close_fn):
+                close_fn()
+        # 4. Concurrent poll_tenant_routers_health MUST skip the router cleanly!
+        rival_results["rival_sweep"] = poll_tenant_routers_health(
+            m11_5_session_factory,
+            settings=short_ttl_settings,
+            adapter=rival_adapter,
+            tenant_ctx=ctx_a,
+            batch_size=5,
+            max_routers=5,
+            max_concurrency=1,
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(_competing_check_past_initial_ttl)
+        first_sweep = poll_tenant_routers_health(
+            m11_5_session_factory,
+            settings=short_ttl_settings,
+            adapter=slow_adapter,
+            tenant_ctx=ctx_a,
+            batch_size=5,
+            max_routers=5,
+            max_concurrency=1,
+        )
+        fut.result()
+
+    assert first_sweep["online"] == 1
+    assert rival_results["held_token_after_ttl"] is not None
+    assert rival_results["cross_process_nx_acquired"] is False
+    assert rival_results["wrong_token_renewed"] is False
+    assert rival_results["rival_sweep"]["skipped_in_progress"] == 1
+    assert rival_results["rival_sweep"]["polled"] == 0
+    assert rival_adapter.seen_hosts == []
+
+    # After check #1 finishes, the lock is cleanly released and a subsequent poll succeeds
+    r_check = redis.Redis.from_url(short_ttl_settings.redis_url, decode_responses=True)
+    try:
+        assert r_check.get(lock_key) is None
+    finally:
+        close_fn2: Any = getattr(r_check, "close", None)
+        if callable(close_fn2):
+            close_fn2()
+
+    after_adapter = _StubRouterAdapter()
+    after_sweep = poll_tenant_routers_health(
+        m11_5_session_factory,
+        settings=short_ttl_settings,
+        adapter=after_adapter,
+        tenant_ctx=ctx_a,
+        batch_size=5,
+        max_routers=5,
+        max_concurrency=1,
+    )
+    assert after_sweep["online"] == 1
+    assert after_adapter.seen_hosts == ["10.60.0.1"]

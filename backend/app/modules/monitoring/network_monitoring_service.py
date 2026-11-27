@@ -55,6 +55,13 @@ logger = logging.getLogger(__name__)
 
 _POLL_LOCK_GUARD = threading.Lock()
 _INFLIGHT_ROUTER_POLLS: set[tuple[UUID, UUID]] = set()
+_LUA_RENEW_LOCK = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('expire', KEYS[1], tonumber(ARGV[2]))
+else
+    return 0
+end
+"""
 _LUA_RELEASE_LOCK = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
     return redis.call('del', KEYS[1])
@@ -81,24 +88,115 @@ def _close_redis_client(client: redis.Redis | None) -> None:
 LockAcquireStatus = Literal["ACQUIRED", "IN_PROGRESS", "LOCK_UNAVAILABLE"]
 
 
+def _renew_router_poll_lock(
+    *,
+    redis_url: str,
+    tenant_id: UUID,
+    router_id: UUID,
+    token: str,
+    ttl_seconds: int,
+) -> bool:
+    """Atomically renew Redis lock TTL ONLY if the ownership token still matches."""
+    redis_key = f"wiflow:router_poll_lock:{tenant_id}:{router_id}"
+    client: redis.Redis | None = None
+    try:
+        client = redis.Redis.from_url(
+            redis_url,
+            socket_connect_timeout=0.5,
+            socket_timeout=0.5,
+            decode_responses=True,
+        )
+        res: Any = client.eval(_LUA_RENEW_LOCK, 1, redis_key, token, str(max(1, ttl_seconds)))
+        return bool(res == 1)
+    except Exception:
+        return False
+    finally:
+        _close_redis_client(client)
+
+
+class _RouterPollLockLease:
+    """Manages a distributed Redis router poll lock with ownership-verified background renewal."""
+
+    def __init__(
+        self,
+        *,
+        redis_url: str,
+        tenant_id: UUID,
+        router_id: UUID,
+        token: str,
+        ttl_seconds: int,
+        client: redis.Redis,
+    ) -> None:
+        self.redis_url = redis_url
+        self.tenant_id = tenant_id
+        self.router_id = router_id
+        self.token = token
+        self.ttl_seconds = max(1, ttl_seconds)
+        self._client = client
+        self._stop_event = threading.Event()
+        self._renew_thread: threading.Thread | None = None
+
+    def start_renewal(self) -> None:
+        interval = max(0.2, self.ttl_seconds / 3.0)
+
+        def _loop() -> None:
+            while not self._stop_event.wait(timeout=interval):
+                renewed = _renew_router_poll_lock(
+                    redis_url=self.redis_url,
+                    tenant_id=self.tenant_id,
+                    router_id=self.router_id,
+                    token=self.token,
+                    ttl_seconds=self.ttl_seconds,
+                )
+                if not renewed:
+                    logger.warning(
+                        "Stopped renewing router poll lock for tenant=%s router=%s "
+                        "(ownership lost or Redis unreachable).",
+                        self.tenant_id,
+                        self.router_id,
+                    )
+                    break
+
+        self._renew_thread = threading.Thread(
+            target=_loop,
+            name=f"wiflow-poll-lock-renew-{str(self.router_id)[:8]}",
+            daemon=True,
+        )
+        self._renew_thread.start()
+
+    def release(self) -> None:
+        self._stop_event.set()
+        if self._renew_thread is not None:
+            self._renew_thread.join(timeout=2.0)
+            self._renew_thread = None
+        _release_router_poll_lock(
+            tenant_id=self.tenant_id,
+            router_id=self.router_id,
+            token=self.token,
+            client=self._client,
+        )
+
+
 def _acquire_router_poll_lock(
     settings: Settings,
     *,
     tenant_id: UUID,
     router_id: UUID,
-) -> tuple[LockAcquireStatus, str | None, redis.Redis | None]:
+) -> tuple[LockAcquireStatus, _RouterPollLockLease | None]:
     """Acquire non-blocking distributed Redis NX lock (fail-closed if Redis is unavailable).
 
     Prevents cross-process and in-process overlapping health checks for the same router.
-    Never falls back to uncoordinated in-process-only polling when Redis is unreachable.
+    Starts ownership-verified background TTL renewal so long-running health checks never
+    lose their lock prematurely. Never falls back to uncoordinated in-process-only polling.
     """
     key_tuple = (tenant_id, router_id)
     with _POLL_LOCK_GUARD:
         if key_tuple in _INFLIGHT_ROUTER_POLLS:
-            return "IN_PROGRESS", None, None
+            return "IN_PROGRESS", None
         _INFLIGHT_ROUTER_POLLS.add(key_tuple)
 
     token = uuid4().hex
+    ttl_seconds = max(1, settings.router_poll_lock_ttl_seconds)
     redis_key = f"wiflow:router_poll_lock:{tenant_id}:{router_id}"
     client: redis.Redis | None = None
     try:
@@ -112,14 +210,23 @@ def _acquire_router_poll_lock(
             redis_key,
             token,
             nx=True,
-            ex=max(5, settings.router_poll_lock_ttl_seconds),
+            ex=ttl_seconds,
         )
         if not acquired:
             _close_redis_client(client)
             with _POLL_LOCK_GUARD:
                 _INFLIGHT_ROUTER_POLLS.discard(key_tuple)
-            return "IN_PROGRESS", None, None
-        return "ACQUIRED", token, client
+            return "IN_PROGRESS", None
+        lease = _RouterPollLockLease(
+            redis_url=settings.redis_url,
+            tenant_id=tenant_id,
+            router_id=router_id,
+            token=token,
+            ttl_seconds=ttl_seconds,
+            client=client,
+        )
+        lease.start_renewal()
+        return "ACQUIRED", lease
     except Exception:
         # Fail-closed: do NOT proceed with uncoordinated polling when distributed lock is down.
         _close_redis_client(client)
@@ -130,7 +237,7 @@ def _acquire_router_poll_lock(
             tenant_id,
             router_id,
         )
-        return "LOCK_UNAVAILABLE", None, None
+        return "LOCK_UNAVAILABLE", None
 
 
 def _release_router_poll_lock(
@@ -1076,7 +1183,7 @@ def poll_tenant_routers_health(
 
     def _poll_one(item: tuple[UUID, str]) -> dict[str, Any]:
         rid, rname = item
-        lock_status, lock_token, redis_client = _acquire_router_poll_lock(
+        lock_status, lease = _acquire_router_poll_lock(
             settings,
             tenant_id=tenant_ctx.tenant_id,
             router_id=rid,
@@ -1089,7 +1196,7 @@ def poll_tenant_routers_health(
                 "latency_ms": None,
                 "error": None,
             }
-        if lock_status == "LOCK_UNAVAILABLE":
+        if lock_status == "LOCK_UNAVAILABLE" or lease is None:
             return {
                 "router_id": rid,
                 "router_name": rname,
@@ -1122,12 +1229,7 @@ def poll_tenant_routers_health(
                 "error": sanitize_infra_error(exc, component="router"),
             }
         finally:
-            _release_router_poll_lock(
-                tenant_id=tenant_ctx.tenant_id,
-                router_id=rid,
-                token=lock_token,
-                client=redis_client,
-            )
+            lease.release()
 
     results: list[dict[str, Any]] = []
     if eligible:
