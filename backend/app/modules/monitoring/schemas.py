@@ -339,7 +339,14 @@ class RouterPollRequest(BaseModel):
 class RouterPollItemResult(BaseModel):
     router_id: UUID
     router_name: str
-    outcome: Literal["ONLINE", "DEGRADED", "OFFLINE", "SKIPPED_IN_PROGRESS", "ERROR"]
+    outcome: Literal[
+        "ONLINE",
+        "DEGRADED",
+        "OFFLINE",
+        "SKIPPED_IN_PROGRESS",
+        "SKIPPED_LOCK_UNAVAILABLE",
+        "ERROR",
+    ]
     latency_ms: int | None = None
     error: str | None = None
 
@@ -357,6 +364,7 @@ class RouterPollSweepResponse(BaseModel):
     degraded: int
     offline: int
     skipped_in_progress: int
+    skipped_lock_unavailable: int = 0
     errors: int
     truncated_by_limit: bool
     results: list[RouterPollItemResult]

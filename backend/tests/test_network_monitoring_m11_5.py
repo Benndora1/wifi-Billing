@@ -114,7 +114,7 @@ def m11_5_env(
         app_name="WiFiFlow M11.5 Network Monitoring API",
         app_env="test",
         database_url=base.database_url,
-        redis_url="redis://127.0.0.1:1/0",
+        redis_url=base.redis_url,
         app_secret_key="test-secret-key-at-least-32-bytes-long-012345",
         login_max_attempts_per_window=100,
         router_health_stale_seconds=300,
@@ -796,3 +796,144 @@ def test_m11_5_bounded_polling_overlap_protection_and_celery_task(
     assert cel_res["polled"] == 2
     assert cel_res["online"] == 2
     assert "10.30.0.1" not in celery_adapter.seen_hosts
+
+
+def test_m11_5_concurrent_dual_tenant_polling_and_fail_closed_distributed_lock(
+    m11_5_session_factory: sessionmaker[Session],
+    m11_5_env: dict[str, object],
+) -> None:
+    """Verify concurrent dual-tenant executor isolation, fail-closed Redis lock & atomic release."""
+    import redis
+
+    from app.modules.monitoring.network_monitoring_service import _release_router_poll_lock
+
+    client = m11_5_env["client"]
+    settings = m11_5_env["settings"]
+    hdr_a = m11_5_env["hdr_a"]
+    hdr_b = m11_5_env["hdr_b"]
+    tenant_a_id = m11_5_env["tenant_a_id"]
+    tenant_b_id = m11_5_env["tenant_b_id"]
+    ctx_a = m11_5_env["ctx_a"]
+    ctx_b = m11_5_env["ctx_b"]
+    suffix = str(m11_5_env["suffix"])
+    assert isinstance(client, TestClient) and isinstance(settings, Settings)
+    assert isinstance(hdr_a, dict) and isinstance(hdr_b, dict)
+    assert isinstance(tenant_a_id, UUID) and isinstance(tenant_b_id, UUID)
+    assert isinstance(ctx_a, VerifiedTenantContext) and isinstance(ctx_b, VerifiedTenantContext)
+
+    def _reg(hdr: dict[str, str], name: str, nas: str, ip: str) -> UUID:
+        res = client.post(
+            "/api/v1/routers",
+            headers=hdr,
+            json={
+                "name": name,
+                "vendor": "MIKROTIK",
+                "management_host": ip,
+                "management_port": 8729,
+                "use_tls": True,
+                "nas_identifier": nas,
+                "nas_ip_address": ip,
+                "coa_port": 3799,
+                "api_username": "ro",
+                "api_password": "DUAL_TENANT_SECRET_123",
+                "radius_shared_secret": "DUAL_TENANT_RAD_123",
+            },
+        )
+        assert res.status_code == 201
+        return UUID(res.json()["id"])
+
+    r_a1 = _reg(hdr_a, "DualA-1", f"da1-{suffix}", "10.40.0.1")
+    _reg(hdr_a, "DualA-2", f"da2-{suffix}", "10.40.0.2")
+    _reg(hdr_b, "DualB-1", f"db1-{suffix}", "10.50.0.1")
+    _reg(hdr_b, "DualB-2", f"db2-{suffix}", "10.50.0.2")
+
+    # 1. Concurrent dual-tenant polling on shared session_factory & ThreadPoolExecutor
+    adapter_a = _StubRouterAdapter()
+    adapter_b = _StubRouterAdapter()
+    barrier = threading.Barrier(2)
+
+    def _poll_tenant(
+        ctx: VerifiedTenantContext, adapter: _StubRouterAdapter
+    ) -> dict[str, Any]:
+        barrier.wait(timeout=5.0)
+        return poll_tenant_routers_health(
+            m11_5_session_factory,
+            settings=settings,
+            adapter=adapter,
+            tenant_ctx=ctx,
+            batch_size=1,
+            max_routers=10,
+            max_concurrency=2,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fa = pool.submit(_poll_tenant, ctx_a, adapter_a)
+        fb = pool.submit(_poll_tenant, ctx_b, adapter_b)
+        res_a = fa.result()
+        res_b = fb.result()
+
+    assert res_a["online"] == 2 and res_b["online"] == 2
+    assert set(adapter_a.seen_hosts) == {"10.40.0.1", "10.40.0.2"}
+    assert set(adapter_b.seen_hosts) == {"10.50.0.1", "10.50.0.2"}
+
+    # 2. Fail-closed when Redis is unavailable: ZERO network calls executed!
+    down_settings = settings.model_copy(update={"redis_url": "redis://127.0.0.1:1/0"})
+    down_adapter = _StubRouterAdapter()
+    down_sweep = poll_tenant_routers_health(
+        m11_5_session_factory,
+        settings=down_settings,
+        adapter=down_adapter,
+        tenant_ctx=ctx_a,
+        batch_size=10,
+        max_routers=10,
+        max_concurrency=2,
+    )
+    assert down_sweep["total_eligible"] == 2
+    assert down_sweep["polled"] == 0
+    assert down_sweep["skipped_lock_unavailable"] == 2
+    assert down_adapter.seen_hosts == []
+
+    # 3. Cross-process Redis lock & atomic Lua release (cannot delete another process's lock!)
+    r_client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
+    lock_key = f"wiflow:router_poll_lock:{tenant_a_id}:{r_a1}"
+    other_process_token = f"proc-b-{uuid4().hex}"
+    try:
+        r_client.set(lock_key, other_process_token, ex=30)
+
+        # Polling while another process holds the Redis lock skips r_a1 cleanly
+        cross_adapter = _StubRouterAdapter()
+        cross_sweep = poll_tenant_routers_health(
+            m11_5_session_factory,
+            settings=settings,
+            adapter=cross_adapter,
+            tenant_ctx=ctx_a,
+            batch_size=10,
+            max_routers=10,
+            max_concurrency=2,
+        )
+        assert cross_sweep["skipped_in_progress"] == 1
+        assert cross_sweep["online"] == 1
+        assert cross_adapter.seen_hosts == ["10.40.0.2"]
+
+        # Delayed release with a stale/different token MUST NOT delete Process B's lock!
+        _release_router_poll_lock(
+            tenant_id=tenant_a_id,
+            router_id=r_a1,
+            token="stale-token-from-process-a",
+            client=redis.Redis.from_url(settings.redis_url, decode_responses=True),
+        )
+        assert r_client.get(lock_key) == other_process_token
+
+        # Release with the actual owner's token deletes the lock cleanly
+        _release_router_poll_lock(
+            tenant_id=tenant_a_id,
+            router_id=r_a1,
+            token=other_process_token,
+            client=redis.Redis.from_url(settings.redis_url, decode_responses=True),
+        )
+        assert r_client.get(lock_key) is None
+    finally:
+        r_client.delete(lock_key)
+        close_fn: Any = getattr(r_client, "close", None)
+        if callable(close_fn):
+            close_fn()

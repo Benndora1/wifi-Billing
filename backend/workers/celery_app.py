@@ -204,6 +204,7 @@ def _poll_tenant_routers_health_task(
         "degraded": sweep["degraded"],
         "offline": sweep["offline"],
         "skipped_in_progress": sweep["skipped_in_progress"],
+        "skipped_lock_unavailable": sweep["skipped_lock_unavailable"],
         "errors": sweep["errors"],
         "truncated_by_limit": sweep["truncated_by_limit"],
     }

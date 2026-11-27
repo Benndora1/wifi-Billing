@@ -24,7 +24,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import redis
@@ -78,17 +78,24 @@ def _close_redis_client(client: redis.Redis | None) -> None:
                 close_fn()
 
 
+LockAcquireStatus = Literal["ACQUIRED", "IN_PROGRESS", "LOCK_UNAVAILABLE"]
+
+
 def _acquire_router_poll_lock(
     settings: Settings,
     *,
     tenant_id: UUID,
     router_id: UUID,
-) -> tuple[bool, str | None, redis.Redis | None]:
-    """Acquire non-blocking per-(tenant_id, router_id) lock to prevent overlapping polls."""
+) -> tuple[LockAcquireStatus, str | None, redis.Redis | None]:
+    """Acquire non-blocking distributed Redis NX lock (fail-closed if Redis is unavailable).
+
+    Prevents cross-process and in-process overlapping health checks for the same router.
+    Never falls back to uncoordinated in-process-only polling when Redis is unreachable.
+    """
     key_tuple = (tenant_id, router_id)
     with _POLL_LOCK_GUARD:
         if key_tuple in _INFLIGHT_ROUTER_POLLS:
-            return False, None, None
+            return "IN_PROGRESS", None, None
         _INFLIGHT_ROUTER_POLLS.add(key_tuple)
 
     token = uuid4().hex
@@ -111,12 +118,19 @@ def _acquire_router_poll_lock(
             _close_redis_client(client)
             with _POLL_LOCK_GUARD:
                 _INFLIGHT_ROUTER_POLLS.discard(key_tuple)
-            return False, None, None
-        return True, token, client
+            return "IN_PROGRESS", None, None
+        return "ACQUIRED", token, client
     except Exception:
-        # Redis unavailable: keep in-process lock active so local concurrency is still prevented.
+        # Fail-closed: do NOT proceed with uncoordinated polling when distributed lock is down.
         _close_redis_client(client)
-        return True, None, None
+        with _POLL_LOCK_GUARD:
+            _INFLIGHT_ROUTER_POLLS.discard(key_tuple)
+        logger.warning(
+            "Distributed router poll lock unavailable for tenant=%s router=%s; failing closed.",
+            tenant_id,
+            router_id,
+        )
+        return "LOCK_UNAVAILABLE", None, None
 
 
 def _release_router_poll_lock(
@@ -1062,18 +1076,26 @@ def poll_tenant_routers_health(
 
     def _poll_one(item: tuple[UUID, str]) -> dict[str, Any]:
         rid, rname = item
-        acquired, lock_token, redis_client = _acquire_router_poll_lock(
+        lock_status, lock_token, redis_client = _acquire_router_poll_lock(
             settings,
             tenant_id=tenant_ctx.tenant_id,
             router_id=rid,
         )
-        if not acquired:
+        if lock_status == "IN_PROGRESS":
             return {
                 "router_id": rid,
                 "router_name": rname,
                 "outcome": "SKIPPED_IN_PROGRESS",
                 "latency_ms": None,
                 "error": None,
+            }
+        if lock_status == "LOCK_UNAVAILABLE":
+            return {
+                "router_id": rid,
+                "router_name": rname,
+                "outcome": "SKIPPED_LOCK_UNAVAILABLE",
+                "latency_ms": None,
+                "error": "Distributed router poll lock unavailable.",
             }
         try:
             _router, metric = run_router_health_check(
@@ -1120,6 +1142,9 @@ def poll_tenant_routers_health(
     degraded = sum(1 for r in results if r["outcome"] == "DEGRADED")
     offline = sum(1 for r in results if r["outcome"] == "OFFLINE")
     skipped = sum(1 for r in results if r["outcome"] == "SKIPPED_IN_PROGRESS")
+    skipped_lock_unavailable = sum(
+        1 for r in results if r["outcome"] == "SKIPPED_LOCK_UNAVAILABLE"
+    )
     errors = sum(1 for r in results if r["outcome"] == "ERROR")
 
     return {
@@ -1135,6 +1160,7 @@ def poll_tenant_routers_health(
         "degraded": degraded,
         "offline": offline,
         "skipped_in_progress": skipped,
+        "skipped_lock_unavailable": skipped_lock_unavailable,
         "errors": errors,
         "truncated_by_limit": truncated,
         "results": results,
