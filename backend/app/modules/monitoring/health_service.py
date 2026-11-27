@@ -12,7 +12,7 @@ from typing import Any, Literal
 import redis
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.pool import QueuePool
+from sqlalchemy.pool import NullPool, QueuePool
 
 from app.core.config import Settings
 
@@ -55,6 +55,14 @@ class HealthStateTracker:
 
 
 _GLOBAL_TRACKER = HealthStateTracker()
+# Bounded process-wide probe executor + admission semaphore prevents thread/connection exhaustion
+# if a dependency hangs repeatedly under concurrent health-check load.
+_MAX_CONCURRENT_PROBES = 4
+_HEALTH_PROBE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_MAX_CONCURRENT_PROBES,
+    thread_name_prefix="health-probe",
+)
+_HEALTH_PROBE_SEMAPHORE = threading.BoundedSemaphore(_MAX_CONCURRENT_PROBES)
 
 
 def get_health_tracker() -> HealthStateTracker:
@@ -74,10 +82,25 @@ class ComponentHealth:
 def _run_bounded(
     fn: Callable[[], ComponentHealth], *, timeout_seconds: float, name: str
 ) -> ComponentHealth:
-    """Run a dependency probe with a strict wall-clock bound so hung deps never stall HTTP."""
+    """Run a dependency probe with strict wall-clock and concurrency bounds."""
+    if not _HEALTH_PROBE_SEMAPHORE.acquire(blocking=False):
+        logger.warning("Health probe pool saturated for component=%s", name)
+        return ComponentHealth(
+            name=name,
+            status="UNAVAILABLE",
+            latency_ms=0.0,
+            last_successful_check=_GLOBAL_TRACKER.get_last_success(name),
+            error=f"{name} probe skipped (probe pool saturated).",
+        )
+
+    def _wrapped() -> ComponentHealth:
+        try:
+            return fn()
+        finally:
+            _HEALTH_PROBE_SEMAPHORE.release()
+
     started = time.monotonic()
-    executor = ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(fn)
+    future = _HEALTH_PROBE_EXECUTOR.submit(_wrapped)
     try:
         return future.result(timeout=timeout_seconds)
     except FuturesTimeoutError:
@@ -90,8 +113,6 @@ def _run_bounded(
             last_successful_check=_GLOBAL_TRACKER.get_last_success(name),
             error=f"{name} check timed out.",
         )
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def check_application_health(settings: Settings) -> ComponentHealth:
@@ -117,7 +138,7 @@ def probe_postgresql(settings: Settings, *, engine: Engine | None = None) -> Com
         owns_engine = engine is None
         active_engine = engine or create_engine(
             settings.database_url,
-            pool_pre_ping=True,
+            poolclass=NullPool,
             connect_args={"connect_timeout": int(max(1, settings.healthcheck_timeout_seconds))},
         )
         try:
@@ -282,7 +303,7 @@ def probe_background_infrastructure(
         owns_engine = engine is None
         active_engine = engine or create_engine(
             settings.database_url,
-            pool_pre_ping=True,
+            poolclass=NullPool,
             connect_args={"connect_timeout": int(max(1, settings.healthcheck_timeout_seconds))},
         )
         try:

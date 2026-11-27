@@ -15,6 +15,7 @@ from app.modules.identity.models import (
     User,
     UserRole,
 )
+from app.modules.monitoring.models import WorkerHeartbeat
 from app.modules.network.models import (
     NetworkSession,
     NetworkSite,
@@ -123,4 +124,5 @@ __all__ = [
     "UserRole",
     "Voucher",
     "VoucherBatch",
+    "WorkerHeartbeat",
 ]

@@ -56,6 +56,13 @@ class Settings(BaseSettings):
     coa_timeout_seconds: float = 3.0
     coa_require_allowlist: bool = True
 
+    # Milestone 11.3: Worker Heartbeat & Stuck Job Thresholds
+    worker_heartbeat_stale_seconds: int = 60
+    worker_long_running_grace_seconds: int = 300
+    worker_max_consecutive_failures: int = 3
+    stuck_job_threshold_seconds: int = 300
+    outbox_delay_threshold_seconds: int = 120
+
     @property
     def coa_allowed_cidr_list(self) -> list[str]:
         return [c.strip() for c in self.coa_allowed_management_cidrs.split(",") if c.strip()]
