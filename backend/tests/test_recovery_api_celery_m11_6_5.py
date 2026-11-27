@@ -428,7 +428,42 @@ def test_m11_6_5_api_rbac_separation_platform_admin_and_cross_tenant_isolation(
         headers=hdr_platform,
     )
     assert plat_events.status_code == 200
-    assert any(e["actor_type"] == "PLATFORM_ADMIN" for e in plat_events.json())
+    replay_evts = plat_events.json()
+    assert len(replay_evts) >= 4
+    assert all(e["actor_type"] == "PLATFORM_ADMIN" for e in replay_evts)
+
+    # Platform-triggered sweep must also attribute all recovery events to PLATFORM_ADMIN.
+    with tenant_scoped_transaction(m11_6_5_session_factory, ctx_a) as session:
+        plat_due_job = ProvisioningJob(
+            tenant_id=ta_id,
+            subscription_id=sub.id,
+            job_type="ACTIVATE_RADIUS",
+            status="FAILED",
+            idempotency_key=f"api-plat-sweep-{suffix}",
+            attempts=1,
+            max_attempts=5,
+            next_retry_at=datetime.now(UTC) - timedelta(seconds=10),
+        )
+        session.add(plat_due_job)
+        session.flush()
+        plat_due_job_id = plat_due_job.id
+
+    plat_sweep = client.post(
+        f"/api/v1/ops/platform/recovery/tenants/{ta_id}/sweep",
+        json={"max_operations": 5},
+        headers=hdr_platform,
+    )
+    assert plat_sweep.status_code == 200
+    assert plat_sweep.json()["execution"]["succeeded"] == 1
+    all_plat_evts = client.get(
+        f"/api/v1/ops/platform/recovery/tenants/{ta_id}/events",
+        headers=hdr_platform,
+    ).json()
+    sweep_job_evts = [
+        e for e in all_plat_evts if e["target_resource_id"] == str(plat_due_job_id)
+    ]
+    assert len(sweep_job_evts) >= 4
+    assert all(e["actor_type"] == "PLATFORM_ADMIN" for e in sweep_job_evts)
 
 
 def test_m11_6_5_on_demand_celery_task_registered_without_beat_schedule(

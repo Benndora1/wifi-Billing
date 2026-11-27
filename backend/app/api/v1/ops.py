@@ -571,6 +571,7 @@ def run_tenant_recovery_sweep_endpoint(
         tenant_ctx=tenant_ctx,
         trigger_source="TENANT_API",
         max_operations=req.max_operations,
+        actor_type="TENANT_USER",
         request_id=request_id,
     )
     return RecoverySweepResponse.model_validate(report)
@@ -756,6 +757,7 @@ def platform_trigger_tenant_recovery_sweep_endpoint(
         tenant_ctx=ctx,
         trigger_source="PLATFORM_API",
         max_operations=req.max_operations,
+        actor_type="PLATFORM_ADMIN",
         request_id=request_id,
     )
     return RecoverySweepResponse.model_validate(report)

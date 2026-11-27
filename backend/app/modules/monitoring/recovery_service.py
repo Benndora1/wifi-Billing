@@ -259,6 +259,7 @@ def supersede_expired_recovery_operations(
     settings: Settings,
     tenant_ctx: VerifiedTenantContext,
     batch_limit: int = 25,
+    actor_type: str | None = None,
     request_id: str | None = None,
 ) -> dict[str, int]:
     """Explicitly supersede ownership of expired RUNNING recovery operations.
@@ -270,7 +271,7 @@ def supersede_expired_recovery_operations(
     - For router health checks: marks `SUCCEEDED` if fresh metric exists; retries (`FAILED`)
       only if previous M11.5 lock is confirmed terminated and router remains eligible.
     """
-    actor_type, actor_uid = _actor_fields(tenant_ctx)
+    actor_type, actor_uid = _actor_fields(tenant_ctx, actor_type=actor_type)
     superseded = 0
     resolved_succeeded = 0
     escalated_manual_review = 0
@@ -677,6 +678,7 @@ def detect_and_enqueue_recovery_candidates(
     tenant_ctx: VerifiedTenantContext,
     trigger_source: str = "AUTO_SWEEP",
     max_operations: int | None = None,
+    actor_type: str | None = None,
     request_id: str | None = None,
 ) -> dict[str, Any]:
     """Detect eligible AUTOMATIC_RECOVERY targets and enqueue durable PENDING operations."""
@@ -687,7 +689,7 @@ def detect_and_enqueue_recovery_candidates(
             settings.recovery_max_operations_per_sweep,
         ),
     )
-    actor_type, actor_uid = _actor_fields(tenant_ctx)
+    actor_type, actor_uid = _actor_fields(tenant_ctx, actor_type=actor_type)
     created_ids: list[UUID] = []
     skipped_cooldown = 0
     skipped_circuit_open = 0
@@ -923,11 +925,12 @@ def execute_recovery_operation(
     router_adapter: RouterAdapter,
     tenant_ctx: VerifiedTenantContext,
     operation_id: UUID,
+    actor_type: str | None = None,
     request_id: str | None = None,
     on_before_finalize: Callable[[], None] | None = None,
 ) -> RecoveryOperation:
     """Execute one durable recovery operation with DB-clock lease fencing & zero competing paths."""
-    actor_type, actor_uid = _actor_fields(tenant_ctx)
+    actor_type, actor_uid = _actor_fields(tenant_ctx, actor_type=actor_type)
     claimed_epoch: int | None = None
     claimed_lease_token: UUID | None = None
     action_type = ""
@@ -1326,6 +1329,7 @@ def run_tenant_recovery_sweep(
     tenant_ctx: VerifiedTenantContext,
     trigger_source: str = "AUTO_SWEEP",
     max_operations: int | None = None,
+    actor_type: str | None = None,
     request_id: str | None = None,
 ) -> dict[str, Any]:
     """Run one bounded tenant-scoped automatic recovery sweep with per-target isolation."""
@@ -1341,6 +1345,7 @@ def run_tenant_recovery_sweep(
         settings=settings,
         tenant_ctx=tenant_ctx,
         batch_limit=eff_limit,
+        actor_type=actor_type,
         request_id=request_id,
     )
     detection = detect_and_enqueue_recovery_candidates(
@@ -1349,6 +1354,7 @@ def run_tenant_recovery_sweep(
         tenant_ctx=tenant_ctx,
         trigger_source=trigger_source,
         max_operations=eff_limit,
+        actor_type=actor_type,
         request_id=request_id,
     )
 
@@ -1417,6 +1423,7 @@ def run_tenant_recovery_sweep(
                 router_adapter=router_adapter,
                 tenant_ctx=tenant_ctx,
                 operation_id=oid,
+                actor_type=actor_type,
                 request_id=request_id,
             )
             if op.attempts == pre_attempts and op.execution_epoch == pre_epoch:
@@ -1485,7 +1492,7 @@ def approve_dead_letter_job_replay(
     clean_reason = reason.strip()
     if not clean_reason:
         raise RecoveryPolicyRejectedError("A non-empty approval reason is required for replay.")
-    eff_actor_type, actor_uid = _actor_fields(tenant_ctx, actor_type=actor_type)
+    actor_type, actor_uid = _actor_fields(tenant_ctx, actor_type=actor_type)
 
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
         _set_recovery_tx_timeouts(session)
@@ -1509,7 +1516,7 @@ def approve_dead_letter_job_replay(
                 target_resource_type="provisioning_job",
                 target_resource_id=job.id,
                 event_type="REJECTED_POLICY",
-                actor_type=eff_actor_type,
+                actor_type=actor_type,
                 actor_user_id=actor_uid,
                 error_message="NETWORK_BLOCKED jobs may never be replayed.",
                 details_json={"reason": clean_reason, "policy": "NEVER_AUTOMATE"},
@@ -1529,7 +1536,7 @@ def approve_dead_letter_job_replay(
                 target_resource_type="provisioning_job",
                 target_resource_id=job.id,
                 event_type="REJECTED_POLICY",
-                actor_type=eff_actor_type,
+                actor_type=actor_type,
                 actor_user_id=actor_uid,
                 error_message="COA_UPDATE jobs are unsupported until an executor exists.",
                 request_id=request_id,
@@ -1551,7 +1558,7 @@ def approve_dead_letter_job_replay(
                 target_resource_type="provisioning_job",
                 target_resource_id=job.id,
                 event_type="REJECTED_POLICY",
-                actor_type=eff_actor_type,
+                actor_type=actor_type,
                 actor_user_id=actor_uid,
                 error_message="Replay generation ceiling reached.",
                 details_json={
@@ -1600,7 +1607,7 @@ def approve_dead_letter_job_replay(
             target_resource_type="provisioning_job",
             target_resource_id=job.id,
             event_type="APPROVED",
-            actor_type=eff_actor_type,
+            actor_type=actor_type,
             actor_user_id=actor_uid,
             status_before=None,
             status_after="PENDING",
@@ -1616,7 +1623,7 @@ def approve_dead_letter_job_replay(
             target_resource_type="provisioning_job",
             target_resource_id=job.id,
             event_type="REPLAY_CREATED",
-            actor_type=eff_actor_type,
+            actor_type=actor_type,
             actor_user_id=actor_uid,
             status_before="PENDING",
             status_after="PENDING",
@@ -1636,6 +1643,7 @@ def approve_dead_letter_job_replay(
         router_adapter=router_adapter,
         tenant_ctx=tenant_ctx,
         operation_id=op_id,
+        actor_type=actor_type,
         request_id=request_id,
     )
 
@@ -1658,7 +1666,7 @@ def approve_failed_outbox_replay(
     clean_reason = reason.strip()
     if not clean_reason:
         raise RecoveryPolicyRejectedError("A non-empty approval reason is required for replay.")
-    eff_actor_type, actor_uid = _actor_fields(tenant_ctx, actor_type=actor_type)
+    actor_type, actor_uid = _actor_fields(tenant_ctx, actor_type=actor_type)
 
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
         _set_recovery_tx_timeouts(session)
@@ -1731,7 +1739,7 @@ def approve_failed_outbox_replay(
             target_resource_type="outbox_event",
             target_resource_id=evt.id,
             event_type="APPROVED",
-            actor_type=eff_actor_type,
+            actor_type=actor_type,
             actor_user_id=actor_uid,
             status_before=None,
             status_after="PENDING",
@@ -1752,6 +1760,7 @@ def approve_failed_outbox_replay(
         router_adapter=router_adapter,
         tenant_ctx=tenant_ctx,
         operation_id=op_id,
+        actor_type=actor_type,
         request_id=request_id,
     )
 
@@ -1766,7 +1775,7 @@ def cancel_recovery_operation(
     request_id: str | None = None,
 ) -> RecoveryOperation:
     """Cancel a PENDING or FAILED recovery operation."""
-    eff_actor_type, actor_uid = _actor_fields(tenant_ctx, actor_type=actor_type)
+    actor_type, actor_uid = _actor_fields(tenant_ctx, actor_type=actor_type)
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
         _set_recovery_tx_timeouts(session)
         op = session.scalar(
@@ -1797,7 +1806,7 @@ def cancel_recovery_operation(
             target_resource_type=op.target_resource_type,
             target_resource_id=op.target_resource_id,
             event_type="CANCELLED",
-            actor_type=eff_actor_type,
+            actor_type=actor_type,
             actor_user_id=actor_uid,
             status_before=prior_status,
             status_after="CANCELLED",
