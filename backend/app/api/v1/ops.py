@@ -6,8 +6,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.v1.routers import get_router_adapter
+from app.api.v1.subscriptions import get_coa_adapter
 from app.core.config import Settings, get_settings
 from app.db.tenant_context import VerifiedTenantContext
+from app.integrations.radius.coa import SessionControlAdapter
 from app.integrations.routers.base import RouterAdapter
 from app.modules.identity.dependencies import (
     AuthenticatedPrincipal,
@@ -32,6 +34,18 @@ from app.modules.monitoring.reconciliation_service import (
     run_tenant_reconciliation,
     update_reconciliation_finding_resolution,
 )
+from app.modules.monitoring.recovery_service import (
+    RecoveryConflictError,
+    RecoveryPolicyRejectedError,
+    approve_dead_letter_job_replay,
+    approve_failed_outbox_replay,
+    cancel_recovery_operation,
+    get_recovery_operation,
+    get_recovery_summary,
+    list_recovery_events,
+    list_recovery_operations,
+    run_tenant_recovery_sweep,
+)
 from app.modules.monitoring.schemas import (
     JobsSummaryResponse,
     MonitoredRoutersPageResponse,
@@ -43,6 +57,13 @@ from app.modules.monitoring.schemas import (
     ReconciliationRunRequest,
     ReconciliationRunResponse,
     ReconciliationSummaryResponse,
+    RecoveryApprovalRequest,
+    RecoveryCancelRequest,
+    RecoveryEventResponse,
+    RecoveryOperationResponse,
+    RecoverySummaryResponse,
+    RecoverySweepRequest,
+    RecoverySweepResponse,
     RouterDiagnosticsResponse,
     RouterPollRequest,
     RouterPollSweepResponse,
@@ -438,3 +459,342 @@ def poll_tenant_routers_endpoint(
         request_id=request_id,
     )
     return RouterPollSweepResponse.model_validate(sweep)
+
+
+# ---------------------------------------------------------------------------
+# Milestone 11.6.5: Tenant & Platform Recovery Endpoints (Separated Permissions)
+# ---------------------------------------------------------------------------
+def _raise_recovery_http(exc: Exception) -> None:
+    if isinstance(exc, AuthError):
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    if isinstance(exc, RecoveryPolicyRejectedError):
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "recovery_policy_rejected", "message": str(exc)},
+        ) from exc
+    if isinstance(exc, RecoveryConflictError):
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "recovery_conflict", "message": str(exc)},
+        ) from exc
+    raise exc
+
+
+@ops_router.get("/recovery/summary", response_model=RecoverySummaryResponse)
+def get_recovery_summary_endpoint(
+    tenant_ctx: Annotated[VerifiedTenantContext, Depends(require_tenant_permission("ops.read"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> RecoverySummaryResponse:
+    """Tenant-scoped read-only recovery summary (requires ops.read)."""
+    summary = get_recovery_summary(session_factory, tenant_ctx=tenant_ctx, settings=settings)
+    return RecoverySummaryResponse.model_validate(summary)
+
+
+@ops_router.get("/recovery/operations", response_model=list[RecoveryOperationResponse])
+def list_recovery_operations_endpoint(
+    tenant_ctx: Annotated[VerifiedTenantContext, Depends(require_tenant_permission("ops.read"))],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    status: str | None = None,
+    action_type: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[RecoveryOperationResponse]:
+    """List tenant-scoped durable recovery operations (requires ops.read)."""
+    rows = list_recovery_operations(
+        session_factory,
+        tenant_ctx=tenant_ctx,
+        status=status,
+        action_type=action_type,
+        limit=limit,
+        offset=offset,
+    )
+    return [RecoveryOperationResponse.model_validate(r) for r in rows]
+
+
+@ops_router.get("/recovery/operations/{operation_id}", response_model=RecoveryOperationResponse)
+def get_recovery_operation_endpoint(
+    operation_id: UUID,
+    tenant_ctx: Annotated[VerifiedTenantContext, Depends(require_tenant_permission("ops.read"))],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> RecoveryOperationResponse:
+    """Fetch a single tenant-scoped recovery operation (requires ops.read)."""
+    try:
+        row = get_recovery_operation(
+            session_factory, tenant_ctx=tenant_ctx, operation_id=operation_id
+        )
+    except AuthError as exc:
+        _raise_recovery_http(exc)
+    return RecoveryOperationResponse.model_validate(row)
+
+
+@ops_router.get("/recovery/events", response_model=list[RecoveryEventResponse])
+def list_recovery_events_endpoint(
+    tenant_ctx: Annotated[VerifiedTenantContext, Depends(require_tenant_permission("ops.read"))],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    operation_id: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[RecoveryEventResponse]:
+    """List tenant-scoped append-only recovery events (requires ops.read)."""
+    rows = list_recovery_events(
+        session_factory,
+        tenant_ctx=tenant_ctx,
+        operation_id=operation_id,
+        limit=limit,
+        offset=offset,
+    )
+    return [RecoveryEventResponse.model_validate(r) for r in rows]
+
+
+@ops_router.post("/recovery/sweep", response_model=RecoverySweepResponse)
+def run_tenant_recovery_sweep_endpoint(
+    request: Request,
+    tenant_ctx: Annotated[VerifiedTenantContext, Depends(require_tenant_permission("ops.recover"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    coa_adapter: Annotated[SessionControlAdapter, Depends(get_coa_adapter)],
+    router_adapter: Annotated[RouterAdapter, Depends(get_router_adapter)],
+    payload: RecoverySweepRequest | None = None,
+) -> RecoverySweepResponse:
+    """Trigger bounded tenant-scoped automatic recovery sweep (requires ops.recover)."""
+    req = payload or RecoverySweepRequest()
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID")
+    report = run_tenant_recovery_sweep(
+        session_factory,
+        settings=settings,
+        coa_adapter=coa_adapter,
+        router_adapter=router_adapter,
+        tenant_ctx=tenant_ctx,
+        trigger_source="TENANT_API",
+        max_operations=req.max_operations,
+        request_id=request_id,
+    )
+    return RecoverySweepResponse.model_validate(report)
+
+
+@ops_router.post(
+    "/recovery/operations/{operation_id}/cancel", response_model=RecoveryOperationResponse
+)
+def cancel_recovery_operation_endpoint(
+    operation_id: UUID,
+    payload: RecoveryCancelRequest,
+    request: Request,
+    tenant_ctx: Annotated[VerifiedTenantContext, Depends(require_tenant_permission("ops.recover"))],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> RecoveryOperationResponse:
+    """Cancel a PENDING or FAILED tenant recovery operation (requires ops.recover)."""
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID")
+    try:
+        op = cancel_recovery_operation(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            operation_id=operation_id,
+            reason=payload.reason,
+            actor_type="TENANT_USER",
+            request_id=request_id,
+        )
+    except (AuthError, RecoveryConflictError) as exc:
+        _raise_recovery_http(exc)
+    return RecoveryOperationResponse.model_validate(op)
+
+
+@ops_router.post(
+    "/recovery/provisioning-jobs/{job_id}/replay", response_model=RecoveryOperationResponse
+)
+def approve_dead_letter_job_replay_endpoint(
+    job_id: UUID,
+    payload: RecoveryApprovalRequest,
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("ops.recover.approve"))
+    ],
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    coa_adapter: Annotated[SessionControlAdapter, Depends(get_coa_adapter)],
+    router_adapter: Annotated[RouterAdapter, Depends(get_router_adapter)],
+) -> RecoveryOperationResponse:
+    """Explicitly approve & replay eligible DEAD_LETTER job (requires ops.recover.approve)."""
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID")
+    try:
+        op = approve_dead_letter_job_replay(
+            session_factory,
+            settings=settings,
+            coa_adapter=coa_adapter,
+            router_adapter=router_adapter,
+            tenant_ctx=tenant_ctx,
+            job_id=job_id,
+            reason=payload.reason,
+            trigger_source="TENANT_API",
+            actor_type="TENANT_USER",
+            execute_now=payload.execute_now,
+            request_id=request_id,
+        )
+    except (AuthError, RecoveryPolicyRejectedError, RecoveryConflictError) as exc:
+        _raise_recovery_http(exc)
+    return RecoveryOperationResponse.model_validate(op)
+
+
+@ops_router.post(
+    "/recovery/outbox-events/{event_id}/replay", response_model=RecoveryOperationResponse
+)
+def approve_failed_outbox_replay_endpoint(
+    event_id: UUID,
+    payload: RecoveryApprovalRequest,
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("ops.recover.approve"))
+    ],
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    coa_adapter: Annotated[SessionControlAdapter, Depends(get_coa_adapter)],
+    router_adapter: Annotated[RouterAdapter, Depends(get_router_adapter)],
+) -> RecoveryOperationResponse:
+    """Explicitly approve & replay eligible FAILED outbox event (requires ops.recover.approve)."""
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID")
+    try:
+        op = approve_failed_outbox_replay(
+            session_factory,
+            settings=settings,
+            coa_adapter=coa_adapter,
+            router_adapter=router_adapter,
+            tenant_ctx=tenant_ctx,
+            event_id=event_id,
+            reason=payload.reason,
+            trigger_source="TENANT_API",
+            actor_type="TENANT_USER",
+            execute_now=payload.execute_now,
+            request_id=request_id,
+        )
+    except (AuthError, RecoveryPolicyRejectedError, RecoveryConflictError) as exc:
+        _raise_recovery_http(exc)
+    return RecoveryOperationResponse.model_validate(op)
+
+
+@ops_router.get(
+    "/platform/recovery/tenants/{tenant_id}/operations",
+    response_model=list[RecoveryOperationResponse],
+)
+def platform_list_tenant_recovery_operations_endpoint(
+    tenant_id: UUID,
+    principal: Annotated[AuthenticatedPrincipal, Depends(require_platform_admin)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    status: str | None = None,
+    action_type: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[RecoveryOperationResponse]:
+    """Platform-admin inspection of a tenant's recovery operations."""
+    ctx = VerifiedTenantContext(
+        tenant_id=tenant_id, user_id=principal.user_id, membership_id=UUID(int=0)
+    )
+    rows = list_recovery_operations(
+        session_factory,
+        tenant_ctx=ctx,
+        status=status,
+        action_type=action_type,
+        limit=limit,
+        offset=offset,
+    )
+    return [RecoveryOperationResponse.model_validate(r) for r in rows]
+
+
+@ops_router.get(
+    "/platform/recovery/tenants/{tenant_id}/events",
+    response_model=list[RecoveryEventResponse],
+)
+def platform_list_tenant_recovery_events_endpoint(
+    tenant_id: UUID,
+    principal: Annotated[AuthenticatedPrincipal, Depends(require_platform_admin)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    operation_id: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[RecoveryEventResponse]:
+    """Platform-admin read-only inspection of a tenant's append-only recovery events."""
+    ctx = VerifiedTenantContext(
+        tenant_id=tenant_id, user_id=principal.user_id, membership_id=UUID(int=0)
+    )
+    rows = list_recovery_events(
+        session_factory,
+        tenant_ctx=ctx,
+        operation_id=operation_id,
+        limit=limit,
+        offset=offset,
+    )
+    return [RecoveryEventResponse.model_validate(r) for r in rows]
+
+
+@ops_router.post(
+    "/platform/recovery/tenants/{tenant_id}/sweep",
+    response_model=RecoverySweepResponse,
+)
+def platform_trigger_tenant_recovery_sweep_endpoint(
+    tenant_id: UUID,
+    request: Request,
+    principal: Annotated[AuthenticatedPrincipal, Depends(require_platform_admin)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    coa_adapter: Annotated[SessionControlAdapter, Depends(get_coa_adapter)],
+    router_adapter: Annotated[RouterAdapter, Depends(get_router_adapter)],
+    payload: RecoverySweepRequest | None = None,
+) -> RecoverySweepResponse:
+    """Platform-admin bounded on-demand recovery sweep for a single tenant."""
+    req = payload or RecoverySweepRequest()
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID")
+    ctx = VerifiedTenantContext(
+        tenant_id=tenant_id, user_id=principal.user_id, membership_id=UUID(int=0)
+    )
+    report = run_tenant_recovery_sweep(
+        session_factory,
+        settings=settings,
+        coa_adapter=coa_adapter,
+        router_adapter=router_adapter,
+        tenant_ctx=ctx,
+        trigger_source="PLATFORM_API",
+        max_operations=req.max_operations,
+        request_id=request_id,
+    )
+    return RecoverySweepResponse.model_validate(report)
+
+
+@ops_router.post(
+    "/platform/recovery/tenants/{tenant_id}/provisioning-jobs/{job_id}/replay",
+    response_model=RecoveryOperationResponse,
+)
+def platform_approve_dead_letter_job_replay_endpoint(
+    tenant_id: UUID,
+    job_id: UUID,
+    payload: RecoveryApprovalRequest,
+    request: Request,
+    principal: Annotated[AuthenticatedPrincipal, Depends(require_platform_admin)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    coa_adapter: Annotated[SessionControlAdapter, Depends(get_coa_adapter)],
+    router_adapter: Annotated[RouterAdapter, Depends(get_router_adapter)],
+) -> RecoveryOperationResponse:
+    """Platform-admin explicit approval & replay of a tenant's DEAD_LETTER provisioning job."""
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID")
+    ctx = VerifiedTenantContext(
+        tenant_id=tenant_id, user_id=principal.user_id, membership_id=UUID(int=0)
+    )
+    try:
+        op = approve_dead_letter_job_replay(
+            session_factory,
+            settings=settings,
+            coa_adapter=coa_adapter,
+            router_adapter=router_adapter,
+            tenant_ctx=ctx,
+            job_id=job_id,
+            reason=payload.reason,
+            trigger_source="PLATFORM_API",
+            actor_type="PLATFORM_ADMIN",
+            execute_now=payload.execute_now,
+            request_id=request_id,
+        )
+    except (AuthError, RecoveryPolicyRejectedError, RecoveryConflictError) as exc:
+        _raise_recovery_http(exc)
+    return RecoveryOperationResponse.model_validate(op)

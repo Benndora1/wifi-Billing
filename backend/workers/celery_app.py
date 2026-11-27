@@ -17,10 +17,12 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings, get_settings
 from app.db.session import create_db_engine, create_session_factory
 from app.db.tenant_context import VerifiedTenantContext
+from app.integrations.radius.coa import RadclientCoaAdapter, SessionControlAdapter
 from app.integrations.routers.base import RouterAdapter
 from app.integrations.routers.mikrotik.adapter import MikroTikRouterAdapter
 from app.modules.monitoring.network_monitoring_service import poll_tenant_routers_health
 from app.modules.monitoring.reconciliation_service import run_tenant_reconciliation
+from app.modules.monitoring.recovery_service import run_tenant_recovery_sweep
 from app.modules.monitoring.worker_lifecycle import (
     WorkerLifecycleManager,
     attach_celery_lifecycle_hooks,
@@ -213,3 +215,39 @@ def _poll_tenant_routers_health_task(
 poll_tenant_routers_health_task = celery_app.task(
     name="workers.celery_app.poll_tenant_routers_health_task",
 )(_poll_tenant_routers_health_task)
+
+
+def _get_worker_coa_adapter() -> SessionControlAdapter:
+    return RadclientCoaAdapter()
+
+
+def _recover_tenant_task(
+    tenant_id: str,
+    max_operations: int = 25,
+) -> dict[str, Any]:
+    """Bounded on-demand tenant-scoped recovery sweep (no Beat schedule)."""
+    ctx = VerifiedTenantContext(
+        tenant_id=UUID(tenant_id),
+        user_id=UUID(int=0),
+        membership_id=UUID(int=0),
+    )
+    report = run_tenant_recovery_sweep(
+        _worker_session_factory,
+        settings=_settings,
+        coa_adapter=_get_worker_coa_adapter(),
+        router_adapter=_get_worker_router_adapter(),
+        tenant_ctx=ctx,
+        trigger_source="AUTO_SWEEP",
+        max_operations=max_operations,
+    )
+    return {
+        "tenant_id": str(report["tenant_id"]),
+        "supersession": report["supersession"],
+        "detection": report["detection"],
+        "execution": report["execution"],
+    }
+
+
+recover_tenant_task = celery_app.task(
+    name="workers.celery_app.recover_tenant_task",
+)(_recover_tenant_task)

@@ -368,3 +368,84 @@ class RouterPollSweepResponse(BaseModel):
     errors: int
     truncated_by_limit: bool
     results: list[RouterPollItemResult]
+
+
+# ---------------------------------------------------------------------------
+# Milestone 11.6: Bounded Automated Recovery & Manual Replay Schemas
+# ---------------------------------------------------------------------------
+class RecoveryOperationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    action_type: str
+    target_resource_type: str
+    target_resource_id: UUID
+    status: str
+    trigger_source: str
+    execution_epoch: int
+    attempts: int
+    max_attempts: int
+    next_retry_at: datetime | None = None
+    replay_generation: int
+    parent_operation_id: UUID | None = None
+    requested_by_user_id: UUID | None = None
+    approved_by_user_id: UUID | None = None
+    approved_at: datetime | None = None
+    reason: str
+    last_error: str | None = None
+    result_json: dict[str, Any]
+    request_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class RecoveryEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    recovery_operation_id: UUID | None = None
+    action_type: str
+    target_resource_type: str
+    target_resource_id: UUID
+    event_type: str
+    status_before: str | None = None
+    status_after: str | None = None
+    execution_epoch: int
+    attempt_number: int
+    replay_generation: int
+    actor_type: str
+    actor_user_id: UUID | None = None
+    error_message: str | None = None
+    details_json: dict[str, Any]
+    request_id: str | None = None
+    created_at: datetime
+
+
+class RecoverySummaryResponse(BaseModel):
+    tenant_id: UUID
+    total_operations: int
+    by_status: dict[str, int]
+    by_action_type: dict[str, int]
+    circuit_breaker_open: bool
+
+
+class RecoverySweepRequest(BaseModel):
+    max_operations: int = Field(default=25, ge=1, le=25)
+
+
+class RecoverySweepResponse(BaseModel):
+    tenant_id: UUID
+    supersession: dict[str, int]
+    detection: dict[str, Any]
+    execution: dict[str, int]
+
+
+class RecoveryApprovalRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+    execute_now: bool = True
+
+
+class RecoveryCancelRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
