@@ -45,6 +45,17 @@ from app.modules.radius.models import (
     RadReply,
     RadUserGroup,
 )
+from app.modules.subscriptions.models import (
+    AccountingAnomaly,
+    AccountingEventReceipt,
+    DisconnectAttempt,
+    PaymentRefundAllocation,
+    ProvisioningJob,
+    SchedulerTenantQueue,
+    Subscription,
+    SubscriptionAllocation,
+    SubscriptionUsageWatermark,
+)
 from app.modules.tenants.models import (
     SaasPlan,
     Tenant,
@@ -92,6 +103,15 @@ __all__ = [
     "RouterCredential",
     "RouterHealthMetric",
     "SaasPlan",
+    "AccountingAnomaly",
+    "AccountingEventReceipt",
+    "DisconnectAttempt",
+    "PaymentRefundAllocation",
+    "ProvisioningJob",
+    "SchedulerTenantQueue",
+    "Subscription",
+    "SubscriptionAllocation",
+    "SubscriptionUsageWatermark",
     "Tenant",
     "TenantDomain",
     "TenantInvitation",

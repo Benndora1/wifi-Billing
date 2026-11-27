@@ -656,6 +656,16 @@ def _settle_confirmed_provider_payment(
             )
         )
 
+    if not is_late and settlement_status in ("CONFIRMED", "OVERPAID"):
+        from app.modules.subscriptions.service import enqueue_scheduler_tenant
+
+        enqueue_scheduler_tenant(
+            session,
+            tenant_id=intent.tenant_id,
+            queue_kind="OUTBOX_PENDING",
+            due_at=now,
+        )
+
     session.add(
         AuditLog(
             tenant_id=intent.tenant_id,
