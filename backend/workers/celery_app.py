@@ -10,7 +10,7 @@ import os
 from typing import Any
 from uuid import UUID
 
-from celery import Celery  # type: ignore[import-untyped]
+from celery import Celery, signals  # type: ignore[import-untyped]
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -83,6 +83,18 @@ worker_lifecycle_manager: WorkerLifecycleManager = attach_celery_lifecycle_hooks
 )
 
 
+def _dispose_engine_on_worker_process_init(**_kwargs: Any) -> None:
+    """Dispose parent SQLAlchemy pool on prefork child init so connections are never shared."""
+    _worker_engine.dispose()
+
+
+signals.worker_process_init.connect(
+    _dispose_engine_on_worker_process_init,
+    dispatch_uid="wiflow.celery.dispose_engine_on_fork",
+    weak=False,
+)
+
+
 def _active_worker_id() -> Any:
     try:
         return worker_lifecycle_manager.worker_id
@@ -121,7 +133,11 @@ subscription_sweep_task = celery_app.task(
 )(_subscription_sweep_task)
 
 
-def _reconcile_tenant_task(tenant_id: str, batch_size: int = 200) -> dict[str, Any]:
+def _reconcile_tenant_task(
+    tenant_id: str,
+    batch_size: int = 200,
+    stale_run_timeout_seconds: int = 1800,
+) -> dict[str, Any]:
     """Run tenant-scoped read-only reconciliation via existing Celery infrastructure."""
     ctx = VerifiedTenantContext(
         tenant_id=UUID(tenant_id),
@@ -134,9 +150,11 @@ def _reconcile_tenant_task(tenant_id: str, batch_size: int = 200) -> dict[str, A
         settings=_settings,
         batch_size=batch_size,
         trigger_source="CELERY_SCHEDULED",
+        stale_run_timeout_seconds=stale_run_timeout_seconds,
     )
     return {
         "run_id": str(run.id),
+        "tenant_id": str(run.tenant_id),
         "status": run.status,
         "records_inspected": run.records_inspected,
         "findings_created": run.findings_created,

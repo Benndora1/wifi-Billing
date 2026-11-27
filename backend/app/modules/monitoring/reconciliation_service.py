@@ -1465,6 +1465,7 @@ def run_tenant_reconciliation(
     batch_size: int = 200,
     trigger_source: str = "API",
     rule_groups: tuple[str, ...] | None = None,
+    stale_run_timeout_seconds: int = 1800,
     request_id: str | None = None,
     now: datetime | None = None,
 ) -> ReconciliationRun:
@@ -1476,9 +1477,30 @@ def run_tenant_reconciliation(
         if g not in _RULE_EVALUATORS:
             raise AuthError(f"Unknown reconciliation rule group: {g}", status_code=422)
 
-    # Transaction 0: Create RUNNING run record (partial unique index prevents concurrent overlap)
+    # Transaction 0: Detect any stale orphaned RUNNING run (e.g., from a crashed worker),
+    # then create a new RUNNING run record (partial unique index prevents active overlap).
+    stale_cutoff = eff_now - timedelta(seconds=max(1, stale_run_timeout_seconds))
     try:
         with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+            stale_runs = session.scalars(
+                select(ReconciliationRun)
+                .where(
+                    ReconciliationRun.tenant_id == tenant_ctx.tenant_id,
+                    ReconciliationRun.status == "RUNNING",
+                    ReconciliationRun.started_at < stale_cutoff,
+                )
+                .with_for_update()
+            ).all()
+            for stale in stale_runs:
+                stale.status = "FAILED"
+                stale.finished_at = eff_now
+                stale.error_summary = (
+                    "Previous reconciliation run exceeded stale running threshold "
+                    "(worker crashed or terminated)."
+                )
+            if stale_runs:
+                session.flush()
+
             run = ReconciliationRun(
                 tenant_id=tenant_ctx.tenant_id,
                 status="RUNNING",

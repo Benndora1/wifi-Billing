@@ -841,3 +841,221 @@ def test_m11_4_concurrent_execution_and_partial_failure_handling(
         assert running == []
         # Confirm ReconciliationFinding table is cleanly queryable under RLS
         assert isinstance(session.scalars(select(ReconciliationFinding)).all(), list)
+
+
+def test_m11_4_celery_task_e2e_tenant_isolation_failure_and_consistency(
+    m11_4_session_factory: sessionmaker[Session],
+    m11_4_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end Celery task tests for tenant RLS isolation, pagination, failures & audit."""
+    from sqlalchemy.exc import DBAPIError
+
+    import workers.celery_app as celery_mod
+    from app.modules.audit.models import AuditLog
+
+    client = m11_4_env["client"]
+    hdr_a = m11_4_env["hdr_a"]
+    hdr_b = m11_4_env["hdr_b"]
+    tenant_a_id = m11_4_env["tenant_a_id"]
+    tenant_b_id = m11_4_env["tenant_b_id"]
+    gw_id = m11_4_env["gw_id"]
+    cust_id = m11_4_env["cust_id"]
+    snap_id = m11_4_env["snap_id"]
+    ctx_a = m11_4_env["ctx_a"]
+    assert isinstance(client, TestClient) and isinstance(hdr_a, dict) and isinstance(hdr_b, dict)
+    assert isinstance(tenant_a_id, UUID) and isinstance(tenant_b_id, UUID)
+    assert isinstance(gw_id, UUID) and isinstance(cust_id, UUID) and isinstance(snap_id, UUID)
+    assert isinstance(ctx_a, VerifiedTenantContext)
+
+    # 8. Celery task is registered and discoverable on celery_app
+    task_name = "workers.celery_app.reconcile_tenant_task"
+    assert task_name in celery_mod.celery_app.tasks
+    assert celery_mod.celery_app.tasks[task_name].name == task_name
+
+    # Bind worker session factory to test pool so connection reuse is exercised directly
+    monkeypatch.setattr(celery_mod, "_worker_session_factory", m11_4_session_factory)
+
+    # Seed 3 discrepant payments in Tenant A (to exercise multi-batch keyset pagination batch=1)
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        a_payment_ids: list[UUID] = []
+        for idx in range(3):
+            intent = _make_intent(tenant_a_id, gw_id, cust_id, snap_id, tag=f"cel-a-{idx}")
+            session.add(intent)
+            session.flush()
+            pay = Payment(
+                tenant_id=tenant_a_id,
+                payment_intent_id=intent.id,
+                gateway_account_id=gw_id,
+                customer_id=cust_id,
+                provider_code="MPESA_DARAJA",
+                provider_transaction_ref=f"ws_cel_a_{idx}_{uuid4().hex[:6]}",
+                amount=Decimal("100.00"),
+                currency_code="KES",
+                settlement_status="CONFIRMED",
+            )
+            session.add(pay)
+            session.flush()
+            a_payment_ids.append(pay.id)
+
+    # Seed 1 discrepant payment in Tenant B
+    ctx_b = VerifiedTenantContext(
+        tenant_id=tenant_b_id, user_id=UUID(int=0), membership_id=UUID(int=0)
+    )
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_b) as session:
+        gw_b = PaymentGatewayAccount(
+            tenant_id=tenant_b_id,
+            provider_code="MPESA_DARAJA",
+            environment="SANDBOX",
+            shortcode="174380",
+            shortcode_type="PAYBILL",
+            callback_base_url="https://api.example.com",
+            callback_secret_hash="b" * 64,
+            credentials_ciphertext=b"cipher_b",
+            credentials_nonce=b"123456789012",
+            key_version=1,
+            is_active=True,
+        )
+        session.add(gw_b)
+        session.flush()
+        pay_b = Payment(
+            tenant_id=tenant_b_id,
+            payment_intent_id=None,
+            gateway_account_id=gw_b.id,
+            customer_id=None,
+            provider_code="MPESA_DARAJA",
+            provider_transaction_ref=f"ws_cel_b_{uuid4().hex[:6]}",
+            amount=Decimal("250.00"),
+            currency_code="KES",
+            settlement_status="CONFIRMED",
+        )
+        session.add(pay_b)
+        session.flush()
+        b_payment_id = pay_b.id
+
+    # 1. Execute actual Celery task for Tenant A with batch_size=1 (3 batches for 3 payments)
+    res_a = celery_mod.reconcile_tenant_task.apply(args=[str(tenant_a_id), 1]).get()
+    assert res_a["status"] == "COMPLETED"
+    assert res_a["tenant_id"] == str(tenant_a_id)
+    assert res_a["findings_created"] == 3
+    run_a_id = UUID(res_a["run_id"])
+
+    # Tenant A sees ONLY its 3 findings; Tenant B still has 0 findings
+    findings_a = client.get("/api/v1/ops/reconciliation/findings", headers=hdr_a).json()
+    assert len(findings_a) == 3
+    assert {UUID(f["resource_id"]) for f in findings_a} == set(a_payment_ids)
+    assert client.get("/api/v1/ops/reconciliation/findings", headers=hdr_b).json() == []
+
+    # 2 & 5. Execute actual Celery task for Tenant B sequentially on the SAME worker/pool
+    res_b = celery_mod.reconcile_tenant_task.apply(args=[str(tenant_b_id), 1]).get()
+    assert res_b["status"] == "COMPLETED"
+    assert res_b["tenant_id"] == str(tenant_b_id)
+    assert res_b["findings_created"] == 1
+
+    # 3. Cross-tenant isolation: Tenant B sees ONLY Tenant B's finding; Tenant A cannot access it
+    findings_b = client.get("/api/v1/ops/reconciliation/findings", headers=hdr_b).json()
+    assert len(findings_b) == 1
+    assert UUID(findings_b[0]["resource_id"]) == b_payment_id
+    assert (
+        client.get(
+            f"/api/v1/ops/reconciliation/findings/{findings_b[0]['id']}", headers=hdr_a
+        ).status_code
+        == 404
+    )
+
+    # Sequential re-run for Tenant A after Tenant B: zero leak, idempotent update
+    res_a2 = celery_mod.reconcile_tenant_task.apply(args=[str(tenant_a_id), 1]).get()
+    assert res_a2["status"] == "COMPLETED"
+    assert res_a2["findings_created"] == 0
+    assert res_a2["findings_updated"] == 3
+
+    # 4. A task/transaction for Tenant A CANNOT create a finding under Tenant B (FORCE RLS)
+    with pytest.raises(DBAPIError), tenant_scoped_transaction(m11_4_session_factory, ctx_a) as sess:
+        sess.add(
+            ReconciliationFinding(
+                tenant_id=tenant_b_id,
+                dedup_key=f"CROSS_TENANT:{uuid4().hex}",
+                rule_code="PAY_CONFIRMED_MISSING_ALLOCATION",
+                classification="DETERMINISTIC",
+                severity="HIGH",
+                resource_type="payment",
+                resource_id=str(b_payment_id),
+                summary="Cross-tenant write attempt must fail under FORCE RLS",
+                evidence_json={},
+                last_run_id=run_a_id,
+            )
+        )
+        sess.flush()
+
+    # Finding review creates immutable AuditLog entry with source_records_modified=False
+    review_res = client.patch(
+        f"/api/v1/ops/reconciliation/findings/{findings_a[0]['id']}",
+        headers=hdr_a,
+        json={"resolution_status": "ACKNOWLEDGED", "resolution_notes": "Checked in Celery test"},
+    )
+    assert review_res.status_code == 200
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        audit_row = session.scalar(
+            select(AuditLog).where(
+                AuditLog.tenant_id == tenant_a_id,
+                AuditLog.action == "reconciliation.finding_reviewed",
+                AuditLog.resource_id == findings_a[0]["id"],
+            )
+        )
+        assert audit_row is not None
+        assert audit_row.metadata_json.get("source_records_modified") is False
+
+    # 6. Database failure in all rule groups produces FAILED run state (never stuck RUNNING)
+    def _db_boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("Simulated PostgreSQL failure")
+
+    for g in recon_mod.ALL_RULE_GROUPS:
+        monkeypatch.setitem(recon_mod._RULE_EVALUATORS, g, _db_boom)
+    res_fail = celery_mod.reconcile_tenant_task.apply(args=[str(tenant_a_id), 10]).get()
+    assert res_fail["status"] == "FAILED"
+    monkeypatch.undo()
+    monkeypatch.setattr(celery_mod, "_worker_session_factory", m11_4_session_factory)
+
+    # 7. Orphaned stale RUNNING run (simulated crashed worker) is detected & marked FAILED
+    stale_run_id = uuid4()
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        session.add(
+            ReconciliationRun(
+                id=stale_run_id,
+                tenant_id=tenant_a_id,
+                status="RUNNING",
+                trigger_source="CELERY_SCHEDULED",
+                batch_size=50,
+                started_at=datetime.now(UTC) - timedelta(hours=2),
+            )
+        )
+    res_recover = celery_mod.reconcile_tenant_task.apply(
+        args=[str(tenant_a_id), 50, 60]
+    ).get()
+    assert res_recover["status"] == "COMPLETED"
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_a) as session:
+        stale_row = session.scalar(
+            select(ReconciliationRun).where(ReconciliationRun.id == stale_run_id)
+        )
+        assert stale_row is not None
+        assert stale_row.status == "FAILED"
+        assert stale_row.finished_at is not None
+        assert stale_row.error_summary is not None and "stale" in stale_row.error_summary.lower()
+
+    # Celery broker submission failure leaves ZERO orphaned RUNNING runs
+    from kombu.exceptions import (  # type: ignore[import-untyped]
+        OperationalError as KombuOperationalError,
+    )
+    from redis.exceptions import RedisError
+
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_b) as session:
+        runs_before = len(session.scalars(select(ReconciliationRun)).all())
+    monkeypatch.setattr(celery_mod.celery_app.conf, "broker_url", "redis://127.0.0.1:1/0")
+    with pytest.raises((KombuOperationalError, RedisError, OSError)):
+        celery_mod.reconcile_tenant_task.apply_async(
+            args=[str(tenant_b_id)], retry=False
+        )
+    with tenant_scoped_transaction(m11_4_session_factory, ctx_b) as session:
+        runs_after = session.scalars(select(ReconciliationRun)).all()
+        assert len(runs_after) == runs_before
+        assert all(r.status != "RUNNING" for r in runs_after)
