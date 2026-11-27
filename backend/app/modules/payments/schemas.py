@@ -1,0 +1,197 @@
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class GatewayAccountCreateRequest(BaseModel):
+    provider_code: Literal["MPESA_DARAJA"] = "MPESA_DARAJA"
+    environment: Literal["SANDBOX", "PRODUCTION"] = "SANDBOX"
+    shortcode: str = Field(min_length=4, max_length=32)
+    shortcode_type: Literal["PAYBILL", "TILL"] = "PAYBILL"
+    callback_base_url: str = Field(min_length=8, max_length=500)
+    consumer_key: str = Field(min_length=4, max_length=255)
+    consumer_secret: str = Field(min_length=4, max_length=255)
+    passkey: str = Field(min_length=4, max_length=255)
+
+
+class GatewayAccountResponse(BaseModel):
+    """Redacted gateway metadata; never includes credentials or callback secret hash."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    provider_code: str
+    environment: str
+    shortcode: str
+    shortcode_type: str
+    callback_base_url: str
+    key_version: int
+    is_active: bool
+    created_at: datetime
+
+
+class GatewayAccountCreatedResponse(GatewayAccountResponse):
+    """Returned once at creation time so the operator can register the callback URL."""
+
+    callback_url: str
+
+
+class StkPushInitiateRequest(BaseModel):
+    gateway_account_id: UUID
+    customer_id: UUID | None = None
+    internet_package_id: UUID | None = None
+    expected_amount: Decimal = Field(gt=Decimal("0"))
+    currency_code: str = Field(default="KES", min_length=3, max_length=3)
+    payer_phone_e164: str = Field(min_length=9, max_length=20)
+    description: str = Field(default="WiFiFlow Package", min_length=1, max_length=120)
+
+
+class PaymentIntentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    gateway_account_id: UUID
+    customer_id: UUID | None
+    package_snapshot_id: UUID | None
+    idempotency_key: str
+    internal_reference: str
+    expected_amount: Decimal
+    currency_code: str
+    payer_phone_e164: str
+    provider_code: str
+    provider_checkout_request_id: str | None
+    provider_merchant_request_id: str | None
+    status: str
+    failure_reason: str | None
+    expires_at: datetime
+    created_at: datetime
+
+
+class CallbackAckResponse(BaseModel):
+    ResultCode: int = 0
+    ResultDesc: str = "Accepted"
+    already_processed: bool = False
+    intent_status: str | None = None
+    payment_id: UUID | None = None
+    settlement_status: str | None = None
+    verification_status: str | None = None
+
+
+class PaymentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    payment_intent_id: UUID | None
+    gateway_account_id: UUID
+    customer_id: UUID | None
+    provider_code: str
+    provider_transaction_ref: str
+    callback_receipt_number: str | None = None
+    receipt_verification_status: str = "UNVERIFIED_CALLBACK_METADATA"
+    amount: Decimal
+    currency_code: str
+    payer_phone_e164: str | None
+    settlement_status: str
+    received_at: datetime
+    created_at: datetime
+
+
+class PaymentAllocationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    payment_id: UUID
+    customer_id: UUID | None
+    allocation_type: str
+    amount: Decimal
+    currency_code: str
+    target_resource_type: str | None
+    target_resource_id: str | None
+    notes: str | None
+    created_at: datetime
+
+
+class ReceiptResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    payment_id: UUID
+    receipt_number: str
+    amount: Decimal
+    currency_code: str
+    issued_at: datetime
+    metadata_json: dict[str, Any]
+
+
+class PaymentReconciliationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    payment_intent_id: UUID | None
+    payment_id: UUID | None
+    reconciliation_type: str
+    status: str
+    discrepancy_amount: Decimal | None
+    currency_code: str
+    reason: str
+    resolved_by_user_id: UUID | None
+    resolved_at: datetime | None
+    created_at: datetime
+
+
+class ManualReconciliationRequest(BaseModel):
+    reconciliation_id: UUID | None = None
+    payment_intent_id: UUID | None = None
+    payment_id: UUID | None = None
+    status: Literal["OPEN", "RESOLVED", "DISPUTED"] = "RESOLVED"
+    discrepancy_amount: Decimal | None = None
+    currency_code: str = Field(default="KES", min_length=3, max_length=3)
+    reason: str = Field(min_length=3, max_length=1000)
+
+
+class PaymentRefundCreateRequest(BaseModel):
+    refund_type: Literal["FULL_REFUND", "PARTIAL_REFUND", "PROVIDER_REVERSAL"]
+    amount: Decimal = Field(gt=Decimal("0"))
+    reason: str = Field(min_length=3, max_length=1000)
+    provider_reference: str | None = Field(default=None, max_length=128)
+
+
+class PaymentRefundResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    payment_id: UUID
+    refund_type: str
+    amount: Decimal
+    currency_code: str
+    reason: str
+    status: str
+    provider_reference: str | None
+    approved_by_user_id: UUID | None
+    created_at: datetime
+
+
+class OutboxEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    event_type: str
+    aggregate_type: str
+    aggregate_id: str
+    payload_json: dict[str, Any]
+    status: str
+    attempts: int
+    next_attempt_at: datetime | None
+    published_at: datetime | None
+    created_at: datetime
