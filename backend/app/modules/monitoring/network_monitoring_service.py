@@ -1212,10 +1212,13 @@ def poll_tenant_routers_health(
     max_routers: int = 100,
     max_concurrency: int = 4,
     request_id: str | None = None,
+    router_ids: list[UUID] | tuple[UUID, ...] | None = None,
 ) -> dict[str, Any]:
     """Bounded tenant-scoped router health sweep reusing `run_router_health_check`.
 
     - Skips MAINTENANCE routers.
+    - When `router_ids` is supplied, restricts polling to those target routers while
+      preserving 100% of M11.5 lock, lease, epoch-fencing, timeout, and concurrency controls.
     - Fetches router IDs in bounded keyset-paginated transactions (zero network I/O in DB TX).
     - Prevents overlapping checks for the same router via per-router non-blocking lock.
     - Isolates per-router failures with sanitized errors.
@@ -1228,8 +1231,11 @@ def poll_tenant_routers_health(
     eligible: list[tuple[UUID, str]] = []
     truncated = False
     last_id: UUID | None = None
+    target_router_ids = list(dict.fromkeys(router_ids)) if router_ids is not None else None
 
-    while len(eligible) < eff_max_routers:
+    while len(eligible) < eff_max_routers and (
+        target_router_ids is None or len(target_router_ids) > 0
+    ):
         remaining = eff_max_routers - len(eligible)
         fetch_limit = min(eff_batch, remaining) + 1
         with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
@@ -1242,6 +1248,8 @@ def poll_tenant_routers_health(
                 .order_by(Router.id.asc())
                 .limit(fetch_limit)
             )
+            if target_router_ids is not None:
+                stmt = stmt.where(Router.id.in_(target_router_ids))
             if last_id is not None:
                 stmt = stmt.where(Router.id > last_id)
             rows = list(session.execute(stmt).all())
