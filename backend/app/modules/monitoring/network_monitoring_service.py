@@ -159,6 +159,34 @@ class _RouterPollLockLease:
     def is_lost(self) -> bool:
         return self._lost_event.is_set()
 
+    def verify_owned_now(self) -> bool:
+        """Synchronously verify & extend Redis lock ownership immediately before TX2 commit.
+
+        Fail-closed: returns True ONLY if Redis confirms our token still owns the lock.
+        On OWNERSHIP_LOST or TRANSIENT_ERROR, marks the lease lost and returns False so TX2
+        rolls back cleanly without persisting stale state.
+        """
+        if self._lost_event.is_set():
+            return False
+        outcome = _renew_router_poll_lock(
+            redis_url=self.redis_url,
+            tenant_id=self.tenant_id,
+            router_id=self.router_id,
+            token=self.token,
+            ttl_seconds=self.ttl_seconds,
+        )
+        if outcome == "RENEWED":
+            self._last_renewed_mono = time.monotonic()
+            return True
+        self._lost_event.set()
+        logger.warning(
+            "Pre-commit lease verification failed (%s) for tenant=%s router=%s; aborting TX2.",
+            outcome,
+            self.tenant_id,
+            self.router_id,
+        )
+        return False
+
     def start_renewal(self) -> None:
         normal_interval = max(0.2, self.ttl_seconds / 3.0)
         retry_interval = min(normal_interval, 0.2)
@@ -1262,6 +1290,7 @@ def poll_tenant_routers_health(
                 router_id=rid,
                 request_id=request_id,
                 should_abort=lambda: lease.is_lost,
+                verify_lease_before_commit=lease.verify_owned_now,
             )
             return {
                 "router_id": rid,

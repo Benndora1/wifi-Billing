@@ -1,8 +1,9 @@
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -289,10 +290,29 @@ def run_router_health_check(
     router_id: UUID,
     request_id: str | None = None,
     should_abort: Callable[[], bool] | None = None,
+    verify_lease_before_commit: Callable[[], bool] | None = None,
 ) -> tuple[Router, RouterHealthMetric]:
-    """Decrypt credentials in memory only, run read-only adapter check, and record outcome."""
-    # Step 1: Read router + decrypt active ROUTER_API credential inside RLS transaction.
+    """Decrypt credentials in memory only, run read-only adapter check, and record outcome.
+
+    Bounds DB lock/statement timeouts in TX1 and TX2, bounds network I/O to remaining
+    deadline, and verifies distributed lease ownership inside TX2 immediately before
+    commit so stale/zombie workers roll back cleanly without persisting stale state.
+    """
+    op_started = time.monotonic()
+    total_budget_seconds = max(0.5, settings.router_healthcheck_timeout_seconds)
+    db_timeout_ms = max(1000, min(int(total_budget_seconds * 1000), 5000))
+    lock_timeout_ms = min(2000, db_timeout_ms)
+
+    # Step 1: Read router + decrypt active ROUTER_API credential inside bounded RLS TX1.
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        session.execute(
+            text("SELECT set_config('lock_timeout', :lt, true)"),
+            {"lt": f"{lock_timeout_ms}ms"},
+        )
+        session.execute(
+            text("SELECT set_config('statement_timeout', :st, true)"),
+            {"st": f"{db_timeout_ms}ms"},
+        )
         router = session.scalar(select(Router).where(Router.id == router_id))
         if router is None:
             raise AuthError("Router not found.", status_code=404)
@@ -320,13 +340,14 @@ def run_router_health_check(
             aad=aad,
         )
 
+        remaining_net_timeout = max(0.1, total_budget_seconds - (time.monotonic() - op_started))
         conn_cfg = RouterConnectionConfig(
             host=router.management_host,
             port=router.management_port,
             use_tls=router.use_tls,
             username=api_cred.username,
             password=plaintext_password,
-            timeout_seconds=settings.router_healthcheck_timeout_seconds,
+            timeout_seconds=remaining_net_timeout,
             expected_identity=router.identity_name,
         )
 
@@ -337,26 +358,36 @@ def run_router_health_check(
         )
     result: RouterHealthResult = adapter.check_health(conn_cfg)
 
-    # Step 3: Persist health metric & updated router status inside a fresh RLS transaction.
+    # Step 3: Persist health metric & updated router status inside a fresh bounded RLS TX2.
     if should_abort is not None and should_abort():
         raise RouterPollLeaseLostError(
             f"Router health check aborted before persistence: lease lost for router {router_id}."
         )
     checked_at = datetime.now(UTC)
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        session.execute(
+            text("SELECT set_config('lock_timeout', :lt, true)"),
+            {"lt": f"{lock_timeout_ms}ms"},
+        )
+        session.execute(
+            text("SELECT set_config('statement_timeout', :st, true)"),
+            {"st": f"{db_timeout_ms}ms"},
+        )
         router = session.scalar(select(Router).where(Router.id == router_id).with_for_update())
         if router is None:
             raise AuthError("Router not found.", status_code=404)
 
-        router.status = result.status
-        router.last_health_check_at = checked_at
-        router.last_health_error = result.error_message
-        if result.status == "ONLINE":
-            router.last_seen_at = checked_at
-            if result.reported_version:
-                router.routeros_version = result.reported_version
-            if result.reported_identity and not router.identity_name:
-                router.identity_name = result.reported_identity
+        # Monotonic guard: never overwrite Router summary with an older check timestamp.
+        if router.last_health_check_at is None or checked_at >= router.last_health_check_at:
+            router.status = result.status
+            router.last_health_check_at = checked_at
+            router.last_health_error = result.error_message
+            if result.status == "ONLINE":
+                router.last_seen_at = checked_at
+                if result.reported_version:
+                    router.routeros_version = result.reported_version
+                if result.reported_identity and not router.identity_name:
+                    router.identity_name = result.reported_identity
 
         metric = RouterHealthMetric(
             tenant_id=tenant_ctx.tenant_id,
@@ -390,6 +421,15 @@ def run_router_health_check(
                 },
             )
         )
+        session.flush()
+
+        # Final synchronous lease-ownership fence immediately before TX2 commits:
+        # if lease was lost or Redis is unreachable during TX2, roll back completely.
+        if verify_lease_before_commit is not None and not verify_lease_before_commit():
+            raise RouterPollLeaseLostError(
+                f"Router health check aborted before TX2 commit: lease lost for router {router_id}."
+            )
+
         return router, metric
 
 

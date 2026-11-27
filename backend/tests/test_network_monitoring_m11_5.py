@@ -1235,3 +1235,137 @@ def test_m11_5_redis_outage_recovery_lease_loss_abort_and_total_deadline(
     assert res_deadline.status == "OFFLINE"
     assert res_deadline.error_message is not None
     assert "timed out" in res_deadline.error_message.lower()
+
+
+def test_m11_5_lease_loss_boundary_during_io_tx2_and_worker_b_recovery(
+    m11_5_session_factory: sessionmaker[Session],
+    m11_5_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify TX2 pre-commit lease fence across IO outage, TX2 outage, and Worker B takeover."""
+    import redis
+
+    import app.modules.monitoring.network_monitoring_service as nm_mod
+
+    client = m11_5_env["client"]
+    settings = m11_5_env["settings"]
+    hdr_a = m11_5_env["hdr_a"]
+    tenant_a_id = m11_5_env["tenant_a_id"]
+    ctx_a = m11_5_env["ctx_a"]
+    suffix = str(m11_5_env["suffix"])
+    assert isinstance(client, TestClient) and isinstance(settings, Settings)
+    assert isinstance(hdr_a, dict) and isinstance(tenant_a_id, UUID)
+    assert isinstance(ctx_a, VerifiedTenantContext)
+
+    res = client.post(
+        "/api/v1/routers",
+        headers=hdr_a,
+        json={
+            "name": "BoundaryRouter-1",
+            "vendor": "MIKROTIK",
+            "management_host": "10.80.0.1",
+            "management_port": 8729,
+            "use_tls": True,
+            "nas_identifier": f"br1-{suffix}",
+            "nas_ip_address": "10.80.0.1",
+            "coa_port": 3799,
+            "api_username": "ro",
+            "api_password": "BOUNDARY_SECRET_PASSWORD_123",
+            "radius_shared_secret": "BOUNDARY_RAD_SECRET_123",
+        },
+    )
+    assert res.status_code == 201
+    router_id = UUID(res.json()["id"])
+    lock_key = f"wiflow:router_poll_lock:{tenant_a_id}:{router_id}"
+
+    # 1. Redis outage right as Worker A enters/executes TX2 (AFTER should_abort() passed!):
+    #    verify_lease_before_commit fails closed -> TX2 rolls back completely (0 metrics saved).
+    class _OutageAtTx2Adapter(_StubRouterAdapter):
+        def check_health(self, config: RouterConnectionConfig) -> RouterHealthResult:
+            # Network I/O completes while lease is still valid; then Redis goes down before TX2!
+            monkeypatch.setattr(
+                nm_mod, "_renew_router_poll_lock", lambda **_kwargs: "TRANSIENT_ERROR"
+            )
+            return super().check_health(config)
+
+    sweep_tx2_outage = poll_tenant_routers_health(
+        m11_5_session_factory,
+        settings=settings,
+        adapter=_OutageAtTx2Adapter(),
+        tenant_ctx=ctx_a,
+        batch_size=5,
+        max_routers=5,
+        max_concurrency=1,
+    )
+    monkeypatch.undo()
+
+    assert sweep_tx2_outage["polled"] == 0
+    assert sweep_tx2_outage["skipped_lock_unavailable"] == 1
+    with tenant_scoped_transaction(m11_5_session_factory, ctx_a) as session:
+        r_row = session.scalar(select(Router).where(Router.id == router_id))
+        assert r_row is not None and r_row.status == "REGISTERED"
+        m_rows = session.scalars(
+            select(RouterHealthMetric).where(RouterHealthMetric.router_id == router_id)
+        ).all()
+        assert m_rows == []
+
+    # 2. Redis recovers and Worker B takes over lock (token_B) while Worker A is mid-IO/TX2:
+    #    Worker A's pre-commit fence sees OWNERSHIP_LOST and rolls back TX2 without overwriting
+    #    Worker B's fresh check; Worker B's lock remains intact until Worker B releases it.
+    worker_b_token = f"worker-b-{uuid4().hex}"
+    r_client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
+
+    class _TakeoverDuringIoAdapter(_StubRouterAdapter):
+        def check_health(self, config: RouterConnectionConfig) -> RouterHealthResult:
+            # Simulate Redis recovery + Worker B acquiring the lock with worker_b_token
+            r_client.set(lock_key, worker_b_token, ex=30)
+            return RouterHealthResult(
+                reachable=False,
+                status="OFFLINE",
+                latency_ms=4999,
+                error_message="Stale Worker A result that must NOT be persisted",
+            )
+
+    try:
+        sweep_takeover = poll_tenant_routers_health(
+            m11_5_session_factory,
+            settings=settings,
+            adapter=_TakeoverDuringIoAdapter(),
+            tenant_ctx=ctx_a,
+            batch_size=5,
+            max_routers=5,
+            max_concurrency=1,
+        )
+        assert sweep_takeover["polled"] == 0
+        assert sweep_takeover["skipped_lock_unavailable"] == 1
+        # Worker A MUST NOT have deleted Worker B's lock on release!
+        assert r_client.get(lock_key) == worker_b_token
+        # Worker A MUST NOT have persisted its stale OFFLINE result!
+        with tenant_scoped_transaction(m11_5_session_factory, ctx_a) as session:
+            r_row2 = session.scalar(select(Router).where(Router.id == router_id))
+            assert r_row2 is not None and r_row2.status == "REGISTERED"
+            m_rows2 = session.scalars(
+                select(RouterHealthMetric).where(RouterHealthMetric.router_id == router_id)
+            ).all()
+            assert m_rows2 == []
+
+        # Worker B releases its lock and runs a fresh poll -> persists cleanly as ONLINE
+        r_client.delete(lock_key)
+        sweep_b = poll_tenant_routers_health(
+            m11_5_session_factory,
+            settings=settings,
+            adapter=_StubRouterAdapter(),
+            tenant_ctx=ctx_a,
+            batch_size=5,
+            max_routers=5,
+            max_concurrency=1,
+        )
+        assert sweep_b["online"] == 1
+        with tenant_scoped_transaction(m11_5_session_factory, ctx_a) as session:
+            r_row3 = session.scalar(select(Router).where(Router.id == router_id))
+            assert r_row3 is not None and r_row3.status == "ONLINE"
+    finally:
+        r_client.delete(lock_key)
+        close_fn: Any = getattr(r_client, "close", None)
+        if callable(close_fn):
+            close_fn()
