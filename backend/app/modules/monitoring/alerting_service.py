@@ -244,6 +244,14 @@ def _validate_channel_config(
         if qh is not None:
             clean_cfg["quiet_hours"] = qh
 
+    if "min_escalation_level" in raw_cfg and raw_cfg["min_escalation_level"] is not None:
+        raw_esc = raw_cfg["min_escalation_level"]
+        if isinstance(raw_esc, bool) or not isinstance(raw_esc, int) or not (0 <= raw_esc <= 2):
+            raise AlertConfigurationError(
+                "min_escalation_level must be an integer between 0 and 2."
+            )
+        clean_cfg["min_escalation_level"] = raw_esc
+
     if channel_type == "WEBHOOK":
         clean_cfg["url"] = _validate_webhook_url(raw_cfg.get("url"), settings=settings)
         if not has_secret and (
@@ -769,6 +777,9 @@ def enqueue_notifications_for_incident_event_in_tx(
         if inc_sev_rank < _SEVERITY_RANK.get(ch.min_severity, 0):
             continue
         if ch.subsystems_json and incident.source_subsystem not in ch.subsystems_json:
+            continue
+        min_esc_level = int(ch.config_json.get("min_escalation_level", 0) or 0)
+        if incident.escalation_level < min_esc_level:
             continue
 
         # Serialize per-channel storm check + insert across concurrent transactions.

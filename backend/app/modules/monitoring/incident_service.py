@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -64,6 +64,12 @@ _HIGH_SEVERITIES: tuple[str, str] = ("HIGH", "CRITICAL")
 _SEVERITY_RANK: dict[str, int] = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 _ACK_SLA_MINUTES: dict[str, int] = {"CRITICAL": 15, "HIGH": 30, "MEDIUM": 120, "LOW": 480}
 _RESOLVE_SLA_HOURS: dict[str, int] = {"CRITICAL": 4, "HIGH": 8, "MEDIUM": 24, "LOW": 72}
+_NEXT_ESCALATED_SEVERITY: dict[str, str] = {
+    "LOW": "MEDIUM",
+    "MEDIUM": "HIGH",
+    "HIGH": "CRITICAL",
+    "CRITICAL": "CRITICAL",
+}
 
 # Default minimum elapsed seconds between two distinct healthy observations for hysteresis
 DEFAULT_MIN_CLEAR_INTERVAL_SECONDS: int = 30
@@ -352,6 +358,7 @@ def upsert_incident_from_signal_in_tx(
         latest_prior.occurrence_count += 1
         latest_prior.clear_observation_count = 0
         latest_prior.last_clear_observed_at = None
+        latest_prior.escalation_level = 0
         latest_prior.resolved_at = None
         latest_prior.resolved_by_user_id = None
         latest_prior.resolution_notes = None
@@ -1442,6 +1449,7 @@ def reopen_incident(
         inc.acknowledged_by_user_id = None
         inc.clear_observation_count = 0
         inc.last_clear_observed_at = None
+        inc.escalation_level = 0
         inc.ack_sla_due_at = ack_due
         inc.resolve_sla_due_at = res_due
         _append_incident_event(
@@ -1606,3 +1614,177 @@ def list_tenant_incident_events(
             .offset(eff_offset)
         )
         return list(session.scalars(stmt).all())
+
+
+# ---------------------------------------------------------------------------
+# Milestone 11.7.5.1: Durable SLA Escalation Engine (0 -> 1 -> 2)
+# ---------------------------------------------------------------------------
+_ESCALATABLE_STATUSES: tuple[str, ...] = ("OPEN", "ACKNOWLEDGED", "INVESTIGATING")
+
+
+def _evaluate_sla_escalations_in_tx(
+    session: Session,
+    *,
+    scope: str,
+    owner_key: UUID,
+    settings: Settings,
+    max_items: int = 100,
+    request_id: str | None = None,
+) -> dict[str, int]:
+    """Evaluate overdue ACK (Level 1) and Resolve (Level 2) SLAs using FOR UPDATE SKIP LOCKED.
+
+    Revalidates every candidate row against PostgreSQL `clock_timestamp()` AFTER acquiring
+    its row lock (R5) so resolved/suppressed incidents are never escalated and concurrent
+    sweeps cannot emit duplicate ESCALATED events.
+    """
+    eff_limit = max(1, min(max_items, 200))
+    db_now = _db_clock_now(session)
+    counts = {
+        "evaluated": 0,
+        "escalated_level_1": 0,
+        "escalated_level_2": 0,
+    }
+
+    due_filter = or_(
+        and_(
+            OperationalIncident.status == "OPEN",
+            OperationalIncident.escalation_level == 0,
+            OperationalIncident.ack_sla_due_at.is_not(None),
+            OperationalIncident.ack_sla_due_at <= db_now,
+        ),
+        and_(
+            OperationalIncident.status.in_(_ESCALATABLE_STATUSES),
+            OperationalIncident.escalation_level < 2,
+            OperationalIncident.resolve_sla_due_at.is_not(None),
+            OperationalIncident.resolve_sla_due_at <= db_now,
+        ),
+    )
+
+    candidates = list(
+        session.scalars(
+            select(OperationalIncident)
+            .where(
+                OperationalIncident.scope == scope,
+                OperationalIncident.owner_scope_key == owner_key,
+                OperationalIncident.status.in_(_ESCALATABLE_STATUSES),
+                OperationalIncident.escalation_level < 2,
+                due_filter,
+            )
+            .order_by(OperationalIncident.id.asc())
+            .limit(eff_limit)
+            .with_for_update(skip_locked=True)
+        ).all()
+    )
+
+    for inc in candidates:
+        counts["evaluated"] += 1
+        # Post-lock revalidation against PostgreSQL clock_timestamp() (R5).
+        post_lock_now = _db_clock_now(session)
+        if inc.status not in _ESCALATABLE_STATUSES:
+            continue
+
+        # Level 2 (Resolve SLA breached) takes precedence if already past resolve_sla_due_at.
+        if (
+            inc.escalation_level < 2
+            and inc.resolve_sla_due_at is not None
+            and inc.resolve_sla_due_at <= post_lock_now
+        ):
+            sev_before = inc.severity
+            sev_after = _NEXT_ESCALATED_SEVERITY.get(sev_before, sev_before)
+            inc.escalation_level = 2
+            inc.severity = sev_after
+            inc.updated_at = post_lock_now
+            _append_incident_event(
+                session,
+                incident=inc,
+                event_type="ESCALATED",
+                actor_type="SYSTEM_WORKER",
+                actor_user_id=None,
+                status_before=inc.status,
+                status_after=inc.status,
+                reason="Resolution SLA breached.",
+                details_json={
+                    "escalation_level": 2,
+                    "reason_code": "RESOLVE_SLA_BREACHED",
+                    "severity_before": sev_before,
+                    "severity_after": sev_after,
+                    "resolve_sla_due_at": inc.resolve_sla_due_at.isoformat(),
+                },
+                request_id=request_id,
+                settings=settings,
+            )
+            counts["escalated_level_2"] += 1
+            continue
+
+        # Level 1 (Ack SLA breached on unacknowledged OPEN incident).
+        if (
+            inc.status == "OPEN"
+            and inc.escalation_level == 0
+            and inc.ack_sla_due_at is not None
+            and inc.ack_sla_due_at <= post_lock_now
+        ):
+            inc.escalation_level = 1
+            inc.updated_at = post_lock_now
+            _append_incident_event(
+                session,
+                incident=inc,
+                event_type="ESCALATED",
+                actor_type="SYSTEM_WORKER",
+                actor_user_id=None,
+                status_before="OPEN",
+                status_after="OPEN",
+                reason="Acknowledgement SLA breached.",
+                details_json={
+                    "escalation_level": 1,
+                    "reason_code": "ACK_SLA_BREACHED",
+                    "severity": inc.severity,
+                    "ack_sla_due_at": inc.ack_sla_due_at.isoformat(),
+                },
+                request_id=request_id,
+                settings=settings,
+            )
+            counts["escalated_level_1"] += 1
+
+    session.flush()
+    return counts
+
+
+def evaluate_tenant_sla_escalations(
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Settings,
+    tenant_ctx: VerifiedTenantContext,
+    max_items: int = 100,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate due TENANT SLA escalations strictly inside `tenant_scoped_transaction`."""
+    with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        counts = _evaluate_sla_escalations_in_tx(
+            session,
+            scope="TENANT",
+            owner_key=tenant_ctx.tenant_id,
+            settings=settings,
+            max_items=max_items,
+            request_id=request_id,
+        )
+    return {"tenant_id": tenant_ctx.tenant_id, **counts}
+
+
+def evaluate_platform_sla_escalations(
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Settings,
+    worker_ctx: VerifiedPlatformWorkerContext,
+    max_items: int = 100,
+) -> dict[str, Any]:
+    """Evaluate due PLATFORM SLA escalations strictly inside `platform_worker_transaction`."""
+    with platform_worker_transaction(session_factory, worker_ctx) as session:
+        counts = _evaluate_sla_escalations_in_tx(
+            session,
+            scope="PLATFORM",
+            owner_key=UUID(int=0),
+            settings=settings,
+            max_items=max_items,
+            request_id=worker_ctx.request_id,
+        )
+    return {"scope": "PLATFORM", **counts}
