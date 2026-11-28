@@ -18,18 +18,24 @@ import {
   Wifi,
 } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 
 import {
-  clearDemoState,
   DEMO_STEPS,
-  loadDemoState,
-  saveDemoState,
+  getDemoClientSnapshot,
+  getDemoServerSnapshot,
+  resetDemoState,
+  subscribeDemoState,
+  updateDemoState,
   type DemoWorkspaceState,
 } from "@/lib/demo-store";
 
 export function GuidedDemoWorkspace() {
-  const [state, setState] = useState<DemoWorkspaceState>(() => loadDemoState());
+  const state = useSyncExternalStore(
+    subscribeDemoState,
+    getDemoClientSnapshot,
+    getDemoServerSnapshot,
+  );
   const [announcement, setAnnouncement] = useState<string | null>(null);
 
   // Step 2: New package form
@@ -47,18 +53,13 @@ export function GuidedDemoWorkspace() {
   const [portalCode, setPortalCode] = useState("");
   const [portalResult, setPortalResult] = useState<{ ok: boolean; text: string } | null>(null);
 
-  useEffect(() => {
-    saveDemoState(state);
-  }, [state]);
-
   function updateState(updater: (prev: DemoWorkspaceState) => DemoWorkspaceState, notice?: string) {
-    setState((prev) => updater(prev));
+    updateDemoState(updater);
     if (notice) setAnnouncement(notice);
   }
 
   function handleReset() {
-    const fresh = clearDemoState();
-    setState(fresh);
+    resetDemoState();
     setPortalCode("");
     setPortalResult(null);
     setAnnouncement("Demo workspace reset to initial synthetic seed state.");
@@ -772,7 +773,56 @@ export function GuidedDemoWorkspace() {
               </button>
             </div>
 
-            <div className="mt-5 overflow-x-auto">
+            {/* Mobile stacked router cards (< 640px) */}
+            <div className="mt-5 space-y-3 sm:hidden" data-testid="router-fleet-mobile">
+              {state.routers.map((r) => (
+                <article
+                  key={r.id}
+                  className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-semibold text-slate-900">{r.name}</p>
+                      <p className="text-[11px] text-slate-500">{r.site}</p>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        r.status === "ONLINE"
+                          ? "bg-emerald-100 text-emerald-800"
+                          : "bg-amber-100 text-amber-800"
+                      }`}
+                    >
+                      {r.status}
+                    </span>
+                  </div>
+                  <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-slate-200/80 pt-3">
+                    <div>
+                      <dt className="text-[11px] text-slate-500">NAS IP</dt>
+                      <dd className="font-mono font-medium text-slate-700">{r.nasIp}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-slate-500">CPU / Mem</dt>
+                      <dd className="tabular-nums font-medium text-slate-700">
+                        {r.cpuPct}% / {r.memoryPct}%
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-slate-500">Latency</dt>
+                      <dd className="tabular-nums font-medium text-slate-700">{r.latencyMs} ms</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-slate-500">Active Sessions</dt>
+                      <dd className="font-semibold tabular-nums text-slate-900">
+                        {r.activeSessions}
+                      </dd>
+                    </div>
+                  </dl>
+                </article>
+              ))}
+            </div>
+
+            {/* Desktop 6-column router table (sm+) */}
+            <div className="mt-5 hidden overflow-x-auto sm:block" data-testid="router-fleet-desktop">
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 text-slate-500">

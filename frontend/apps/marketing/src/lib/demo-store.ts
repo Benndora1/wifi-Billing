@@ -321,3 +321,60 @@ export function clearDemoState(): DemoWorkspaceState {
   }
   return fresh;
 }
+
+// ---------------------------------------------------------------------------
+// Hydration-safe per-tab external store for React `useSyncExternalStore`
+// ---------------------------------------------------------------------------
+
+const SERVER_DEMO_SNAPSHOT: DemoWorkspaceState = createInitialDemoState();
+let clientDemoSnapshot: DemoWorkspaceState | null = null;
+const demoStoreListeners = new Set<() => void>();
+
+function notifyDemoListeners(): void {
+  for (const listener of demoStoreListeners) {
+    listener();
+  }
+}
+
+export function subscribeDemoState(listener: () => void): () => void {
+  demoStoreListeners.add(listener);
+  return () => {
+    demoStoreListeners.delete(listener);
+  };
+}
+
+export function getDemoServerSnapshot(): DemoWorkspaceState {
+  return SERVER_DEMO_SNAPSHOT;
+}
+
+export function getDemoClientSnapshot(): DemoWorkspaceState {
+  if (typeof window === "undefined") {
+    return SERVER_DEMO_SNAPSHOT;
+  }
+  if (clientDemoSnapshot === null) {
+    clientDemoSnapshot = loadDemoState();
+  }
+  return clientDemoSnapshot;
+}
+
+export function updateDemoState(
+  updater: (prev: DemoWorkspaceState) => DemoWorkspaceState,
+): DemoWorkspaceState {
+  const next = updater(getDemoClientSnapshot());
+  clientDemoSnapshot = next;
+  saveDemoState(next);
+  notifyDemoListeners();
+  return next;
+}
+
+export function resetDemoState(): DemoWorkspaceState {
+  const fresh = clearDemoState();
+  clientDemoSnapshot = fresh;
+  notifyDemoListeners();
+  return fresh;
+}
+
+/** Reset cached client snapshot in unit tests so each test starts from clean sessionStorage. */
+export function resetDemoStoreForTests(): void {
+  clientDemoSnapshot = null;
+}

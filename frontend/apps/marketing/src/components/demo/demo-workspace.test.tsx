@@ -1,17 +1,60 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GuidedDemoWorkspace } from "@/components/demo/GuidedDemoWorkspace";
-import { DEMO_STORAGE_KEY } from "@/lib/demo-store";
+import {
+  createInitialDemoState,
+  DEMO_STORAGE_KEY,
+  getDemoClientSnapshot,
+  getDemoServerSnapshot,
+  resetDemoState,
+  resetDemoStoreForTests,
+  subscribeDemoState,
+  updateDemoState,
+} from "@/lib/demo-store";
 
-describe("GuidedDemoWorkspace (M12.11.4)", () => {
+describe("GuidedDemoWorkspace & hydration-safe demo store (M12.11.4 / P2)", () => {
   const fetchSpy = vi.fn();
 
   beforeEach(() => {
     window.sessionStorage.clear();
+    resetDemoStoreForTests();
     fetchSpy.mockReset();
     globalThis.fetch = fetchSpy;
+  });
+
+  it("provides a deterministic SSR server snapshot without reading sessionStorage and notifies subscribers on update/reset", () => {
+    const getItemSpy = vi.spyOn(Storage.prototype, "getItem");
+
+    const snap1 = getDemoServerSnapshot();
+    const snap2 = getDemoServerSnapshot();
+    expect(snap1).toBe(snap2);
+    expect(snap1.activeStep).toBe(0);
+    expect(getItemSpy).not.toHaveBeenCalled();
+
+    const listener = vi.fn();
+    const unsubscribe = subscribeDemoState(listener);
+
+    // Persisted sessionStorage state is restored on client snapshot
+    window.sessionStorage.setItem(
+      DEMO_STORAGE_KEY,
+      JSON.stringify({ ...createInitialDemoState(), activeStep: 4 }),
+    );
+    resetDemoStoreForTests();
+    expect(getDemoClientSnapshot().activeStep).toBe(4);
+
+    updateDemoState((prev) => ({ ...prev, activeStep: 3 }));
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(getDemoClientSnapshot().activeStep).toBe(3);
+
+    resetDemoState();
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(getDemoClientSnapshot().activeStep).toBe(0);
+    expect(window.sessionStorage.getItem(DEMO_STORAGE_KEY)).toBeNull();
+
+    unsubscribe();
+    getItemSpy.mockRestore();
   });
 
   it("renders persistent Synthetic Demo Mode banner and executes zero network calls across all 6 steps", async () => {
@@ -61,5 +104,38 @@ describe("GuidedDemoWorkspace (M12.11.4)", () => {
     // Strictly zero network requests throughout the entire demo sandbox
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(window.sessionStorage.getItem(DEMO_STORAGE_KEY)).not.toBeNull();
+  });
+
+  it("renders equivalent router fleet information in mobile cards (sm:hidden) and desktop table (sm:block) and updates both on poll", async () => {
+    const user = userEvent.setup();
+    render(<GuidedDemoWorkspace />);
+
+    await user.click(screen.getByRole("button", { name: /5\. Network Fleet/i }));
+
+    const mobileContainer = screen.getByTestId("router-fleet-mobile");
+    const desktopContainer = screen.getByTestId("router-fleet-desktop");
+
+    expect(mobileContainer).toHaveClass("sm:hidden");
+    expect(desktopContainer).toHaveClass("hidden", "sm:block");
+
+    // Verify full information parity for degraded router before poll
+    for (const container of [mobileContainer, desktopContainer]) {
+      expect(within(container).getByText("hEX-CBD-Hotspot-02")).toBeInTheDocument();
+      expect(within(container).getByText("CBD Plaza")).toBeInTheDocument();
+      expect(within(container).getByText("10.50.3.1")).toBeInTheDocument();
+      expect(within(container).getByText("DEGRADED")).toBeInTheDocument();
+      expect(within(container).getByText("87% / 79%")).toBeInTheDocument();
+      expect(within(container).getByText("148 ms")).toBeInTheDocument();
+      expect(within(container).getByText("41")).toBeInTheDocument();
+    }
+
+    // Health poll must update both mobile cards and desktop table identically
+    await user.click(screen.getByRole("button", { name: /Run Synthetic Health Poll/i }));
+
+    for (const container of [mobileContainer, desktopContainer]) {
+      expect(within(container).queryByText("DEGRADED")).not.toBeInTheDocument();
+      expect(within(container).getByText("49% / 79%")).toBeInTheDocument();
+      expect(within(container).getByText("18 ms")).toBeInTheDocument();
+    }
   });
 });
