@@ -495,3 +495,256 @@ export interface VoucherSummary {
   redeemed_network_account_id: string | null;
   created_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// Subscriptions, Provisioning Jobs, Disconnects & Anomalies (M10)
+// ---------------------------------------------------------------------------
+
+export interface Subscription {
+  id: string;
+  tenant_id: string;
+  customer_id: string;
+  network_account_id: string;
+  package_snapshot_id: string;
+  status: string;
+  validity_start_policy: string;
+  scheduled_start_at: string | null;
+  starts_at: string | null;
+  expires_at: string | null;
+  activation_deadline_at: string | null;
+  data_allowance_bytes: number | null;
+  data_used_bytes: number;
+  suspended_at: string | null;
+  expired_at: string | null;
+  revoked_at: string | null;
+  status_reason: string | null;
+  created_at: string;
+}
+
+export interface ProvisioningJob {
+  id: string;
+  tenant_id: string;
+  subscription_id: string;
+  network_session_id: string | null;
+  job_type: string;
+  status: string;
+  idempotency_key: string;
+  step_state_json: Record<string, unknown>;
+  attempts: number;
+  max_attempts: number;
+  next_retry_at: string | null;
+  last_error: string | null;
+  result_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface DisconnectAttempt {
+  id: string;
+  tenant_id: string;
+  provisioning_job_id: string | null;
+  subscription_id: string;
+  router_id: string;
+  acct_session_id: string;
+  framed_ip_address: string | null;
+  outcome: string;
+  latency_ms: number | null;
+  error_code: string | null;
+  created_at: string;
+}
+
+export interface AccountingAnomaly {
+  id: string;
+  tenant_id: string;
+  router_id: string;
+  subscription_id: string | null;
+  network_session_id: string | null;
+  anomaly_type: string;
+  resolution_status: string;
+  details_json: Record<string, unknown>;
+  resolution_notes: string | null;
+  resolved_by_user_id: string | null;
+  resolved_at: string | null;
+  created_at: string;
+}
+
+export interface AnomalyResolvePayload {
+  resolution_status: "RESOLVED" | "DISMISSED";
+  resolution_notes: string;
+}
+
+export interface RefundAllocationItem {
+  payment_allocation_id: string;
+  amount: string;
+}
+
+export interface AllocatedRefundCreatePayload {
+  refund_type: "FULL_REFUND" | "PARTIAL_REFUND" | "PROVIDER_REVERSAL";
+  reason: string;
+  provider_reference?: string | null;
+  allocations: RefundAllocationItem[];
+}
+
+export interface AllocatedRefundResult {
+  refund_id: string;
+  payment_id: string;
+  refund_type: string;
+  total_amount: string;
+  currency_code: string;
+  status: string;
+  affected_subscription_ids: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Payments, M-Pesa Gateways, Allocations, Refunds & Reconciliations (M9)
+// ---------------------------------------------------------------------------
+
+export interface GatewayAccount {
+  id: string;
+  tenant_id: string;
+  provider_code: string;
+  environment: string;
+  shortcode: string;
+  shortcode_type: string;
+  callback_base_url: string;
+  key_version: number;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface GatewayAccountCreatePayload {
+  provider_code: "MPESA_DARAJA";
+  environment: "SANDBOX" | "PRODUCTION";
+  shortcode: string;
+  shortcode_type: "PAYBILL" | "TILL";
+  callback_base_url: string;
+  consumer_key: string;
+  consumer_secret: string;
+  passkey: string;
+}
+
+export interface GatewayAccountCreated extends GatewayAccount {
+  /** One-time callback URL containing secret; treat as ephemeral and never persist to storage. */
+  callback_url: string;
+}
+
+export interface StkPushInitiatePayload {
+  gateway_account_id: string;
+  customer_id?: string | null;
+  internet_package_id?: string | null;
+  expected_amount: string;
+  currency_code: string;
+  payer_phone_e164: string;
+  description?: string;
+}
+
+export interface PaymentIntent {
+  id: string;
+  tenant_id: string;
+  gateway_account_id: string;
+  customer_id: string | null;
+  package_snapshot_id: string | null;
+  idempotency_key: string;
+  internal_reference: string;
+  expected_amount: string;
+  currency_code: string;
+  payer_phone_e164: string;
+  provider_code: string;
+  provider_checkout_request_id: string | null;
+  provider_merchant_request_id: string | null;
+  status: string;
+  failure_reason: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface PaymentRecord {
+  id: string;
+  tenant_id: string;
+  payment_intent_id: string | null;
+  gateway_account_id: string;
+  customer_id: string | null;
+  provider_code: string;
+  provider_transaction_ref: string;
+  callback_receipt_number: string | null;
+  receipt_verification_status: string;
+  amount: string;
+  currency_code: string;
+  payer_phone_e164: string | null;
+  settlement_status: string;
+  received_at: string;
+  created_at: string;
+}
+
+export interface PaymentAllocation {
+  id: string;
+  tenant_id: string;
+  payment_id: string;
+  customer_id: string | null;
+  allocation_type: string;
+  amount: string;
+  currency_code: string;
+  target_resource_type: string | null;
+  target_resource_id: string | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface PaymentReconciliation {
+  id: string;
+  tenant_id: string;
+  payment_intent_id: string | null;
+  payment_id: string | null;
+  reconciliation_type: string;
+  status: string;
+  discrepancy_amount: string | null;
+  currency_code: string;
+  reason: string;
+  resolved_by_user_id: string | null;
+  resolved_at: string | null;
+  created_at: string;
+}
+
+export interface ManualReconciliationPayload {
+  reconciliation_id?: string | null;
+  payment_intent_id?: string | null;
+  payment_id?: string | null;
+  status: "OPEN" | "RESOLVED" | "DISPUTED";
+  discrepancy_amount?: string | null;
+  currency_code: string;
+  reason: string;
+}
+
+export interface PaymentRefundCreatePayload {
+  refund_type: "FULL_REFUND" | "PARTIAL_REFUND" | "PROVIDER_REVERSAL";
+  amount: string;
+  reason: string;
+  provider_reference?: string | null;
+}
+
+export interface PaymentRefund {
+  id: string;
+  tenant_id: string;
+  payment_id: string;
+  refund_type: string;
+  amount: string;
+  currency_code: string;
+  reason: string;
+  status: string;
+  provider_reference: string | null;
+  approved_by_user_id: string | null;
+  created_at: string;
+}
+
+export interface PaymentOutboxEvent {
+  id: string;
+  tenant_id: string;
+  event_type: string;
+  aggregate_type: string;
+  aggregate_id: string;
+  payload_json: Record<string, unknown>;
+  status: string;
+  attempts: number;
+  next_attempt_at: string | null;
+  published_at: string | null;
+  created_at: string;
+}
