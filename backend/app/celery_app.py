@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from celery import Celery  # type: ignore[import-untyped]
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.db.session import get_session_factory
 from app.db.tenant_context import VerifiedPlatformWorkerContext
 from app.integrations.radius.coa import RadclientCoaAdapter
@@ -30,13 +30,30 @@ from app.modules.subscriptions.service import (
 logger = logging.getLogger(__name__)
 
 
-def create_celery_app() -> Celery:
-    settings = get_settings()
+def create_celery_app(settings: Settings | None = None) -> Celery:
+    app_settings = settings or get_settings()
     app = Celery(
         "wiflow",
-        broker=settings.redis_url,
-        backend=settings.redis_url,
+        broker=app_settings.redis_url,
+        backend=app_settings.redis_url,
     )
+
+    # Beat schedule is strictly empty by default (M12.10.2-R1).
+    # Only approved M10 outbox/subscription schedules may be opted in via explicit configuration.
+    # M11.7.5 notification/SLA/suppression tasks and M11.6 recovery remain strictly on-demand.
+    beat_schedule: dict[str, dict[str, Any]] = {}
+    if app_settings.celery_beat_enabled:
+        if app_settings.celery_schedule_m10_outbox_enabled:
+            beat_schedule["sweep-payment-outbox-every-5s"] = {
+                "task": "wiflow.sweep_payment_outbox",
+                "schedule": 5.0,
+            }
+        if app_settings.celery_schedule_m10_subscriptions_enabled:
+            beat_schedule["sweep-due-subscriptions-every-60s"] = {
+                "task": "wiflow.sweep_due_subscriptions",
+                "schedule": 60.0,
+            }
+
     app.conf.update(
         task_serializer="json",
         accept_content=["json"],
@@ -45,24 +62,7 @@ def create_celery_app() -> Celery:
         enable_utc=True,
         task_acks_late=True,
         worker_prefetch_multiplier=1,
-        beat_schedule={
-            "sweep-payment-outbox-every-5s": {
-                "task": "wiflow.sweep_payment_outbox",
-                "schedule": 5.0,
-            },
-            "sweep-due-subscriptions-every-60s": {
-                "task": "wiflow.sweep_due_subscriptions",
-                "schedule": 60.0,
-            },
-            "deliver-platform-notifications-every-30s": {
-                "task": "wiflow.deliver_platform_notifications",
-                "schedule": 30.0,
-            },
-            "sweep-platform-sla-and-suppressions-every-60s": {
-                "task": "wiflow.sweep_platform_sla_and_suppressions",
-                "schedule": 60.0,
-            },
-        },
+        beat_schedule=beat_schedule,
     )
     return app
 

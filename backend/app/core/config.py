@@ -115,6 +115,12 @@ class Settings(BaseSettings):
     # Milestone 11.7.5: Escalation & Suppression Controls
     incident_max_suppression_hours: int = 168
 
+    # Milestone 12.10.2-R1: Explicit opt-in Celery Beat schedules (empty by default;
+    # M11.7.5 notification/SLA/suppression and M11.6 recovery remain strictly on-demand).
+    celery_beat_enabled: bool = False
+    celery_schedule_m10_outbox_enabled: bool = False
+    celery_schedule_m10_subscriptions_enabled: bool = False
+
     @field_validator("recovery_max_replay_generations")
     @classmethod
     def validate_recovery_max_replay_generations(cls, value: int) -> int:

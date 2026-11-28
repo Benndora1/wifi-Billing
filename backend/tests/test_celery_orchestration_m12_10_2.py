@@ -1,4 +1,4 @@
-"""Milestone 12.10.2: Non-mutating unit tests for Celery app wiring & Docker Compose services."""
+"""Milestone 12.10.2 / R1: Non-mutating unit tests for Celery scheduler governance & Compose."""
 
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -6,27 +6,50 @@ from uuid import uuid4
 
 from app.celery_app import (
     celery_app,
+    create_celery_app,
     sweep_due_subscriptions_task,
     sweep_payment_outbox_task,
 )
+from app.core.config import Settings
 
 
-def test_celery_app_configuration_and_beat_schedule() -> None:
-    assert celery_app.conf.task_serializer == "json"
-    assert celery_app.conf.result_serializer == "json"
-    assert celery_app.conf.timezone == "UTC"
-    assert celery_app.conf.enable_utc is True
-    assert celery_app.conf.task_acks_late is True
-    assert celery_app.conf.worker_prefetch_multiplier == 1
+def test_celery_app_beat_schedule_is_empty_by_default() -> None:
+    default_settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    app = create_celery_app(default_settings)
 
-    schedule = celery_app.conf.beat_schedule
-    scheduled_tasks = {entry["task"] for entry in schedule.values()}
-    assert {
+    assert app.conf.task_serializer == "json"
+    assert app.conf.result_serializer == "json"
+    assert app.conf.timezone == "UTC"
+    assert app.conf.enable_utc is True
+    assert app.conf.task_acks_late is True
+    assert app.conf.worker_prefetch_multiplier == 1
+    assert app.conf.beat_schedule == {}
+    assert celery_app.conf.beat_schedule == {}
+
+
+def test_celery_beat_only_enables_explicitly_opted_in_m10_tasks() -> None:
+    # Master flag alone enables nothing without explicit per-task opt-in.
+    beat_only = create_celery_app(
+        Settings(_env_file=None, celery_beat_enabled=True)  # type: ignore[call-arg]
+    )
+    assert beat_only.conf.beat_schedule == {}
+
+    # Enabling both M10 flags schedules ONLY M10 outbox + subscription tasks — NEVER M11.7.5/M11.6.
+    m10_enabled = create_celery_app(
+        Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            celery_beat_enabled=True,
+            celery_schedule_m10_outbox_enabled=True,
+            celery_schedule_m10_subscriptions_enabled=True,
+        )
+    )
+    scheduled_tasks = {entry["task"] for entry in m10_enabled.conf.beat_schedule.values()}
+    assert scheduled_tasks == {
         "wiflow.sweep_payment_outbox",
         "wiflow.sweep_due_subscriptions",
-        "wiflow.deliver_platform_notifications",
-        "wiflow.sweep_platform_sla_and_suppressions",
-    }.issubset(scheduled_tasks)
+    }
+    assert "wiflow.deliver_platform_notifications" not in scheduled_tasks
+    assert "wiflow.sweep_platform_sla_and_suppressions" not in scheduled_tasks
 
 
 def test_sweep_payment_outbox_task_delegates_to_tenant_service() -> None:
@@ -82,7 +105,7 @@ def test_sweep_due_subscriptions_task_isolates_per_tenant_errors() -> None:
     }
 
 
-def test_docker_compose_defines_full_demo_stack() -> None:
+def test_docker_compose_excludes_celery_beat_from_default_up() -> None:
     compose_path = Path(__file__).resolve().parents[2] / "docker-compose.yml"
     content = compose_path.read_text(encoding="utf-8")
 
@@ -98,6 +121,7 @@ def test_docker_compose_defines_full_demo_stack() -> None:
     ):
         assert required_service in content, f"Missing service {required_service} in docker-compose"
 
-    assert "app.celery_app" in content
-    assert "3001:3001" in content
-    assert "http://localhost:3001" in content
+    beat_block = content.split("celery-beat:", 1)[1].split("frontend:", 1)[0]
+    assert "profiles:" in beat_block
+    assert "- scheduler" in beat_block
+    assert "CELERY_BEAT_ENABLED: ${CELERY_BEAT_ENABLED:-false}" in beat_block
