@@ -999,3 +999,95 @@ export interface UsageAggregate {
   total_session_seconds: number;
   session_count: number;
 }
+
+// ---------------------------------------------------------------------------
+// Reconciliation & Bounded Recovery Operations (M11.3, M11.4, M11.6)
+// ---------------------------------------------------------------------------
+
+export interface ReconciliationRunCreatePayload {
+  batch_size?: number;
+  rule_groups?: ("payments" | "refunds" | "subscriptions" | "provisioning")[] | null;
+}
+
+export interface ReconciliationFindingReviewPayload {
+  resolution_status: "OPEN" | "ACKNOWLEDGED" | "RESOLVED" | "DISMISSED";
+  resolution_notes?: string | null;
+}
+
+export interface RecoveryOperation {
+  id: string;
+  tenant_id: string;
+  action_type: string;
+  target_resource_type: string;
+  target_resource_id: string;
+  status: string;
+  trigger_source: string;
+  execution_epoch: number;
+  attempts: number;
+  max_attempts: number;
+  next_retry_at: string | null;
+  replay_generation: number;
+  parent_operation_id: string | null;
+  requested_by_user_id: string | null;
+  approved_by_user_id: string | null;
+  approved_at: string | null;
+  reason: string;
+  last_error: string | null;
+  result_json: Record<string, unknown>;
+  request_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RecoveryEvent {
+  id: string;
+  tenant_id: string;
+  recovery_operation_id: string | null;
+  action_type: string;
+  target_resource_type: string;
+  target_resource_id: string;
+  event_type: string;
+  status_before: string | null;
+  status_after: string | null;
+  execution_epoch: number;
+  attempt_number: number;
+  replay_generation: number;
+  actor_type: string;
+  actor_user_id: string | null;
+  error_message: string | null;
+  details_json: Record<string, unknown>;
+  request_id: string | null;
+  created_at: string;
+}
+
+export interface RecoverySweepResult {
+  tenant_id: string;
+  supersession: Record<string, number>;
+  detection: Record<string, unknown>;
+  execution: Record<string, number>;
+}
+
+export interface RecoveryApprovalPayload {
+  reason: string;
+  execute_now?: boolean;
+}
+
+export interface StuckJobItem {
+  resource_type: "provisioning_job" | "outbox_event";
+  resource_id: string;
+  job_type: string;
+  status: string;
+  reason: string;
+  attempts: number;
+  age_seconds: number;
+  last_error: string | null;
+  updated_at: string;
+}
+
+export interface StuckJobsReport {
+  tenant_id: string;
+  evaluated_at: string;
+  stuck_threshold_seconds: number;
+  outbox_delay_threshold_seconds: number;
+  items: StuckJobItem[];
+}
