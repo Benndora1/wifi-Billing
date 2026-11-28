@@ -23,10 +23,11 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ErrorBanner, Skeleton, StatusBadge, toneForStatus } from "@/components/ui";
 import { useAuth } from "@/context/auth-context";
+import { useFocusTrap } from "@/lib/focus-trap";
 import {
   filterNavItemsForAuth,
   sanitizeHexColor,
@@ -114,19 +115,28 @@ export function DashboardShell({ children }: { children: ReactNode }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
+  const mobileCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const closeMobileMenu = useCallback(() => setMobileMenuOpen(false), []);
+
+  useFocusTrap(mobileDrawerRef, {
+    open: mobileMenuOpen,
+    onClose: closeMobileMenu,
+    initialFocusRef: mobileCloseBtnRef,
+  });
 
   useEffect(() => {
-    if (!mobileMenuOpen && !notificationsOpen && !profileOpen) return;
+    if (!notificationsOpen && !profileOpen) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
-        setMobileMenuOpen(false);
         setNotificationsOpen(false);
         setProfileOpen(false);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobileMenuOpen, notificationsOpen, profileOpen]);
+  }, [notificationsOpen, profileOpen]);
 
   const navItems = useMemo(
     () => (auth ? filterNavItemsForAuth(auth) : []),
@@ -275,7 +285,11 @@ export function DashboardShell({ children }: { children: ReactNode }) {
             aria-hidden="true"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <div className="relative z-50 flex w-72 max-w-[85vw] flex-col bg-white shadow-xl">
+          <div
+            ref={mobileDrawerRef}
+            tabIndex={-1}
+            className="relative z-50 flex w-72 max-w-[85vw] flex-col bg-white shadow-xl"
+          >
             <div className="flex h-16 items-center justify-between border-b border-slate-200 px-4">
               <div className="flex items-center gap-2.5">
                 <div
@@ -294,6 +308,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                 </div>
               </div>
               <button
+                ref={mobileCloseBtnRef}
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
                 aria-label="Close navigation menu"

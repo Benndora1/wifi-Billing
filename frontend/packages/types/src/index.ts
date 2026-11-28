@@ -307,3 +307,191 @@ export interface RecoverySummary {
   by_action_type: Record<string, number>;
   circuit_breaker_open: boolean;
 }
+
+// ---------------------------------------------------------------------------
+// Customers, Contacts, Network Accounts, Packages & Vouchers (M5 & M8)
+// ---------------------------------------------------------------------------
+
+export interface Customer {
+  id: string;
+  tenant_id: string;
+  customer_code: string | null;
+  full_name: string;
+  primary_phone_e164: string | null;
+  email: string | null;
+  customer_type: "REGISTERED" | "GUEST" | string;
+  status: string;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface CustomerCreatePayload {
+  full_name: string;
+  customer_code?: string | null;
+  primary_phone_e164?: string | null;
+  email?: string | null;
+  customer_type?: "REGISTERED" | "GUEST";
+  notes?: string | null;
+}
+
+export interface CustomerContact {
+  id: string;
+  tenant_id: string;
+  customer_id: string;
+  contact_type: "PHONE" | "EMAIL" | "WHATSAPP" | "OTHER" | string;
+  value: string;
+  is_primary: boolean;
+  created_at: string;
+}
+
+export interface CustomerContactCreatePayload {
+  contact_type: "PHONE" | "EMAIL" | "WHATSAPP" | "OTHER";
+  value: string;
+  is_primary?: boolean;
+}
+
+export interface NetworkAccount {
+  id: string;
+  tenant_id: string;
+  customer_id: string;
+  site_id: string | null;
+  account_type: "HOTSPOT" | "PPPOE" | string;
+  username: string;
+  status: string;
+  created_at: string;
+}
+
+export interface NetworkAccountCreatePayload {
+  account_type: "HOTSPOT" | "PPPOE";
+  username: string;
+  site_id?: string | null;
+}
+
+export interface BandwidthProfile {
+  id: string;
+  tenant_id: string;
+  name: string;
+  code: string;
+  download_kbps: number;
+  upload_kbps: number;
+  burst_download_kbps: number | null;
+  burst_upload_kbps: number | null;
+  priority: number;
+  status: string;
+  created_at: string;
+}
+
+export interface BandwidthProfileCreatePayload {
+  name: string;
+  code: string;
+  download_kbps: number;
+  upload_kbps: number;
+  burst_download_kbps?: number | null;
+  burst_upload_kbps?: number | null;
+  priority?: number;
+}
+
+export interface BandwidthProfileUpdatePayload {
+  name?: string;
+  download_kbps?: number;
+  upload_kbps?: number;
+  burst_download_kbps?: number | null;
+  burst_upload_kbps?: number | null;
+  priority?: number;
+  status?: "ACTIVE" | "ARCHIVED";
+}
+
+export interface InternetPackage {
+  id: string;
+  tenant_id: string;
+  bandwidth_profile_id: string;
+  name: string;
+  code: string;
+  description: string | null;
+  package_type: "TIME_BASED" | "DATA_BASED" | "RECURRING" | "UNLIMITED" | string;
+  price: string;
+  currency_code: string;
+  validity_minutes: number | null;
+  validity_start_policy: string;
+  data_allowance_mb: number | null;
+  is_unlimited: boolean;
+  fair_usage_policy: string | null;
+  concurrent_session_limit: number;
+  renewal_policy: string;
+  version: number;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InternetPackageCreatePayload {
+  bandwidth_profile_id: string;
+  name: string;
+  code: string;
+  description?: string | null;
+  package_type: "TIME_BASED" | "DATA_BASED" | "RECURRING" | "UNLIMITED";
+  price: string;
+  currency_code?: string;
+  validity_minutes?: number | null;
+  validity_start_policy?: "PAYMENT_CONFIRMATION" | "FIRST_AUTHENTICATION" | "SCHEDULED_START";
+  data_allowance_mb?: number | null;
+  is_unlimited?: boolean;
+  fair_usage_policy?: string | null;
+  concurrent_session_limit?: number;
+  renewal_policy?: "MANUAL" | "AUTO_RENEW" | "NON_RENEWABLE";
+  status?: "DRAFT" | "ACTIVE" | "ARCHIVED";
+}
+
+export interface InternetPackageUpdatePayload {
+  bandwidth_profile_id?: string;
+  name?: string;
+  description?: string | null;
+  price?: string;
+  validity_minutes?: number | null;
+  validity_start_policy?: "PAYMENT_CONFIRMATION" | "FIRST_AUTHENTICATION" | "SCHEDULED_START";
+  data_allowance_mb?: number | null;
+  fair_usage_policy?: string | null;
+  concurrent_session_limit?: number;
+  renewal_policy?: "MANUAL" | "AUTO_RENEW" | "NON_RENEWABLE";
+  status?: "DRAFT" | "ACTIVE" | "ARCHIVED";
+}
+
+export interface VoucherBatch {
+  id: string;
+  tenant_id: string;
+  internet_package_id: string;
+  package_snapshot_id: string;
+  name: string;
+  code_prefix: string;
+  quantity: number;
+  code_length: number;
+  expires_at: string | null;
+  status: string;
+  created_at: string;
+}
+
+export interface VoucherBatchCreatePayload {
+  internet_package_id: string;
+  name: string;
+  code_prefix?: string;
+  quantity: number;
+  code_length?: number;
+  expires_at?: string | null;
+}
+
+export interface VoucherBatchCreateResponse {
+  batch: VoucherBatch;
+  /** One-time printable codes returned ONLY at creation time; never persist to browser storage. */
+  printable_codes: string[];
+}
+
+export interface VoucherSummary {
+  id: string;
+  batch_id: string;
+  code_hint: string;
+  status: string;
+  expires_at: string | null;
+  redeemed_at: string | null;
+  redeemed_network_account_id: string | null;
+  created_at: string;
+}

@@ -13,6 +13,7 @@ export {
 export { EmptyState, type EmptyStateProps } from "./empty-state";
 export { ErrorBanner, ForbiddenState, type ErrorBannerProps } from "./error-banner";
 export { KpiCard, type KpiCardProps } from "./kpi-card";
+export { Modal, type ModalProps } from "./modal";
 export { PageHeader, type PageHeaderProps } from "./page-header";
 export { PermissionGate, type PermissionGateProps } from "./permission-gate";
 export {
