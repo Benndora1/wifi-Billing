@@ -2085,9 +2085,14 @@ def suppress_scoped_tenant_incidents(
 
         incidents = list(
             session.scalars(
-                stmt.order_by(OperationalIncident.id.asc()).limit(eff_limit).with_for_update()
+                stmt.order_by(OperationalIncident.id.asc())
+                .limit(eff_limit + 1)
+                .with_for_update()
             ).all()
         )
+        truncated = len(incidents) > eff_limit
+        if truncated:
+            incidents = incidents[:eff_limit]
 
         for inc in incidents:
             if "SUPPRESSED" not in ALLOWED_LIFECYCLE_TRANSITIONS.get(inc.status, frozenset()):
@@ -2126,4 +2131,5 @@ def suppress_scoped_tenant_incidents(
         "resource_id": clean_rid,
         "suppressed_count": len(affected_ids),
         "incident_ids": affected_ids,
+        "truncated": truncated,
     }
