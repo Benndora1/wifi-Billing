@@ -4,6 +4,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     Computed,
     DateTime,
@@ -11,6 +12,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -673,4 +675,221 @@ class IncidentEvent(UUIDPrimaryKeyMixin, Base):
     request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class AlertChannel(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Dual-scope alert channel configuration with channel-bound AES-256-GCM secrets.
+
+    Protected by FORCE RLS: tenant contexts see only their own TENANT rows; platform workers
+    see only PLATFORM rows (`tenant_id IS NULL`); platform admins see both.
+    """
+
+    __tablename__ = "alert_channels"
+    __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "scope",
+            "owner_scope_key",
+            name="uq_alert_channels_id_scope_owner",
+        ),
+        UniqueConstraint(
+            "scope",
+            "owner_scope_key",
+            "name",
+            name="uq_alert_channels_owner_name",
+        ),
+        Index(
+            "ix_alert_channels_owner_enabled",
+            "scope",
+            "owner_scope_key",
+            "is_enabled",
+        ),
+        CheckConstraint("scope IN ('TENANT', 'PLATFORM')", name="ac_scope_valid"),
+        CheckConstraint(
+            "(scope = 'PLATFORM' AND tenant_id IS NULL) "
+            "OR (scope = 'TENANT' AND tenant_id IS NOT NULL)",
+            name="ac_scope_tenant_consistent",
+        ),
+        CheckConstraint(
+            "channel_type IN ('IN_APP', 'WEBHOOK', 'EMAIL', 'SMS')",
+            name="ac_channel_type_valid",
+        ),
+        CheckConstraint(
+            "min_severity IN ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL')",
+            name="ac_min_severity_valid",
+        ),
+        CheckConstraint(
+            "("
+            "secret_ciphertext IS NULL AND secret_nonce IS NULL "
+            "AND secret_key_version IS NULL AND secret_purpose IS NULL"
+            ") OR ("
+            "secret_ciphertext IS NOT NULL AND secret_nonce IS NOT NULL "
+            "AND secret_key_version IS NOT NULL AND secret_key_version >= 1 "
+            "AND secret_purpose IS NOT NULL AND length(trim(secret_purpose)) > 0"
+            ")",
+            name="ac_secret_fields_consistent",
+        ),
+    )
+
+    scope: Mapped[str] = mapped_column(String(16), nullable=False)
+    tenant_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    owner_scope_key: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        Computed(_OWNER_SCOPE_SQL, persisted=True),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    channel_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    is_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    min_severity: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="MEDIUM", server_default="MEDIUM"
+    )
+    subsystems_json: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    config_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    secret_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    secret_nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    secret_key_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    secret_purpose: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_by_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+
+class IncidentNotification(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Durable dual-scope alert notification delivery queue and audit ledger.
+
+    Uses composite FKs on `(scope, owner_scope_key)` to both `operational_incidents` and
+    `alert_channels`, per-channel idempotency on `(scope, owner_scope_key, channel_id,
+    idempotency_key)`, and shared operational NOC inbox read-state (`read_at`, `read_by_user_id`)
+    for IN_APP notifications. Protected by FORCE RLS with no DELETE policy.
+    """
+
+    __tablename__ = "incident_notifications"
+    __table_args__ = (
+        UniqueConstraint(
+            "scope",
+            "owner_scope_key",
+            "channel_id",
+            "idempotency_key",
+            name="uq_incident_notifications_owner_channel_idem",
+        ),
+        ForeignKeyConstraint(
+            ["incident_id", "scope", "owner_scope_key"],
+            [
+                "operational_incidents.id",
+                "operational_incidents.scope",
+                "operational_incidents.owner_scope_key",
+            ],
+            ondelete="RESTRICT",
+            name="fk_incident_notifications_incident_scope_owner",
+        ),
+        ForeignKeyConstraint(
+            ["channel_id", "scope", "owner_scope_key"],
+            [
+                "alert_channels.id",
+                "alert_channels.scope",
+                "alert_channels.owner_scope_key",
+            ],
+            ondelete="RESTRICT",
+            name="fk_incident_notifications_channel_scope_owner",
+        ),
+        Index(
+            "ix_incident_notifications_due",
+            "scope",
+            "owner_scope_key",
+            "status",
+            "next_attempt_at",
+        ),
+        Index(
+            "ix_incident_notifications_incident_created",
+            "scope",
+            "owner_scope_key",
+            "incident_id",
+            "created_at",
+        ),
+        Index(
+            "ix_incident_notifications_channel_created",
+            "scope",
+            "owner_scope_key",
+            "channel_id",
+            "status",
+            "created_at",
+        ),
+        Index(
+            "ix_incident_notifications_inapp_unread",
+            "scope",
+            "owner_scope_key",
+            "created_at",
+            postgresql_where=text("status = 'SENT' AND read_at IS NULL"),
+        ),
+        CheckConstraint("scope IN ('TENANT', 'PLATFORM')", name="in_scope_valid"),
+        CheckConstraint(
+            "(scope = 'PLATFORM' AND tenant_id IS NULL) "
+            "OR (scope = 'TENANT' AND tenant_id IS NOT NULL)",
+            name="in_scope_tenant_consistent",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'PROCESSING', 'SENT', "
+            "'RETRY_SCHEDULED', 'DEAD_LETTER', 'SUPPRESSED')",
+            name="in_status_valid",
+        ),
+        CheckConstraint("attempts >= 0", name="in_attempts_non_neg"),
+        CheckConstraint("max_attempts >= 1", name="in_max_attempts_pos"),
+        CheckConstraint("delivery_epoch >= 0", name="in_delivery_epoch_non_neg"),
+    )
+
+    scope: Mapped[str] = mapped_column(String(16), nullable=False)
+    tenant_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    owner_scope_key: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        Computed(_OWNER_SCOPE_SQL, persisted=True),
+        nullable=False,
+    )
+    incident_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    channel_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(220), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="PENDING", server_default="PENDING"
+    )
+    payload_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5, server_default="5"
+    )
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    lease_token: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    delivery_epoch: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    read_by_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

@@ -16,7 +16,9 @@ from app.modules.identity.models import (
     UserRole,
 )
 from app.modules.monitoring.models import (
+    AlertChannel,
     IncidentEvent,
+    IncidentNotification,
     OperationalIncident,
     ReconciliationFinding,
     ReconciliationRun,
@@ -132,7 +134,9 @@ __all__ = [
     "UserRole",
     "Voucher",
     "VoucherBatch",
+    "AlertChannel",
     "IncidentEvent",
+    "IncidentNotification",
     "OperationalIncident",
     "ReconciliationFinding",
     "ReconciliationRun",
