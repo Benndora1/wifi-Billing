@@ -16,10 +16,14 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.db.session import create_db_engine, create_session_factory
-from app.db.tenant_context import VerifiedTenantContext
+from app.db.tenant_context import VerifiedPlatformWorkerContext, VerifiedTenantContext
 from app.integrations.radius.coa import RadclientCoaAdapter, SessionControlAdapter
 from app.integrations.routers.base import RouterAdapter
 from app.integrations.routers.mikrotik.adapter import MikroTikRouterAdapter
+from app.modules.monitoring.alerting_service import (
+    deliver_platform_notifications,
+    deliver_tenant_notifications,
+)
 from app.modules.monitoring.network_monitoring_service import poll_tenant_routers_health
 from app.modules.monitoring.reconciliation_service import run_tenant_reconciliation
 from app.modules.monitoring.recovery_service import run_tenant_recovery_sweep
@@ -251,3 +255,69 @@ def _recover_tenant_task(
 recover_tenant_task = celery_app.task(
     name="workers.celery_app.recover_tenant_task",
 )(_recover_tenant_task)
+
+
+def _deliver_tenant_notifications_task(
+    tenant_id: str,
+    batch_size: int = 20,
+) -> dict[str, Any]:
+    """Bounded on-demand tenant-scoped notification delivery (no Beat schedule)."""
+    ctx = VerifiedTenantContext(
+        tenant_id=UUID(tenant_id),
+        user_id=UUID(int=0),
+        membership_id=UUID(int=0),
+    )
+    report = deliver_tenant_notifications(
+        _worker_session_factory,
+        settings=_settings,
+        tenant_ctx=ctx,
+        batch_size=max(1, min(batch_size, 100)),
+    )
+    return {
+        "tenant_id": str(report["tenant_id"]),
+        "claimed": report["claimed"],
+        "sent": report["sent"],
+        "retry_scheduled": report["retry_scheduled"],
+        "dead_lettered": report["dead_lettered"],
+        "suppressed_disabled": report["suppressed_disabled"],
+        "deferred_quiet_hours": report["deferred_quiet_hours"],
+        "lease_lost": report["lease_lost"],
+    }
+
+
+deliver_tenant_notifications_task = celery_app.task(
+    name="workers.celery_app.deliver_tenant_notifications_task",
+)(_deliver_tenant_notifications_task)
+
+
+def _deliver_platform_notifications_task(
+    batch_size: int = 20,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Bounded on-demand platform-scoped notification delivery (no Beat schedule)."""
+    wctx = VerifiedPlatformWorkerContext(
+        worker_name="wiflow-celery-worker",
+        task_name="workers.celery_app.deliver_platform_notifications_task",
+        request_id=request_id,
+    )
+    report = deliver_platform_notifications(
+        _worker_session_factory,
+        settings=_settings,
+        worker_ctx=wctx,
+        batch_size=max(1, min(batch_size, 100)),
+    )
+    return {
+        "scope": report["scope"],
+        "claimed": report["claimed"],
+        "sent": report["sent"],
+        "retry_scheduled": report["retry_scheduled"],
+        "dead_lettered": report["dead_lettered"],
+        "suppressed_disabled": report["suppressed_disabled"],
+        "deferred_quiet_hours": report["deferred_quiet_hours"],
+        "lease_lost": report["lease_lost"],
+    }
+
+
+deliver_platform_notifications_task = celery_app.task(
+    name="workers.celery_app.deliver_platform_notifications_task",
+)(_deliver_platform_notifications_task)

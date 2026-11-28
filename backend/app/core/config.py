@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     alert_notification_max_attempts: int = 5
     alert_webhook_allow_http_in_dev: bool = False
     alert_webhook_allow_unsigned_in_dev: bool = False
+    alert_delivery_lease_ttl_seconds: int = 30
+    alert_delivery_retry_base_seconds: int = 30
+    alert_delivery_retry_max_seconds: int = 900
 
     @field_validator("recovery_max_replay_generations")
     @classmethod

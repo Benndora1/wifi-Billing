@@ -17,18 +17,30 @@ Strict architectural boundaries:
 import hashlib
 import ipaddress
 import re
-from datetime import UTC, datetime
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
-from app.core.encryption import build_alert_channel_aad, decrypt_secret, encrypt_secret
-from app.db.tenant_context import VerifiedTenantContext, tenant_scoped_transaction
+from app.core.encryption import (
+    CredentialEncryptionError,
+    build_alert_channel_aad,
+    decrypt_secret,
+    encrypt_secret,
+)
+from app.db.tenant_context import (
+    VerifiedPlatformWorkerContext,
+    VerifiedTenantContext,
+    platform_worker_transaction,
+    tenant_scoped_transaction,
+)
 from app.modules.identity.service import AuthError
 from app.modules.monitoring.models import (
     AlertChannel,
@@ -152,6 +164,25 @@ def is_in_quiet_hours(config_json: dict[str, Any], *, now_utc: datetime) -> bool
     if start < end:
         return start <= hour < end
     return hour >= start or hour < end
+
+
+def _next_quiet_hours_end_utc(config_json: dict[str, Any], *, now_utc: datetime) -> datetime:
+    """Compute the next UTC timestamp when the active quiet-hours window ends."""
+    qh = config_json.get("quiet_hours") or {}
+    end_hour = int(qh.get("end_hour_utc", 0))
+    now_u = now_utc.astimezone(UTC)
+    candidate = now_u.replace(hour=end_hour, minute=0, second=0, microsecond=0)
+    if candidate <= now_u:
+        candidate = candidate + timedelta(days=1)
+    return candidate
+
+
+def _sanitize_delivery_error(raw_error: str | None, fallback: str) -> str:
+    """Strip sensitive query strings/credentials and bound persisted error length."""
+    msg = (raw_error or "").strip() or fallback
+    msg = re.sub(r"https?://[^\s]+", "[redacted-url]", msg)
+    msg = re.sub(r"(?i)(bearer|secret|token|password|apikey)\s*[:=]\s*\S+", r"\1=[redacted]", msg)
+    return msg[:500]
 
 
 def _validate_webhook_url(url: Any, *, settings: Settings) -> str:
@@ -809,5 +840,394 @@ def enqueue_notifications_for_incident_event_in_tx(
             counts["suppressed_quiet_hours"] += 1
         else:
             counts["suppressed_storm"] += 1
+
+    return counts
+
+
+# ---------------------------------------------------------------------------
+# Milestone 11.7.4.3: Durable Two-Transaction Lease-Fenced Delivery Workers
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class DeliveryOutcome:
+    """Result returned by a channel delivery adapter executed outside DB transactions."""
+
+    succeeded: bool
+    permanent_failure: bool = False
+    http_status: int | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedNotification:
+    """In-memory delivery work item claimed in TX1 and dispatched strictly outside DB TX."""
+
+    notification_id: UUID
+    scope: str
+    tenant_id: UUID | None
+    owner_scope_key: UUID
+    incident_id: UUID
+    channel_id: UUID
+    channel_type: str
+    channel_name: str
+    config_json: dict[str, Any]
+    secret_plaintext: str | None
+    event_type: str
+    payload_json: dict[str, Any]
+    attempts: int
+    max_attempts: int
+    delivery_epoch: int
+    lease_token: UUID
+
+
+NotificationDispatcher = Callable[[ClaimedNotification, Settings], DeliveryOutcome]
+
+
+def _default_notification_dispatcher(
+    claimed: ClaimedNotification,
+    settings: Settings,
+) -> DeliveryOutcome:
+    """Default dispatcher (IN_APP publish & SMS stub; WEBHOOK/EMAIL wired in M11.7.4.4)."""
+    _ = settings
+    if claimed.channel_type == "IN_APP":
+        return DeliveryOutcome(succeeded=True)
+    if claimed.channel_type == "SMS":
+        return DeliveryOutcome(
+            succeeded=False,
+            permanent_failure=True,
+            error="SMS alert adapter is not configured in this deployment.",
+        )
+    return DeliveryOutcome(
+        succeeded=False,
+        permanent_failure=True,
+        error=f"{claimed.channel_type} delivery adapter is not configured.",
+    )
+
+
+def _claim_due_notifications_in_tx(
+    session: Session,
+    *,
+    scope: str,
+    owner_key: UUID,
+    settings: Settings,
+    batch_size: int,
+    lease_ttl_seconds: int,
+) -> tuple[list[ClaimedNotification], dict[str, int]]:
+    """TX1: Atomically claim due notifications using FOR UPDATE SKIP LOCKED and lease tokens.
+
+    Re-evaluates channel enabled state, claim-time UTC quiet hours (CRITICAL bypasses),
+    latest channel config, and current channel-bound encrypted secret.
+    """
+    eff_batch = max(1, min(batch_size, 100))
+    eff_ttl = max(5, lease_ttl_seconds)
+    db_now = _db_clock_now(session)
+    claim_stats = {
+        "claimed": 0,
+        "suppressed_disabled": 0,
+        "deferred_quiet_hours": 0,
+        "dead_lettered": 0,
+    }
+
+    due_filter = or_(
+        and_(
+            IncidentNotification.status.in_(("PENDING", "RETRY_SCHEDULED")),
+            IncidentNotification.next_attempt_at <= db_now,
+        ),
+        and_(
+            IncidentNotification.status == "PROCESSING",
+            IncidentNotification.lease_expires_at.is_not(None),
+            IncidentNotification.lease_expires_at <= db_now,
+        ),
+    )
+
+    due_rows = list(
+        session.scalars(
+            select(IncidentNotification)
+            .where(
+                IncidentNotification.scope == scope,
+                IncidentNotification.owner_scope_key == owner_key,
+                due_filter,
+            )
+            .order_by(IncidentNotification.next_attempt_at.asc(), IncidentNotification.id.asc())
+            .limit(eff_batch)
+            .with_for_update(skip_locked=True)
+        ).all()
+    )
+    if not due_rows:
+        return [], claim_stats
+
+    channel_ids = list({row.channel_id for row in due_rows})
+    channels_by_id = {
+        ch.id: ch
+        for ch in session.scalars(
+            select(AlertChannel).where(
+                AlertChannel.scope == scope,
+                AlertChannel.owner_scope_key == owner_key,
+                AlertChannel.id.in_(channel_ids),
+            )
+        ).all()
+    }
+
+    claimed_items: list[ClaimedNotification] = []
+    for notif in due_rows:
+        ch = channels_by_id.get(notif.channel_id)
+        if ch is None or not ch.is_enabled:
+            notif.status = "SUPPRESSED"
+            notif.lease_token = None
+            notif.lease_expires_at = None
+            notif.last_error = "Channel disabled before delivery."
+            notif.updated_at = db_now
+            claim_stats["suppressed_disabled"] += 1
+            continue
+
+        severity = str(notif.payload_json.get("severity", ""))
+        if severity != "CRITICAL" and is_in_quiet_hours(ch.config_json, now_utc=db_now):
+            notif.status = "RETRY_SCHEDULED"
+            notif.next_attempt_at = _next_quiet_hours_end_utc(ch.config_json, now_utc=db_now)
+            notif.lease_token = None
+            notif.lease_expires_at = None
+            notif.last_error = "Deferred by channel quiet hours (UTC)."
+            notif.updated_at = db_now
+            claim_stats["deferred_quiet_hours"] += 1
+            continue
+
+        try:
+            secret_plain = decrypt_channel_secret(channel=ch, settings=settings)
+        except CredentialEncryptionError:
+            notif.status = "DEAD_LETTER"
+            notif.lease_token = None
+            notif.lease_expires_at = None
+            notif.last_error = "Channel secret decryption failed (AAD or key mismatch)."
+            notif.updated_at = db_now
+            claim_stats["dead_lettered"] += 1
+            continue
+
+        lease_token = uuid4()
+        notif.delivery_epoch += 1
+        notif.attempts += 1
+        notif.status = "PROCESSING"
+        notif.lease_token = lease_token
+        notif.lease_expires_at = db_now + timedelta(seconds=eff_ttl)
+        notif.updated_at = db_now
+
+        claimed_items.append(
+            ClaimedNotification(
+                notification_id=notif.id,
+                scope=notif.scope,
+                tenant_id=notif.tenant_id,
+                owner_scope_key=owner_key,
+                incident_id=notif.incident_id,
+                channel_id=ch.id,
+                channel_type=ch.channel_type,
+                channel_name=ch.name,
+                config_json=dict(ch.config_json),
+                secret_plaintext=secret_plain,
+                event_type=notif.event_type,
+                payload_json=dict(notif.payload_json),
+                attempts=notif.attempts,
+                max_attempts=notif.max_attempts,
+                delivery_epoch=notif.delivery_epoch,
+                lease_token=lease_token,
+            )
+        )
+        claim_stats["claimed"] += 1
+
+    session.flush()
+    return claimed_items, claim_stats
+
+
+def _finalize_notification_in_tx(
+    session: Session,
+    *,
+    claimed: ClaimedNotification,
+    outcome: DeliveryOutcome,
+    settings: Settings,
+) -> str:
+    """TX2: Fenced completion verifying lease_token, delivery_epoch, scope, owner, status & TTL.
+
+    Returns one of: `'SENT'`, `'RETRY_SCHEDULED'`, `'DEAD_LETTER'`, `'LEASE_LOST'`.
+    """
+    db_now = _db_clock_now(session)
+    values: dict[str, Any] = {
+        "lease_token": None,
+        "lease_expires_at": None,
+        "last_http_status": outcome.http_status,
+        "updated_at": db_now,
+    }
+    if outcome.succeeded:
+        target_status = "SENT"
+        values["status"] = "SENT"
+        values["sent_at"] = db_now
+        values["last_error"] = None
+    elif outcome.permanent_failure or claimed.attempts >= claimed.max_attempts:
+        target_status = "DEAD_LETTER"
+        values["status"] = "DEAD_LETTER"
+        values["last_error"] = _sanitize_delivery_error(
+            outcome.error, "Permanent delivery failure."
+        )
+    else:
+        target_status = "RETRY_SCHEDULED"
+        base_sec = max(1, settings.alert_delivery_retry_base_seconds)
+        max_sec = max(base_sec, settings.alert_delivery_retry_max_seconds)
+        backoff_sec = min(base_sec * (2 ** max(0, claimed.attempts - 1)), max_sec)
+        values["status"] = "RETRY_SCHEDULED"
+        values["next_attempt_at"] = db_now + timedelta(seconds=backoff_sec)
+        values["last_error"] = _sanitize_delivery_error(
+            outcome.error, "Transient delivery failure."
+        )
+
+    stmt = (
+        update(IncidentNotification)
+        .where(
+            IncidentNotification.id == claimed.notification_id,
+            IncidentNotification.scope == claimed.scope,
+            IncidentNotification.owner_scope_key == claimed.owner_scope_key,
+            IncidentNotification.lease_token == claimed.lease_token,
+            IncidentNotification.delivery_epoch == claimed.delivery_epoch,
+            IncidentNotification.status == "PROCESSING",
+            IncidentNotification.lease_expires_at.is_not(None),
+            IncidentNotification.lease_expires_at > text("clock_timestamp()"),
+        )
+        .values(**values)
+        .returning(IncidentNotification.id)
+    )
+    updated_id = session.execute(stmt).scalar_one_or_none()
+    if updated_id is None:
+        return "LEASE_LOST"
+    return target_status
+
+
+def _execute_dispatch_outside_tx(
+    claimed: ClaimedNotification,
+    *,
+    dispatcher: NotificationDispatcher,
+    settings: Settings,
+) -> DeliveryOutcome:
+    """Invoke delivery adapter strictly outside any DB transaction, trapping unexpected errors."""
+    try:
+        return dispatcher(claimed, settings)
+    except Exception as exc:
+        return DeliveryOutcome(
+            succeeded=False,
+            permanent_failure=False,
+            error=f"Unexpected delivery error: {type(exc).__name__}: {exc}"[:500],
+        )
+
+
+def deliver_tenant_notifications(
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Settings,
+    tenant_ctx: VerifiedTenantContext,
+    batch_size: int = 20,
+    lease_ttl_seconds: int | None = None,
+    dispatcher: NotificationDispatcher | None = None,
+) -> dict[str, Any]:
+    """Claim and deliver due TENANT notifications using TX1 -> external I/O -> TX2 fencing.
+
+    Runs TX1 and TX2 strictly inside `tenant_scoped_transaction`. Never accesses PLATFORM
+    or other tenants' notifications.
+    """
+    eff_ttl = (
+        lease_ttl_seconds
+        if lease_ttl_seconds is not None
+        else settings.alert_delivery_lease_ttl_seconds
+    )
+    eff_dispatcher = dispatcher or _default_notification_dispatcher
+
+    with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        claimed_items, stats = _claim_due_notifications_in_tx(
+            session,
+            scope="TENANT",
+            owner_key=tenant_ctx.tenant_id,
+            settings=settings,
+            batch_size=batch_size,
+            lease_ttl_seconds=eff_ttl,
+        )
+
+    counts: dict[str, Any] = {
+        "tenant_id": tenant_ctx.tenant_id,
+        "claimed": stats["claimed"],
+        "sent": 0,
+        "retry_scheduled": 0,
+        "dead_lettered": stats["dead_lettered"],
+        "suppressed_disabled": stats["suppressed_disabled"],
+        "deferred_quiet_hours": stats["deferred_quiet_hours"],
+        "lease_lost": 0,
+    }
+
+    for item in claimed_items:
+        outcome = _execute_dispatch_outside_tx(item, dispatcher=eff_dispatcher, settings=settings)
+        with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+            result = _finalize_notification_in_tx(
+                session, claimed=item, outcome=outcome, settings=settings
+            )
+        if result == "SENT":
+            counts["sent"] += 1
+        elif result == "RETRY_SCHEDULED":
+            counts["retry_scheduled"] += 1
+        elif result == "DEAD_LETTER":
+            counts["dead_lettered"] += 1
+        elif result == "LEASE_LOST":
+            counts["lease_lost"] += 1
+
+    return counts
+
+
+def deliver_platform_notifications(
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Settings,
+    worker_ctx: VerifiedPlatformWorkerContext,
+    batch_size: int = 20,
+    lease_ttl_seconds: int | None = None,
+    dispatcher: NotificationDispatcher | None = None,
+) -> dict[str, Any]:
+    """Claim and deliver due PLATFORM notifications using TX1 -> external I/O -> TX2 fencing.
+
+    Runs TX1 and TX2 strictly inside `platform_worker_transaction` (`app.platform_worker_mode`),
+    physically blocked by PostgreSQL RLS from seeing or modifying any TENANT rows.
+    """
+    eff_ttl = (
+        lease_ttl_seconds
+        if lease_ttl_seconds is not None
+        else settings.alert_delivery_lease_ttl_seconds
+    )
+    eff_dispatcher = dispatcher or _default_notification_dispatcher
+
+    with platform_worker_transaction(session_factory, worker_ctx) as session:
+        claimed_items, stats = _claim_due_notifications_in_tx(
+            session,
+            scope="PLATFORM",
+            owner_key=UUID(int=0),
+            settings=settings,
+            batch_size=batch_size,
+            lease_ttl_seconds=eff_ttl,
+        )
+
+    counts: dict[str, Any] = {
+        "scope": "PLATFORM",
+        "claimed": stats["claimed"],
+        "sent": 0,
+        "retry_scheduled": 0,
+        "dead_lettered": stats["dead_lettered"],
+        "suppressed_disabled": stats["suppressed_disabled"],
+        "deferred_quiet_hours": stats["deferred_quiet_hours"],
+        "lease_lost": 0,
+    }
+
+    for item in claimed_items:
+        outcome = _execute_dispatch_outside_tx(item, dispatcher=eff_dispatcher, settings=settings)
+        with platform_worker_transaction(session_factory, worker_ctx) as session:
+            result = _finalize_notification_in_tx(
+                session, claimed=item, outcome=outcome, settings=settings
+            )
+        if result == "SENT":
+            counts["sent"] += 1
+        elif result == "RETRY_SCHEDULED":
+            counts["retry_scheduled"] += 1
+        elif result == "DEAD_LETTER":
+            counts["dead_lettered"] += 1
+        elif result == "LEASE_LOST":
+            counts["lease_lost"] += 1
 
     return counts
