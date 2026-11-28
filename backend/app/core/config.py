@@ -95,6 +95,19 @@ class Settings(BaseSettings):
     alert_delivery_lease_ttl_seconds: int = 30
     alert_delivery_retry_base_seconds: int = 30
     alert_delivery_retry_max_seconds: int = 900
+    alert_webhook_dns_timeout_seconds: float = 2.0
+    alert_webhook_connect_timeout_seconds: float = 3.0
+    alert_webhook_read_timeout_seconds: float = 5.0
+    alert_webhook_max_response_bytes: int = 4096
+    alert_webhook_signature_tolerance_seconds: int = 300
+    alert_smtp_host: str = ""
+    alert_smtp_port: int = 587
+    alert_smtp_username: str = ""
+    alert_smtp_password: str = ""
+    alert_smtp_from_email: str = "alerts@wiflow.local"
+    alert_smtp_use_tls: bool = True
+    alert_smtp_use_ssl: bool = False
+    alert_smtp_timeout_seconds: float = 10.0
 
     @field_validator("recovery_max_replay_generations")
     @classmethod

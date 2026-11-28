@@ -872,6 +872,7 @@ class ClaimedNotification:
     config_json: dict[str, Any]
     secret_plaintext: str | None
     event_type: str
+    idempotency_key: str
     payload_json: dict[str, Any]
     attempts: int
     max_attempts: int
@@ -886,10 +887,17 @@ def _default_notification_dispatcher(
     claimed: ClaimedNotification,
     settings: Settings,
 ) -> DeliveryOutcome:
-    """Default dispatcher (IN_APP publish & SMS stub; WEBHOOK/EMAIL wired in M11.7.4.4)."""
-    _ = settings
+    """Default dispatcher wiring IN_APP, WEBHOOK (pinned + HMAC), EMAIL (SMTP), and SMS stub."""
     if claimed.channel_type == "IN_APP":
         return DeliveryOutcome(succeeded=True)
+    if claimed.channel_type == "WEBHOOK":
+        from app.modules.monitoring.alert_adapters import deliver_webhook_notification
+
+        return deliver_webhook_notification(claimed, settings)
+    if claimed.channel_type == "EMAIL":
+        from app.modules.monitoring.alert_adapters import deliver_email_notification
+
+        return deliver_email_notification(claimed, settings)
     if claimed.channel_type == "SMS":
         return DeliveryOutcome(
             succeeded=False,
@@ -1022,6 +1030,7 @@ def _claim_due_notifications_in_tx(
                 config_json=dict(ch.config_json),
                 secret_plaintext=secret_plain,
                 event_type=notif.event_type,
+                idempotency_key=notif.idempotency_key,
                 payload_json=dict(notif.payload_json),
                 attempts=notif.attempts,
                 max_attempts=notif.max_attempts,
