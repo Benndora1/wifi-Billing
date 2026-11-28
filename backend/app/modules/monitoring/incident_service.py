@@ -21,7 +21,7 @@ from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.db.tenant_context import (
     VerifiedPlatformWorkerContext,
     VerifiedTenantContext,
@@ -30,6 +30,10 @@ from app.db.tenant_context import (
 )
 from app.modules.identity.models import TenantMembership
 from app.modules.identity.service import AuthError
+from app.modules.monitoring.alerting_service import (
+    ALERTABLE_EVENT_TYPES,
+    enqueue_notifications_for_incident_event_in_tx,
+)
 from app.modules.monitoring.health_service import ComponentHealth
 from app.modules.monitoring.models import (
     IncidentEvent,
@@ -157,6 +161,7 @@ def _append_incident_event(
     reason: str | None = None,
     details_json: dict[str, Any] | None = None,
     request_id: str | None = None,
+    settings: Settings | None = None,
 ) -> IncidentEvent:
     evt = IncidentEvent(
         scope=incident.scope,
@@ -173,6 +178,14 @@ def _append_incident_event(
         created_at=_db_clock_now(session),
     )
     session.add(evt)
+    if settings is not None and event_type in ALERTABLE_EVENT_TYPES:
+        session.flush()
+        enqueue_notifications_for_incident_event_in_tx(
+            session,
+            incident=incident,
+            event=evt,
+            settings=settings,
+        )
     return evt
 
 
@@ -185,6 +198,7 @@ def _update_active_incident_in_tx(
     actor_type: str,
     actor_user_id: UUID | None,
     request_id: str | None,
+    settings: Settings | None = None,
 ) -> tuple[OperationalIncident, str]:
     prior_status = active.status
     prior_severity = active.severity
@@ -216,6 +230,7 @@ def _update_active_incident_in_tx(
             reason="Suppression window expired while signal remained active.",
             details_json={"occurrence_count": active.occurrence_count},
             request_id=request_id,
+            settings=settings,
         )
         # Advance prior_status so any subsequent event in this sweep reflects OPEN accurately.
         prior_status = "OPEN"
@@ -242,6 +257,7 @@ def _update_active_incident_in_tx(
                 "occurrence_count": active.occurrence_count,
             },
             request_id=request_id,
+            settings=settings,
         )
         session.flush()
         return active, "SEVERITY_CHANGED"
@@ -272,6 +288,7 @@ def upsert_incident_from_signal_in_tx(
     actor_type: str = "SYSTEM_WORKER",
     actor_user_id: UUID | None = None,
     request_id: str | None = None,
+    settings: Settings | None = None,
 ) -> tuple[OperationalIncident, str]:
     """Correlate one operational signal into a deduplicated incident inside the active TX.
 
@@ -308,6 +325,7 @@ def upsert_incident_from_signal_in_tx(
             actor_type=actor_type,
             actor_user_id=actor_user_id,
             request_id=request_id,
+            settings=settings,
         )
 
     # Check latest historical incident for this dedup_key (RESOLVED -> reopen; CLOSED -> new child).
@@ -355,6 +373,7 @@ def upsert_incident_from_signal_in_tx(
                 "severity": draft.severity,
             },
             request_id=request_id,
+            settings=settings,
         )
         session.flush()
         return latest_prior, "REOPENED"
@@ -401,6 +420,7 @@ def upsert_incident_from_signal_in_tx(
                     "source_subsystem": draft.source_subsystem,
                 },
                 request_id=request_id,
+                settings=settings,
             )
             session.flush()
         return inc, "CREATED"
@@ -427,6 +447,7 @@ def upsert_incident_from_signal_in_tx(
             actor_type=actor_type,
             actor_user_id=actor_user_id,
             request_id=request_id,
+            settings=settings,
         )
 
 
@@ -463,6 +484,7 @@ def _process_healthy_observations_in_tx(
     active_signal_keys: set[str],
     min_clear_interval_seconds: int = DEFAULT_MIN_CLEAR_INTERVAL_SECONDS,
     request_id: str | None = None,
+    settings: Settings | None = None,
 ) -> int:
     """Increment durable clear_observation_count and auto-resolve eligible LOW/MEDIUM incidents.
 
@@ -542,6 +564,7 @@ def _process_healthy_observations_in_tx(
                 reason=inc.resolution_notes,
                 details_json={"clear_observation_count": inc.clear_observation_count},
                 request_id=request_id,
+                settings=settings,
             )
             auto_resolved += 1
 
@@ -986,6 +1009,7 @@ def detect_tenant_incidents(
                 actor_type=eff_actor_type,
                 actor_user_id=eff_actor_uid,
                 request_id=request_id,
+                settings=settings,
             )
             if action == "CREATED":
                 counts["created"] += 1
@@ -1010,6 +1034,7 @@ def detect_tenant_incidents(
             active_signal_keys=all_active_keys,
             min_clear_interval_seconds=min_clear_interval_seconds,
             request_id=request_id,
+            settings=settings,
         )
 
     return {"tenant_id": tenant_ctx.tenant_id, **counts}
@@ -1142,6 +1167,7 @@ def detect_platform_incidents(
                 actor_type="SYSTEM_WORKER",
                 actor_user_id=None,
                 request_id=worker_ctx.request_id,
+                settings=settings,
             )
             if action == "CREATED":
                 counts["created"] += 1
@@ -1161,6 +1187,7 @@ def detect_platform_incidents(
             active_signal_keys=all_active_keys,
             min_clear_interval_seconds=min_clear_interval_seconds,
             request_id=worker_ctx.request_id,
+            settings=settings,
         )
 
     return {"scope": "PLATFORM", **counts}
@@ -1347,9 +1374,11 @@ def resolve_incident(
     reason: str,
     actor_type: str = "TENANT_USER",
     request_id: str | None = None,
+    settings: Settings | None = None,
 ) -> OperationalIncident:
     clean_reason = _require_non_empty_reason(reason, "resolve")
     eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
+    eff_settings = settings or get_settings()
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
         inc = _load_incident_for_update(
             session, tenant_id=tenant_ctx.tenant_id, incident_id=incident_id
@@ -1375,6 +1404,7 @@ def resolve_incident(
             status_after="RESOLVED",
             reason=clean_reason,
             request_id=request_id,
+            settings=eff_settings,
         )
         session.flush()
         session.refresh(inc)
@@ -1389,9 +1419,11 @@ def reopen_incident(
     reason: str,
     actor_type: str = "TENANT_USER",
     request_id: str | None = None,
+    settings: Settings | None = None,
 ) -> OperationalIncident:
     clean_reason = _require_non_empty_reason(reason, "reopen")
     eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
+    eff_settings = settings or get_settings()
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
         inc = _load_incident_for_update(
             session, tenant_id=tenant_ctx.tenant_id, incident_id=incident_id
@@ -1422,6 +1454,7 @@ def reopen_incident(
             status_after="OPEN",
             reason=clean_reason,
             request_id=request_id,
+            settings=eff_settings,
         )
         session.flush()
         session.refresh(inc)

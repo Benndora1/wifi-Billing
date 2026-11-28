@@ -86,6 +86,13 @@ class Settings(BaseSettings):
     recovery_operation_lease_ttl_seconds: int = 60
     recovery_outbox_dispatch_grace_seconds: int = 60
 
+    # Milestone 11.7.4: Alert Channels & Durable Notification Controls
+    alert_storm_window_seconds: int = 300
+    alert_storm_max_notifications_per_channel: int = 20
+    alert_notification_max_attempts: int = 5
+    alert_webhook_allow_http_in_dev: bool = False
+    alert_webhook_allow_unsigned_in_dev: bool = False
+
     @field_validator("recovery_max_replay_generations")
     @classmethod
     def validate_recovery_max_replay_generations(cls, value: int) -> int:
