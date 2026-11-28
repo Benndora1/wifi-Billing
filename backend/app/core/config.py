@@ -109,6 +109,9 @@ class Settings(BaseSettings):
     alert_smtp_use_ssl: bool = False
     alert_smtp_timeout_seconds: float = 10.0
 
+    # Milestone 11.7.5: Escalation & Suppression Controls
+    incident_max_suppression_hours: int = 168
+
     @field_validator("recovery_max_replay_generations")
     @classmethod
     def validate_recovery_max_replay_generations(cls, value: int) -> int:

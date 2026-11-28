@@ -56,6 +56,16 @@ ACTIVE_INCIDENT_STATUSES: tuple[str, ...] = (
     "INVESTIGATING",
     "SUPPRESSED",
 )
+# Explicit central incident lifecycle transition table (R1: includes SUPPRESSED -> OPEN
+# for both manual unsuppression and automatic suppression-window expiry).
+ALLOWED_LIFECYCLE_TRANSITIONS: dict[str, frozenset[str]] = {
+    "OPEN": frozenset({"ACKNOWLEDGED", "INVESTIGATING", "SUPPRESSED", "RESOLVED"}),
+    "ACKNOWLEDGED": frozenset({"INVESTIGATING", "SUPPRESSED", "RESOLVED"}),
+    "INVESTIGATING": frozenset({"SUPPRESSED", "RESOLVED"}),
+    "SUPPRESSED": frozenset({"OPEN", "RESOLVED"}),
+    "RESOLVED": frozenset({"OPEN", "CLOSED"}),
+    "CLOSED": frozenset(),
+}
 AUTO_RESOLVABLE_SUBSYSTEMS: frozenset[str] = frozenset(
     {"HEALTH", "WORKER", "QUEUE", "NETWORK", "RADIUS"}
 )
@@ -223,8 +233,12 @@ def _update_active_incident_in_tx(
         and active.suppressed_until is not None
         and active.suppressed_until <= db_now
     ):
+        ack_due, res_due = _compute_sla_deadlines(active.severity, db_now)
         active.status = "OPEN"
         active.suppressed_until = None
+        active.escalation_level = 0
+        active.ack_sla_due_at = ack_due
+        active.resolve_sla_due_at = res_due
         _append_incident_event(
             session,
             incident=active,
@@ -1337,22 +1351,29 @@ def suppress_incident(
     reason: str,
     actor_type: str = "TENANT_USER",
     request_id: str | None = None,
+    settings: Settings | None = None,
 ) -> OperationalIncident:
     clean_reason = _require_non_empty_reason(reason, "suppress")
     if suppressed_until.tzinfo is None or suppressed_until.utcoffset() is None:
         raise IncidentTransitionError("suppressed_until must be timezone-aware.")
     eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
+    eff_settings = settings or get_settings()
+    max_hours = max(1, eff_settings.incident_max_suppression_hours)
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
         inc = _load_incident_for_update(
             session, tenant_id=tenant_ctx.tenant_id, incident_id=incident_id
         )
-        if inc.status not in ("OPEN", "ACKNOWLEDGED", "INVESTIGATING"):
+        if "SUPPRESSED" not in ALLOWED_LIFECYCLE_TRANSITIONS.get(inc.status, frozenset()):
             raise IncidentTransitionError(
                 f"Cannot suppress incident in status '{inc.status}'."
             )
         db_now = _db_clock_now(session)
         if suppressed_until <= db_now:
             raise IncidentTransitionError("suppressed_until must be in the future.")
+        if suppressed_until > db_now + timedelta(hours=max_hours):
+            raise IncidentTransitionError(
+                f"suppressed_until cannot exceed the maximum suppression window of {max_hours}h."
+            )
         prior = inc.status
         inc.status = "SUPPRESSED"
         inc.suppressed_until = suppressed_until
@@ -1366,6 +1387,87 @@ def suppress_incident(
             status_after="SUPPRESSED",
             reason=clean_reason,
             details_json={"suppressed_until": suppressed_until.isoformat()},
+            request_id=request_id,
+        )
+        session.flush()
+        session.refresh(inc)
+        return inc
+
+
+def _unsuppress_incident_in_tx(
+    session: Session,
+    *,
+    incident: OperationalIncident,
+    db_now: datetime,
+    actor_type: str,
+    actor_user_id: UUID | None,
+    reason: str,
+    settings: Settings,
+    request_id: str | None = None,
+) -> OperationalIncident:
+    """Validated SUPPRESSED -> OPEN transition (manual unsuppression or automatic expiry)."""
+    if (
+        incident.status != "SUPPRESSED"
+        or "OPEN" not in ALLOWED_LIFECYCLE_TRANSITIONS.get(incident.status, frozenset())
+    ):
+        raise IncidentTransitionError(
+            f"Only SUPPRESSED incidents can be unsuppressed; status is '{incident.status}'."
+        )
+    ack_due, res_due = _compute_sla_deadlines(incident.severity, db_now)
+    incident.status = "OPEN"
+    incident.suppressed_until = None
+    incident.escalation_level = 0
+    incident.clear_observation_count = 0
+    incident.last_clear_observed_at = None
+    incident.ack_sla_due_at = ack_due
+    incident.resolve_sla_due_at = res_due
+    incident.updated_at = db_now
+    _append_incident_event(
+        session,
+        incident=incident,
+        event_type="REOPENED",
+        actor_type=actor_type,
+        actor_user_id=actor_user_id,
+        status_before="SUPPRESSED",
+        status_after="OPEN",
+        reason=reason,
+        details_json={
+            "ack_sla_due_at": ack_due.isoformat(),
+            "resolve_sla_due_at": res_due.isoformat(),
+        },
+        request_id=request_id,
+        settings=settings,
+    )
+    return incident
+
+
+def unsuppress_incident(
+    session_factory: sessionmaker[Session],
+    *,
+    tenant_ctx: VerifiedTenantContext,
+    incident_id: UUID,
+    reason: str,
+    actor_type: str = "TENANT_USER",
+    request_id: str | None = None,
+    settings: Settings | None = None,
+) -> OperationalIncident:
+    """Manually lift suppression (SUPPRESSED -> OPEN) with mandatory reason and fresh SLAs."""
+    clean_reason = _require_non_empty_reason(reason, "unsuppress")
+    eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
+    eff_settings = settings or get_settings()
+    with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        inc = _load_incident_for_update(
+            session, tenant_id=tenant_ctx.tenant_id, incident_id=incident_id
+        )
+        db_now = _db_clock_now(session)
+        _unsuppress_incident_in_tx(
+            session,
+            incident=inc,
+            db_now=db_now,
+            actor_type=eff_actor,
+            actor_user_id=actor_uid,
+            reason=clean_reason,
+            settings=eff_settings,
             request_id=request_id,
         )
         session.flush()
@@ -1780,6 +1882,107 @@ def evaluate_platform_sla_escalations(
     """Evaluate due PLATFORM SLA escalations strictly inside `platform_worker_transaction`."""
     with platform_worker_transaction(session_factory, worker_ctx) as session:
         counts = _evaluate_sla_escalations_in_tx(
+            session,
+            scope="PLATFORM",
+            owner_key=UUID(int=0),
+            settings=settings,
+            max_items=max_items,
+            request_id=worker_ctx.request_id,
+        )
+    return {"scope": "PLATFORM", **counts}
+
+
+# ---------------------------------------------------------------------------
+# Milestone 11.7.5.2: Proactive Automatic Suppression Expiry
+# ---------------------------------------------------------------------------
+def _expire_suppressed_incidents_in_tx(
+    session: Session,
+    *,
+    scope: str,
+    owner_key: UUID,
+    settings: Settings,
+    max_items: int = 100,
+    request_id: str | None = None,
+) -> dict[str, int]:
+    """Proactively reopen expired SUPPRESSED incidents using FOR UPDATE SKIP LOCKED (R1/R2/R5)."""
+    eff_limit = max(1, min(max_items, 200))
+    db_now = _db_clock_now(session)
+    counts = {"evaluated": 0, "expired_reopened": 0}
+
+    candidates = list(
+        session.scalars(
+            select(OperationalIncident)
+            .where(
+                OperationalIncident.scope == scope,
+                OperationalIncident.owner_scope_key == owner_key,
+                OperationalIncident.status == "SUPPRESSED",
+                OperationalIncident.suppressed_until.is_not(None),
+                OperationalIncident.suppressed_until <= db_now,
+            )
+            .order_by(OperationalIncident.id.asc())
+            .limit(eff_limit)
+            .with_for_update(skip_locked=True)
+        ).all()
+    )
+
+    for inc in candidates:
+        counts["evaluated"] += 1
+        # Post-lock revalidation against PostgreSQL clock_timestamp() (R5):
+        # ensures an extended suppression or resolved incident is never wrongly reopened.
+        post_lock_now = _db_clock_now(session)
+        if (
+            inc.status != "SUPPRESSED"
+            or inc.suppressed_until is None
+            or inc.suppressed_until > post_lock_now
+        ):
+            continue
+        _unsuppress_incident_in_tx(
+            session,
+            incident=inc,
+            db_now=post_lock_now,
+            actor_type="SYSTEM_WORKER",
+            actor_user_id=None,
+            reason="Suppression window expired.",
+            settings=settings,
+            request_id=request_id,
+        )
+        counts["expired_reopened"] += 1
+
+    session.flush()
+    return counts
+
+
+def expire_tenant_suppressed_incidents(
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Settings,
+    tenant_ctx: VerifiedTenantContext,
+    max_items: int = 100,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Expire overdue TENANT suppressions strictly inside `tenant_scoped_transaction`."""
+    with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        counts = _expire_suppressed_incidents_in_tx(
+            session,
+            scope="TENANT",
+            owner_key=tenant_ctx.tenant_id,
+            settings=settings,
+            max_items=max_items,
+            request_id=request_id,
+        )
+    return {"tenant_id": tenant_ctx.tenant_id, **counts}
+
+
+def expire_platform_suppressed_incidents(
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Settings,
+    worker_ctx: VerifiedPlatformWorkerContext,
+    max_items: int = 100,
+) -> dict[str, Any]:
+    """Expire overdue PLATFORM suppressions strictly inside `platform_worker_transaction`."""
+    with platform_worker_transaction(session_factory, worker_ctx) as session:
+        counts = _expire_suppressed_incidents_in_tx(
             session,
             scope="PLATFORM",
             owner_key=UUID(int=0),
