@@ -187,13 +187,14 @@ def test_sweep_due_subscriptions_task_isolates_partial_errors_and_raises_on_tota
         sweep_due_subscriptions_task(limit=10)
 
 
-def test_docker_compose_excludes_celery_beat_from_default_up() -> None:
+def test_docker_compose_enforces_migration_ordering_healthchecks_and_beat_profile() -> None:
     compose_path = Path(__file__).resolve().parents[2] / "docker-compose.yml"
     content = compose_path.read_text(encoding="utf-8")
 
     for required_service in (
         "postgres:",
         "redis:",
+        "migrate:",
         "backend:",
         "celery-worker:",
         "celery-beat:",
@@ -203,7 +204,26 @@ def test_docker_compose_excludes_celery_beat_from_default_up() -> None:
     ):
         assert required_service in content, f"Missing service {required_service} in docker-compose"
 
+    migrate_block = content.split("migrate:", 1)[1].split("backend:", 1)[0]
+    assert 'restart: "no"' in migrate_block
+    assert '["alembic", "upgrade", "head"]' in migrate_block
+    assert "condition: service_healthy" in migrate_block
+
+    backend_block = content.split("backend:", 1)[1].split("celery-worker:", 1)[0]
+    assert "migrate:" in backend_block
+    assert "condition: service_completed_successfully" in backend_block
+    assert "/api/v1/health/ready" in backend_block
+
+    worker_block = content.split("celery-worker:", 1)[1].split("celery-beat:", 1)[0]
+    assert "migrate:" in worker_block
+    assert "condition: service_completed_successfully" in worker_block
+    assert "inspect ping" in worker_block
+
     beat_block = content.split("celery-beat:", 1)[1].split("frontend:", 1)[0]
     assert "profiles:" in beat_block
     assert "- scheduler" in beat_block
+    assert "migrate:" in beat_block
+    assert "condition: service_completed_successfully" in beat_block
+    assert "celery-worker:" in beat_block
+    assert "healthcheck:" in beat_block
     assert "CELERY_BEAT_ENABLED: ${CELERY_BEAT_ENABLED:-false}" in beat_block
