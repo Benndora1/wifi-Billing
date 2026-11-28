@@ -748,3 +748,254 @@ export interface PaymentOutboxEvent {
   published_at: string | null;
   created_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// Network Sites, Routers, Diagnostics, Polling & FreeRADIUS (M6, M7, M11.5)
+// ---------------------------------------------------------------------------
+
+export interface NetworkSite {
+  id: string;
+  tenant_id: string;
+  name: string;
+  code: string;
+  location_description: string | null;
+  timezone: string | null;
+  status: "ACTIVE" | "INACTIVE" | "MAINTENANCE";
+  created_at: string;
+}
+
+export interface NetworkSiteCreatePayload {
+  name: string;
+  code: string;
+  location_description?: string | null;
+  timezone?: string | null;
+}
+
+export interface RouterCredentialMetadata {
+  id: string;
+  credential_type: string;
+  username: string | null;
+  key_version: number;
+  is_active: boolean;
+  rotated_at: string | null;
+  created_at: string;
+}
+
+export interface RouterRecord {
+  id: string;
+  tenant_id: string;
+  site_id: string | null;
+  name: string;
+  vendor: string;
+  model: string | null;
+  routeros_version: string | null;
+  management_host: string;
+  management_port: number;
+  use_tls: boolean;
+  identity_name: string | null;
+  nas_identifier: string;
+  nas_ip_address: string | null;
+  coa_port: number;
+  status: string;
+  last_seen_at: string | null;
+  last_health_check_at: string | null;
+  last_health_error: string | null;
+  created_at: string;
+  active_credentials: RouterCredentialMetadata[];
+}
+
+export interface RouterRegisterPayload {
+  name: string;
+  vendor: "MIKROTIK";
+  site_id?: string | null;
+  model?: string | null;
+  management_host: string;
+  management_port: number;
+  use_tls: boolean;
+  identity_name?: string | null;
+  nas_identifier: string;
+  nas_ip_address?: string | null;
+  coa_port: number;
+  api_username: string;
+  api_password: string;
+  radius_shared_secret: string;
+}
+
+export interface RotateCredentialPayload {
+  credential_type: "ROUTER_API" | "RADIUS_NAS_SECRET";
+  username?: string | null;
+  new_secret: string;
+}
+
+export interface RouterHealthMetric {
+  id: string;
+  router_id: string;
+  status: string;
+  latency_ms: number | null;
+  cpu_load_pct: number | null;
+  memory_used_pct: number | null;
+  uptime_seconds: number | null;
+  reported_identity: string | null;
+  reported_version: string | null;
+  error_message: string | null;
+  checked_at: string;
+}
+
+export interface RouterMetricPoint {
+  id: string;
+  status: string;
+  latency_ms: number | null;
+  cpu_load_pct: number | null;
+  memory_used_pct: number | null;
+  uptime_seconds: number | null;
+  reported_identity: string | null;
+  reported_version: string | null;
+  error_message: string | null;
+  checked_at: string;
+}
+
+export interface RouterCredentialReadiness {
+  has_api_credential: boolean;
+  api_key_version: number | null;
+  has_radius_nas_secret: boolean;
+  radius_secret_key_version: number | null;
+  has_radius_coa_secret: boolean;
+  coa_secret_key_version: number | null;
+  nas_synchronized: boolean;
+  nas_sync_issue: string | null;
+}
+
+export interface RouterDiagnostics {
+  tenant_id: string;
+  evaluated_at: string;
+  router_id: string;
+  name: string;
+  vendor: string;
+  model: string | null;
+  routeros_version: string | null;
+  site_id: string | null;
+  site_name: string | null;
+  nas_identifier: string;
+  nas_ip_address: string | null;
+  status: string;
+  health_check_stale: boolean;
+  last_seen_at: string | null;
+  last_health_check_at: string | null;
+  last_health_error: string | null;
+  consecutive_failures: number;
+  cpu_pressure: boolean;
+  memory_pressure: boolean;
+  latency_pressure: boolean;
+  avg_latency_ms: number | null;
+  max_latency_ms: number | null;
+  reboot_detected: boolean;
+  reboot_detected_at: string | null;
+  previous_uptime_seconds: number | null;
+  current_uptime_seconds: number | null;
+  active_sessions: number;
+  suspected_stale_sessions: number;
+  suspected_stale_session_threshold_seconds: number;
+  open_accounting_anomalies: number;
+  accounting_receipts_in_window: number;
+  coa_summary: CoaWindowSummary;
+  credential_readiness: RouterCredentialReadiness;
+  recent_metrics: RouterMetricPoint[];
+}
+
+export interface RadiusOperationalSummary {
+  tenant_id: string;
+  evaluated_at: string;
+  window_hours: number;
+  total_non_maintenance_routers: number;
+  nas_synchronized_routers: number;
+  nas_unsynchronized_router_ids: string[];
+  active_sessions: number;
+  suspected_stale_sessions: number;
+  suspected_stale_session_threshold_seconds: number;
+  accounting_receipts_in_window: number;
+  accounting_receipts_by_tier: Record<string, number>;
+  last_accounting_event_at: string | null;
+  open_accounting_anomalies: number;
+  open_anomalies_by_type: Record<string, number>;
+  coa_summary: CoaWindowSummary;
+}
+
+export interface RouterPollRequestPayload {
+  batch_size: number;
+  max_routers: number;
+  max_concurrency: number;
+}
+
+export interface RouterPollItemResult {
+  router_id: string;
+  router_name: string;
+  outcome:
+    | "ONLINE"
+    | "DEGRADED"
+    | "OFFLINE"
+    | "SKIPPED_IN_PROGRESS"
+    | "SKIPPED_LOCK_UNAVAILABLE"
+    | "ERROR";
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface RouterPollSweepResult {
+  tenant_id: string;
+  started_at: string;
+  finished_at: string;
+  batch_size: number;
+  max_routers: number;
+  max_concurrency: number;
+  total_eligible: number;
+  polled: number;
+  online: number;
+  degraded: number;
+  offline: number;
+  skipped_in_progress: number;
+  skipped_lock_unavailable: number;
+  errors: number;
+  truncated_by_limit: boolean;
+  results: RouterPollItemResult[];
+}
+
+export interface RadiusNasSyncResult {
+  nas_id: number;
+  router_id: string;
+  tenant_id: string;
+  nasname: string;
+  shortname: string;
+  description: string | null;
+}
+
+export interface NetworkSession {
+  id: string;
+  tenant_id: string;
+  router_id: string;
+  network_account_id: string | null;
+  acct_unique_id: string;
+  acct_session_id: string;
+  username: string;
+  nas_ip_address: string;
+  framed_ip_address: string | null;
+  mac_address: string | null;
+  status: string;
+  started_at: string | null;
+  last_interim_at: string | null;
+  stopped_at: string | null;
+  session_duration_seconds: number;
+  input_octets: number;
+  output_octets: number;
+  termination_cause: string | null;
+}
+
+export interface UsageAggregate {
+  id: string;
+  tenant_id: string;
+  network_account_id: string;
+  period_date: string;
+  total_input_octets: number;
+  total_output_octets: number;
+  total_session_seconds: number;
+  session_count: number;
+}
