@@ -61,12 +61,6 @@ _SEVERITY_RANK: dict[str, int] = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 
 _ACK_SLA_MINUTES: dict[str, int] = {"CRITICAL": 15, "HIGH": 30, "MEDIUM": 120, "LOW": 480}
 _RESOLVE_SLA_HOURS: dict[str, int] = {"CRITICAL": 4, "HIGH": 8, "MEDIUM": 24, "LOW": 72}
 
-# Router resource-pressure thresholds (evaluated on existing RouterHealthMetric rows only)
-ROUTER_CPU_WARN_PCT: int = 80
-ROUTER_CPU_HIGH_PCT: int = 90
-ROUTER_MEMORY_WARN_PCT: int = 80
-ROUTER_MEMORY_HIGH_PCT: int = 90
-
 # Default minimum elapsed seconds between two distinct healthy observations for hysteresis
 DEFAULT_MIN_CLEAR_INTERVAL_SECONDS: int = 30
 
@@ -120,6 +114,19 @@ def _acquire_dedup_advisory_lock(
     ).digest()
     lock_key = int.from_bytes(digest, byteorder="big", signed=True)
     session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock_key})
+
+
+def _is_active_dedup_unique_violation(exc: IntegrityError) -> bool:
+    """Return True strictly for PostgreSQL 23505 on uq_incidents_active_dedup."""
+    orig = exc.orig
+    if orig is None:
+        return False
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if sqlstate != "23505":
+        return False
+    diag = getattr(orig, "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None) if diag is not None else None
+    return constraint_name == "uq_incidents_active_dedup"
 
 
 def _resolve_actor(
@@ -397,7 +404,9 @@ def upsert_incident_from_signal_in_tx(
             )
             session.flush()
         return inc, "CREATED"
-    except IntegrityError:
+    except IntegrityError as exc:
+        if not _is_active_dedup_unique_violation(exc):
+            raise
         winner = session.scalar(
             select(OperationalIncident)
             .where(
@@ -602,6 +611,8 @@ def detect_tenant_incidents(
                 if nas.router_id is not None
             }
 
+        metric_fresh_cutoff = db_now - timedelta(seconds=settings.router_health_stale_seconds)
+
         for router in routers:
             recent_metrics = list(
                 session.scalars(
@@ -614,9 +625,14 @@ def detect_tenant_incidents(
                     .limit(3)
                 ).all()
             )
+            latest_is_fresh = bool(
+                recent_metrics and recent_metrics[0].checked_at >= metric_fresh_cutoff
+            )
             consec_offline = 0
             consec_degraded_or_offline = 0
             for m in recent_metrics:
+                if m.checked_at < metric_fresh_cutoff:
+                    break
                 if m.status == "OFFLINE":
                     consec_offline += 1
                     consec_degraded_or_offline += 1
@@ -672,57 +688,42 @@ def detect_tenant_incidents(
                         },
                     )
                 )
-            elif recent_metrics and recent_metrics[0].status == "ONLINE":
-                # Only an explicit ONLINE metric counts as a positive healthy observation.
+            elif latest_is_fresh and recent_metrics[0].status == "ONLINE":
+                # Only a fresh, explicit ONLINE metric counts as a positive healthy observation.
                 positive_healthy_keys.add(conn_key)
 
-            # 1b. NETWORK: Router CPU / memory resource pressure (existing RouterHealthMetric rows)
-            consec_res_high = 0
-            consec_res_warn = 0
+            # 1b. NETWORK: Router CPU / memory resource pressure (evaluated independently against
+            #     accepted M11.5 Settings warning thresholds on existing RouterHealthMetric rows).
+            consec_cpu_warn = 0
             for m in recent_metrics:
-                cpu = m.cpu_load_pct
-                mem = m.memory_used_pct
-                if (cpu is not None and cpu >= ROUTER_CPU_HIGH_PCT) or (
-                    mem is not None and mem >= ROUTER_MEMORY_HIGH_PCT
+                if (
+                    m.checked_at >= metric_fresh_cutoff
+                    and m.cpu_load_pct is not None
+                    and m.cpu_load_pct >= settings.router_cpu_warning_pct
                 ):
-                    consec_res_high += 1
-                    consec_res_warn += 1
-                elif (cpu is not None and cpu >= ROUTER_CPU_WARN_PCT) or (
-                    mem is not None and mem >= ROUTER_MEMORY_WARN_PCT
+                    consec_cpu_warn += 1
+                else:
+                    break
+
+            consec_mem_warn = 0
+            for m in recent_metrics:
+                if (
+                    m.checked_at >= metric_fresh_cutoff
+                    and m.memory_used_pct is not None
+                    and m.memory_used_pct >= settings.router_memory_warning_pct
                 ):
-                    consec_res_warn += 1
+                    consec_mem_warn += 1
                 else:
                     break
 
             res_key = f"router:{router.id}:resource_pressure"
-            if consec_res_high >= 2:
+            if consec_cpu_warn >= 2 or consec_mem_warn >= 2:
                 latest_m = recent_metrics[0]
-                drafts.append(
-                    SignalDraft(
-                        scope="TENANT",
-                        tenant_id=tenant_ctx.tenant_id,
-                        dedup_key=res_key,
-                        source_subsystem="NETWORK",
-                        category="router_resource_pressure",
-                        resource_type="router",
-                        resource_id=str(router.id),
-                        severity="HIGH",
-                        title=f"Router '{router.name}' under severe resource pressure",
-                        summary=(
-                            f"Router exceeded {ROUTER_CPU_HIGH_PCT}% CPU or "
-                            f"{ROUTER_MEMORY_HIGH_PCT}% memory for {consec_res_high} "
-                            f"consecutive checks."
-                        ),
-                        evidence_json={
-                            "router_id": str(router.id),
-                            "cpu_load_pct": latest_m.cpu_load_pct,
-                            "memory_used_pct": latest_m.memory_used_pct,
-                            "consecutive_high": consec_res_high,
-                        },
-                    )
-                )
-            elif consec_res_warn >= 2:
-                latest_m = recent_metrics[0]
+                breached = []
+                if consec_cpu_warn >= 2:
+                    breached.append(f"CPU >= {settings.router_cpu_warning_pct}%")
+                if consec_mem_warn >= 2:
+                    breached.append(f"memory >= {settings.router_memory_warning_pct}%")
                 drafts.append(
                     SignalDraft(
                         scope="TENANT",
@@ -735,32 +736,29 @@ def detect_tenant_incidents(
                         severity="MEDIUM",
                         title=f"Router '{router.name}' under elevated resource pressure",
                         summary=(
-                            f"Router exceeded {ROUTER_CPU_WARN_PCT}% CPU or "
-                            f"{ROUTER_MEMORY_WARN_PCT}% memory for {consec_res_warn} "
-                            f"consecutive checks."
+                            f"Router exceeded threshold ({', '.join(breached)}) across "
+                            f"2+ consecutive fresh health checks."
                         ),
                         evidence_json={
                             "router_id": str(router.id),
                             "cpu_load_pct": latest_m.cpu_load_pct,
                             "memory_used_pct": latest_m.memory_used_pct,
-                            "consecutive_warn": consec_res_warn,
+                            "cpu_warning_pct": settings.router_cpu_warning_pct,
+                            "memory_warning_pct": settings.router_memory_warning_pct,
+                            "consecutive_cpu_warn": consec_cpu_warn,
+                            "consecutive_memory_warn": consec_mem_warn,
                         },
                     )
                 )
-            elif recent_metrics:
+            elif latest_is_fresh:
+                # Require complete, fresh CPU and memory telemetry before counting as healthy.
                 latest_m = recent_metrics[0]
-                has_telemetry = (
-                    latest_m.cpu_load_pct is not None or latest_m.memory_used_pct is not None
-                )
-                cpu_ok = (
-                    latest_m.cpu_load_pct is None
-                    or latest_m.cpu_load_pct < ROUTER_CPU_WARN_PCT
-                )
-                mem_ok = (
-                    latest_m.memory_used_pct is None
-                    or latest_m.memory_used_pct < ROUTER_MEMORY_WARN_PCT
-                )
-                if has_telemetry and cpu_ok and mem_ok:
+                if (
+                    latest_m.cpu_load_pct is not None
+                    and latest_m.memory_used_pct is not None
+                    and latest_m.cpu_load_pct < settings.router_cpu_warning_pct
+                    and latest_m.memory_used_pct < settings.router_memory_warning_pct
+                ):
                     positive_healthy_keys.add(res_key)
 
             # 2. RADIUS: NAS sync drift (router registered with nas_ip but missing NAS entry)

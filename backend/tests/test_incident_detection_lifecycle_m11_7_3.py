@@ -4,11 +4,13 @@ import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
@@ -25,6 +27,7 @@ from app.modules.identity.service import AuthError
 from app.modules.monitoring.health_service import ComponentHealth
 from app.modules.monitoring.incident_service import (
     IncidentTransitionError,
+    _is_active_dedup_unique_violation,
     acknowledge_incident,
     add_incident_comment,
     close_incident,
@@ -322,14 +325,14 @@ def test_m11_7_3_router_dedup_resource_pressure_nas_drift_and_no_recovery(
 
     rep2 = detect_tenant_incidents(m11_7_3_session_factory, settings=settings, tenant_ctx=ctx)
     assert rep2["created"] == 0
-    assert rep2["severity_changed"] == 2  # connectivity + resource_pressure both escalated to HIGH
+    assert rep2["severity_changed"] == 1  # connectivity escalated MEDIUM -> HIGH
 
     after_by_key = {
         i.dedup_key: i for i in list_tenant_incidents(m11_7_3_session_factory, tenant_ctx=ctx)
     }
     assert after_by_key[f"router:{r_deg_id}:connectivity"].id == conn_inc_id
     assert after_by_key[f"router:{r_deg_id}:connectivity"].severity == "HIGH"
-    assert after_by_key[f"router:{r_deg_id}:resource_pressure"].severity == "HIGH"
+    assert after_by_key[f"router:{r_deg_id}:resource_pressure"].severity == "MEDIUM"
     evts = list_tenant_incident_events(
         m11_7_3_session_factory, tenant_ctx=ctx, incident_id=conn_inc_id
     )
@@ -990,3 +993,270 @@ def test_m11_7_3_remaining_signal_families_stuck_job_recovery_and_burst(
     assert by_key[f"recovery:op:{rec_op_ids[0]}"].severity == "HIGH"
     assert by_key[f"recovery:op:{rec_op_ids[1]}"].severity == "HIGH"
     assert by_key[f"recovery:circuit_open:{tid}"].severity == "CRITICAL"
+
+
+def test_m11_7_3_follow_up_freshness_independent_cpu_mem_partial_telemetry_and_integrity_guard(
+    m11_7_3_session_factory: sessionmaker[Session],
+) -> None:
+    """Verify M-NEW-1, M-NEW-2, L-NEW-1, L-NEW-2, and L-NEW-3 edge cases."""
+    settings = _make_settings(
+        router_health_stale_seconds=300,
+        router_cpu_warning_pct=85,
+        router_memory_warning_pct=85,
+    )
+    tid = _create_tenant(m11_7_3_session_factory, "m1173-fup")
+    user_active = _create_user(
+        m11_7_3_session_factory, "fup-act", member_of_tenant_id=tid, membership_status="ACTIVE"
+    )
+    user_suspended = _create_user(
+        m11_7_3_session_factory,
+        "fup-susp",
+        member_of_tenant_id=tid,
+        membership_status="SUSPENDED",
+    )
+    ctx = VerifiedTenantContext(tenant_id=tid, user_id=user_active, membership_id=uuid4())
+    now = datetime.now(UTC)
+    suffix = uuid4().hex[:8]
+
+    # 1. L-NEW-2: _is_active_dedup_unique_violation strictly requires 23505 + constraint name.
+    class _FakePgError(Exception):
+        def __init__(self, sqlstate: str, constraint_name: str) -> None:
+            super().__init__(constraint_name)
+            self.sqlstate = sqlstate
+            self.diag = SimpleNamespace(constraint_name=constraint_name)
+
+    good_exc = IntegrityError(
+        "INSERT", {}, _FakePgError("23505", "uq_incidents_active_dedup")
+    )
+    wrong_constraint = IntegrityError(
+        "INSERT", {}, _FakePgError("23505", "other_unique_constraint")
+    )
+    fk_exc = IntegrityError(
+        "INSERT", {}, _FakePgError("23503", "fk_operational_incidents_tenant_id_tenants")
+    )
+    assert _is_active_dedup_unique_violation(good_exc) is True
+    assert _is_active_dedup_unique_violation(wrong_constraint) is False
+    assert _is_active_dedup_unique_violation(fk_exc) is False
+
+    # 2. M-NEW-1: Alternating CPU and memory spikes MUST NOT trigger resource_pressure;
+    #    82% (below accepted 85% setting) MUST NOT trigger; 2 consecutive >=85% memory DOES.
+    with tenant_scoped_transaction(m11_7_3_session_factory, ctx) as session:
+        r_alt = Router(
+            tenant_id=tid,
+            name=f"r-alt-{suffix}",
+            vendor="MIKROTIK",
+            management_host="10.71.0.1",
+            management_port=8728,
+            use_tls=False,
+            nas_identifier=f"nas-alt-{suffix}",
+            nas_ip_address="10.71.0.1",
+            coa_port=3799,
+            status="ONLINE",
+        )
+        r_mem = Router(
+            tenant_id=tid,
+            name=f"r-mem-{suffix}",
+            vendor="MIKROTIK",
+            management_host="10.71.0.2",
+            management_port=8728,
+            use_tls=False,
+            nas_identifier=f"nas-mem-{suffix}",
+            nas_ip_address="10.71.0.2",
+            coa_port=3799,
+            status="DEGRADED",
+        )
+        session.add_all([r_alt, r_mem])
+        session.flush()
+        for idx, r in enumerate([r_alt, r_mem], start=1):
+            session.add(
+                RadiusNas(
+                    nasname=f"10.71.{uuid4().int % 200 + 1}.{idx}",
+                    shortname=f"sn-{idx}-{suffix}",
+                    type="other",
+                    secret="sec",
+                    tenant_id=tid,
+                    router_id=r.id,
+                )
+            )
+        # r_alt: alternating CPU=92/mem=40 then CPU=40/mem=92 -> neither >= 85% twice in a row!
+        session.add_all(
+            [
+                RouterHealthMetric(
+                    tenant_id=tid,
+                    router_id=r_alt.id,
+                    status="ONLINE",
+                    cpu_load_pct=92,
+                    memory_used_pct=40,
+                    checked_at=now - timedelta(seconds=60),
+                ),
+                RouterHealthMetric(
+                    tenant_id=tid,
+                    router_id=r_alt.id,
+                    status="ONLINE",
+                    cpu_load_pct=40,
+                    memory_used_pct=92,
+                    checked_at=now - timedelta(seconds=10),
+                ),
+                # r_mem: 2 consecutive DEGRADED + memory >= 85% (CPU low) -> connectivity + resource
+                RouterHealthMetric(
+                    tenant_id=tid,
+                    router_id=r_mem.id,
+                    status="DEGRADED",
+                    cpu_load_pct=30,
+                    memory_used_pct=86,
+                    checked_at=now - timedelta(seconds=60),
+                ),
+                RouterHealthMetric(
+                    tenant_id=tid,
+                    router_id=r_mem.id,
+                    status="DEGRADED",
+                    cpu_load_pct=32,
+                    memory_used_pct=88,
+                    checked_at=now - timedelta(seconds=10),
+                ),
+            ]
+        )
+        session.flush()
+        r_alt_id = r_alt.id
+        r_mem_id = r_mem.id
+
+    detect_tenant_incidents(m11_7_3_session_factory, settings=settings, tenant_ctx=ctx)
+    by_key = {
+        i.dedup_key: i for i in list_tenant_incidents(m11_7_3_session_factory, tenant_ctx=ctx)
+    }
+    assert f"router:{r_alt_id}:resource_pressure" not in by_key
+    conn_inc = by_key[f"router:{r_mem_id}:connectivity"]
+    res_inc = by_key[f"router:{r_mem_id}:resource_pressure"]
+    assert res_inc.severity == "MEDIUM"
+
+    # 3. Inactive (SUSPENDED) same-tenant membership rejected on assignment.
+    with pytest.raises(IncidentTransitionError):
+        start_investigating_incident(
+            m11_7_3_session_factory,
+            tenant_ctx=ctx,
+            incident_id=res_inc.id,
+            assigned_to_user_id=user_suspended,
+        )
+
+    # 4. L-NEW-1: Partial telemetry (cpu=20, memory=None) MUST NOT increment clear counter!
+    with tenant_scoped_transaction(m11_7_3_session_factory, ctx) as session:
+        session.add(
+            RouterHealthMetric(
+                tenant_id=tid,
+                router_id=r_mem_id,
+                status="ONLINE",
+                cpu_load_pct=20,
+                memory_used_pct=None,
+                checked_at=now + timedelta(seconds=5),
+            )
+        )
+        session.flush()
+    detect_tenant_incidents(
+        m11_7_3_session_factory, settings=settings, tenant_ctx=ctx, min_clear_interval_seconds=0
+    )
+    by_key = {
+        i.dedup_key: i for i in list_tenant_incidents(m11_7_3_session_factory, tenant_ctx=ctx)
+    }
+    assert by_key[f"router:{r_mem_id}:resource_pressure"].clear_observation_count == 0
+    assert by_key[f"router:{r_mem_id}:connectivity"].clear_observation_count == 1
+
+    # 5. M-NEW-2: Stale ONLINE/low-utilization metrics (checked_at older than 300s) MUST NOT
+    #    increment clear_observation_count for connectivity or resource_pressure!
+    with tenant_scoped_transaction(m11_7_3_session_factory, ctx) as session:
+        for m_row in session.scalars(
+            select(RouterHealthMetric).where(RouterHealthMetric.router_id == r_mem_id)
+        ).all():
+            m_row.checked_at = now - timedelta(seconds=600)
+            m_row.status = "ONLINE"
+            m_row.cpu_load_pct = 10
+            m_row.memory_used_pct = 10
+        session.flush()
+    detect_tenant_incidents(
+        m11_7_3_session_factory, settings=settings, tenant_ctx=ctx, min_clear_interval_seconds=0
+    )
+    by_key = {
+        i.dedup_key: i for i in list_tenant_incidents(m11_7_3_session_factory, tenant_ctx=ctx)
+    }
+    assert by_key[f"router:{r_mem_id}:resource_pressure"].clear_observation_count == 0
+    assert by_key[f"router:{r_mem_id}:connectivity"].clear_observation_count == 1
+
+    # 6. Suppression expiry combined with simultaneous severity change + concurrent escalation:
+    #    Suppress conn_inc (MEDIUM), expire suppression, push 2 fresh OFFLINE metrics, and run
+    #    2 concurrent barrier-synchronized sweeps -> REOPENED (SUPPRESSED->OPEN) then
+    #    SEVERITY_CHANGED (OPEN->OPEN, MEDIUM->HIGH), zero errors!
+    suppress_incident(
+        m11_7_3_session_factory,
+        tenant_ctx=ctx,
+        incident_id=conn_inc.id,
+        suppressed_until=now + timedelta(hours=1),
+        reason="Brief suppression",
+    )
+    with tenant_scoped_transaction(m11_7_3_session_factory, ctx) as session:
+        c_row = session.scalar(
+            select(OperationalIncident).where(OperationalIncident.id == conn_inc.id)
+        )
+        assert c_row is not None
+        c_row.suppressed_until = now - timedelta(seconds=10)
+        session.add_all(
+            [
+                RouterHealthMetric(
+                    tenant_id=tid,
+                    router_id=r_mem_id,
+                    status="OFFLINE",
+                    cpu_load_pct=20,
+                    memory_used_pct=20,
+                    checked_at=now + timedelta(seconds=15),
+                ),
+                RouterHealthMetric(
+                    tenant_id=tid,
+                    router_id=r_mem_id,
+                    status="OFFLINE",
+                    cpu_load_pct=20,
+                    memory_used_pct=20,
+                    checked_at=now + timedelta(seconds=20),
+                ),
+            ]
+        )
+        session.flush()
+
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+    results: list[dict[str, Any]] = []
+    lock = threading.Lock()
+
+    def _escalate_worker() -> None:
+        try:
+            barrier.wait(timeout=5)
+            r = detect_tenant_incidents(
+                m11_7_3_session_factory,
+                settings=settings,
+                tenant_ctx=ctx,
+                min_clear_interval_seconds=0,
+            )
+            with lock:
+                results.append(r)
+        except BaseException as exc:  # pragma: no cover
+            with lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=_escalate_worker)
+    t2 = threading.Thread(target=_escalate_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+    assert not errors, f"Concurrent escalation failed: {errors}"
+    assert sum(r["severity_changed"] for r in results) == 1
+
+    evts = list_tenant_incident_events(
+        m11_7_3_session_factory, tenant_ctx=ctx, incident_id=conn_inc.id
+    )
+    etypes = [e.event_type for e in evts]
+    assert "REOPENED" in etypes and "SEVERITY_CHANGED" in etypes
+    reop_idx = etypes.index("REOPENED")
+    sev_idx = etypes.index("SEVERITY_CHANGED")
+    assert reop_idx < sev_idx
+    assert evts[reop_idx].status_before == "SUPPRESSED"
+    assert evts[reop_idx].status_after == "OPEN"
+    assert evts[sev_idx].status_before == "OPEN"
+    assert evts[sev_idx].status_after == "OPEN"
