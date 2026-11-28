@@ -114,7 +114,7 @@ export default function HomePage() {
             <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
               <Link
                 href="/contact"
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-sky-500 px-6 py-3.5 text-sm font-semibold text-white shadow-lg shadow-sky-500/20 transition hover:bg-sky-400 sm:w-auto"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-sky-700 px-6 py-3.5 text-sm font-semibold text-white shadow-lg shadow-sky-500/20 transition hover:bg-sky-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b1222] sm:w-auto"
               >
                 Request a Demo
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
@@ -155,7 +155,7 @@ export default function HomePage() {
       {/* Interactive Subscriber-to-Connect Workflow */}
       <section className="mx-auto max-w-6xl px-4 py-20 sm:px-6 lg:px-8">
         <div className="mx-auto max-w-2xl text-center">
-          <p className="text-xs font-semibold uppercase tracking-wider text-sky-600">
+          <p className="text-xs font-semibold uppercase tracking-wider text-sky-700">
             End-to-End Automation
           </p>
           <h2 className="mt-2 text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
@@ -177,7 +177,7 @@ export default function HomePage() {
         <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
           <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-end">
             <div className="max-w-2xl">
-              <p className="text-xs font-semibold uppercase tracking-wider text-sky-600">
+              <p className="text-xs font-semibold uppercase tracking-wider text-sky-700">
                 Platform Capabilities
               </p>
               <h2 className="mt-2 text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
@@ -223,7 +223,7 @@ export default function HomePage() {
           </div>
           <div className="lg:col-span-5">
             <div className="mb-5 text-center lg:text-left">
-              <p className="text-xs font-semibold uppercase tracking-wider text-sky-600">
+              <p className="text-xs font-semibold uppercase tracking-wider text-sky-700">
                 Subscriber Experience
               </p>
               <h2 className="mt-1.5 text-2xl font-bold tracking-tight text-slate-900">
@@ -243,7 +243,7 @@ export default function HomePage() {
       <section className="border-t border-slate-200/80 bg-slate-50 py-20">
         <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
           <div className="mx-auto max-w-2xl text-center">
-            <p className="text-xs font-semibold uppercase tracking-wider text-sky-600">
+            <p className="text-xs font-semibold uppercase tracking-wider text-sky-700">
               Why Operators Choose WiFlow
             </p>
             <h2 className="mt-2 text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">

@@ -71,7 +71,7 @@ export function DashboardPreview({ compact = false }: { compact?: boolean } = {}
             <Activity className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
             Live Operational Pipeline (Sample Flow)
           </span>
-          <span className="font-mono text-[11px] text-slate-500">FORCE RLS · Tenant-Scoped</span>
+          <span className="font-mono text-[11px] text-slate-400">FORCE RLS · Tenant-Scoped</span>
         </div>
         <div className="mt-3 space-y-2 text-xs">
           {[

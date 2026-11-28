@@ -5,7 +5,7 @@ export function NetworkOpsPreview() {
     <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
         <div>
-          <p className="text-xs font-semibold uppercase tracking-wider text-sky-600">
+          <p className="text-xs font-semibold uppercase tracking-wider text-sky-700">
             NOC &amp; Operations Console
           </p>
           <h3 className="mt-0.5 text-base font-semibold text-slate-900">

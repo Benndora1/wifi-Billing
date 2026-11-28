@@ -41,7 +41,7 @@ export default function DemoPage() {
             <div className="mt-7 flex flex-wrap gap-3">
               <Link
                 href="/demo/workspace"
-                className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-6 py-3 text-sm font-semibold text-white shadow-lg shadow-sky-500/20 transition hover:bg-sky-400"
+                className="inline-flex items-center gap-2 rounded-xl bg-sky-700 px-6 py-3 text-sm font-semibold text-white shadow-lg shadow-sky-500/20 transition hover:bg-sky-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b1222]"
               >
                 Launch Interactive 6-Step Demo
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
@@ -85,19 +85,27 @@ export default function DemoPage() {
                   href={dashboardUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-2 rounded-xl bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-700"
+                  className="inline-flex items-center gap-2 rounded-xl bg-sky-700 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-800"
                 >
                   Open Demo Console
                   <ExternalLink className="h-4 w-4" aria-hidden="true" />
                 </a>
               ) : (
-                <Link
-                  href="/contact"
-                  className="inline-flex items-center gap-2 rounded-xl bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-700"
-                >
-                  Request Guided Console Access
-                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </Link>
+                <>
+                  <Link
+                    href="/demo/workspace"
+                    className="inline-flex items-center gap-2 rounded-xl bg-sky-700 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2"
+                  >
+                    Launch Interactive Console Demo
+                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                  </Link>
+                  <Link
+                    href="/contact"
+                    className="inline-flex items-center rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2"
+                  >
+                    Request Guided Access
+                  </Link>
+                </>
               )}
             </div>
           </div>
@@ -135,13 +143,21 @@ export default function DemoPage() {
                   <ExternalLink className="h-4 w-4" aria-hidden="true" />
                 </a>
               ) : (
-                <Link
-                  href="/contact"
-                  className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-900 transition hover:bg-slate-50"
-                >
-                  Book Live Captive Portal Walkthrough
-                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </Link>
+                <>
+                  <Link
+                    href="/demo/workspace"
+                    className="inline-flex items-center gap-2 rounded-xl bg-sky-700 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2"
+                  >
+                    Try Captive Portal in Live Demo
+                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                  </Link>
+                  <Link
+                    href="/contact"
+                    className="inline-flex items-center rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2"
+                  >
+                    Book Live Walkthrough
+                  </Link>
+                </>
               )}
             </div>
           </div>

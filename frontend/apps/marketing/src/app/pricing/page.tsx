@@ -74,7 +74,7 @@ export default function PricingPage() {
       <section className="border-b border-slate-200 bg-slate-50 py-16 sm:py-20">
         <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
           <div className="max-w-3xl">
-            <p className="text-xs font-semibold uppercase tracking-wider text-sky-600">
+            <p className="text-xs font-semibold uppercase tracking-wider text-sky-700">
               Pricing &amp; Commercial Plans
             </p>
             <h1 className="mt-2 text-3xl font-bold tracking-tight text-slate-900 sm:text-5xl">
@@ -134,7 +134,7 @@ export default function PricingPage() {
                 href="/contact"
                 className={`mt-8 inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold transition ${
                   tier.highlighted
-                    ? "bg-sky-600 text-white hover:bg-sky-700"
+                    ? "bg-sky-700 text-white hover:bg-sky-800"
                     : "border border-slate-300 bg-white text-slate-900 hover:bg-slate-50"
                 }`}
               >

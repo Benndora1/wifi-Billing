@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
+import DemoPage from "@/app/demo/page";
 import HomePage from "@/app/page";
 import PricingPage from "@/app/pricing/page";
 import { CaptivePortalPreview } from "@/components/CaptivePortalPreview";
@@ -21,6 +22,7 @@ describe("@wiflow/marketing UI & interactions (M12.11.2)", () => {
 
     const featuresLink = screen.getByRole("link", { name: "Features" });
     expect(featuresLink).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("link", { name: /Explore Demo/i })).not.toBeInTheDocument();
 
     const toggleBtn = screen.getByRole("button", { name: /Open navigation menu/i });
     expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
@@ -65,6 +67,7 @@ describe("@wiflow/marketing UI & interactions (M12.11.2)", () => {
 
     await user.click(screen.getByRole("tab", { name: /Regional Multi-Site ISPs/i }));
     expect(screen.getByText(/Operate Multiple Sites and Router Fleets/i)).toBeInTheDocument();
+    expect(screen.getByText(/regional multi-site ISP deployment/i)).toBeInTheDocument();
   });
 
   it("validates ContactForm inputs and displays confirmation summary on valid submission", async () => {
@@ -103,5 +106,17 @@ describe("@wiflow/marketing UI & interactions (M12.11.2)", () => {
     render(<PricingPage />);
     expect(screen.getAllByText(/Request a Quote/i).length).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText(/\$\d+/)).not.toBeInTheDocument();
+  });
+
+  it("links DemoPage Console and Captive Portal cards directly to /demo/workspace in public preview", () => {
+    render(<DemoPage />);
+    expect(screen.getByRole("link", { name: /Launch Interactive Console Demo/i })).toHaveAttribute(
+      "href",
+      "/demo/workspace",
+    );
+    expect(screen.getByRole("link", { name: /Try Captive Portal in Live Demo/i })).toHaveAttribute(
+      "href",
+      "/demo/workspace",
+    );
   });
 });

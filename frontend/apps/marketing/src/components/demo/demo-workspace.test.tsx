@@ -378,6 +378,9 @@ describe("GuidedDemoWorkspace & hydration-safe demo store (M12.11.4 / P2)", () =
     expect(screen.getByRole("heading", { name: /Customers & Wi-Fi Packages/i })).toBeInTheDocument();
 
     await user.click(biTab);
+    expect(tooltip).not.toBeVisible();
+    expect(screen.getByRole("link", { name: /Back to Demo Overview/i })).toHaveAttribute("href", "/demo");
+    expect(screen.getByRole("link", { name: /Pricing/i })).toHaveAttribute("href", "/pricing");
 
     // C1-UX-001: KPI cards wrap cleanly without forced single-line overflow and are non-interactive
     const kpiRegion = screen.getByRole("region", { name: /Executive KPIs/i });

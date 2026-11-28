@@ -167,11 +167,13 @@ export function SolutionsTabs() {
 
         <div className="mt-8 flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 pt-6">
           <p className="text-sm text-slate-600">
-            Want to see how WiFlow fits your {current.label.toLowerCase()} deployment?
+            Want to see how WiFlow fits your{" "}
+            {current.id === "regional" ? "regional multi-site ISP" : current.label.toLowerCase()}{" "}
+            deployment?
           </p>
           <Link
             href="/contact"
-            className="rounded-xl bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-700"
+            className="rounded-xl bg-sky-700 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2"
           >
             Request a Tailored Demo
           </Link>

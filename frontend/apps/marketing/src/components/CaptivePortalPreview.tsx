@@ -15,7 +15,7 @@ export function CaptivePortalPreview() {
         </span>
       </div>
 
-      <div className="rounded-xl bg-sky-600 p-4 text-white">
+      <div className="rounded-xl bg-sky-700 p-4 text-white">
         <div className="flex items-center gap-2.5">
           <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/15">
             <Wifi className="h-4 w-4" aria-hidden="true" />
@@ -67,10 +67,10 @@ export function CaptivePortalPreview() {
                 <span className="font-semibold text-slate-900">{pkg.name}</span>
                 <span className="font-mono text-[11px] text-sky-700">ISP Price</span>
               </div>
-              <p className="mt-0.5 text-[11px] text-slate-500">{pkg.spec}</p>
+              <p className="mt-0.5 text-[11px] text-slate-600">{pkg.spec}</p>
             </div>
           ))}
-          <div className="rounded-lg bg-sky-600 py-2 text-center text-xs font-semibold text-white">
+          <div className="rounded-lg bg-sky-700 py-2 text-center text-xs font-semibold text-white">
             Pay with M-Pesa STK Push
           </div>
         </div>
@@ -82,7 +82,7 @@ export function CaptivePortalPreview() {
               WF-XXXX-XXXX
             </div>
           </div>
-          <div className="rounded-lg bg-sky-600 py-2 text-center text-xs font-semibold text-white">
+          <div className="rounded-lg bg-sky-700 py-2 text-center text-xs font-semibold text-white">
             Redeem &amp; Connect
           </div>
         </div>

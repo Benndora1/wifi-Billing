@@ -58,7 +58,7 @@ export default function ProductPage() {
             <div className="mt-8 flex flex-wrap gap-3">
               <Link
                 href="/demo"
-                className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-5 py-3 text-sm font-semibold text-white transition hover:bg-sky-400"
+                className="inline-flex items-center gap-2 rounded-xl bg-sky-700 px-5 py-3 text-sm font-semibold text-white transition hover:bg-sky-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b1222]"
               >
                 Explore Live Demo
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
@@ -80,7 +80,7 @@ export default function ProductPage() {
 
       <section className="mx-auto max-w-6xl px-4 py-20 sm:px-6 lg:px-8">
         <div className="max-w-2xl">
-          <p className="text-xs font-semibold uppercase tracking-wider text-sky-600">
+          <p className="text-xs font-semibold uppercase tracking-wider text-sky-700">
             Platform Architecture
           </p>
           <h2 className="mt-2 text-3xl font-bold tracking-tight text-slate-900">

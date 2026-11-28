@@ -254,7 +254,7 @@ export function GuidedDemoWorkspace() {
             </button>
             <Link
               href="/contact"
-              className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 focus-visible:ring-offset-2 focus-visible:ring-offset-indigo-950"
+              className="rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 focus-visible:ring-offset-2 focus-visible:ring-offset-indigo-950"
             >
               Request Live Walkthrough
             </Link>
@@ -312,7 +312,10 @@ export function GuidedDemoWorkspace() {
                 type="button"
                 role="tab"
                 aria-selected={workspaceMode === "guided"}
-                onClick={() => setWorkspaceMode("guided")}
+                onClick={() => {
+                  setWorkspaceMode("guided");
+                  setShowModeTooltip(false);
+                }}
                 className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-1 sm:flex-initial sm:px-3.5 ${
                   workspaceMode === "guided"
                     ? "bg-sky-700 text-white shadow-2xs"
@@ -326,7 +329,10 @@ export function GuidedDemoWorkspace() {
                 type="button"
                 role="tab"
                 aria-selected={workspaceMode === "bi"}
-                onClick={() => setWorkspaceMode("bi")}
+                onClick={() => {
+                  setWorkspaceMode("bi");
+                  setShowModeTooltip(false);
+                }}
                 className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-1 sm:flex-initial sm:px-3.5 ${
                   workspaceMode === "bi"
                     ? "bg-sky-700 text-white shadow-2xs"
@@ -347,9 +353,24 @@ export function GuidedDemoWorkspace() {
               resetting your active sandbox session.
             </div>
           </div>
-          <p className="text-xs text-slate-500">
-            Switching modes preserves your live synthetic sandbox session.
-          </p>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
+            <span>Switching modes preserves your live synthetic sandbox session.</span>
+            <span className="flex items-center gap-2">
+              <Link
+                href="/demo"
+                className="font-semibold text-sky-700 underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 rounded"
+              >
+                Back to Demo Overview
+              </Link>
+              <span aria-hidden="true">·</span>
+              <Link
+                href="/pricing"
+                className="font-semibold text-sky-700 underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 rounded"
+              >
+                Pricing
+              </Link>
+            </span>
+          </div>
         </div>
 
         {workspaceMode === "bi" ? (
@@ -370,7 +391,7 @@ export function GuidedDemoWorkspace() {
                 }
                 className={`rounded-xl border px-3 py-2.5 text-left text-xs font-semibold transition ${
                   active
-                    ? "border-sky-600 bg-sky-600 text-white shadow-xs"
+                    ? "border-sky-700 bg-sky-700 text-white shadow-xs"
                     : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50"
                 }`}
               >
@@ -383,7 +404,7 @@ export function GuidedDemoWorkspace() {
         {/* Active Step Header */}
         <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-6 py-4 shadow-2xs">
           <div>
-            <p className="text-xs font-semibold uppercase tracking-wider text-sky-600">
+            <p className="text-xs font-semibold uppercase tracking-wider text-sky-700">
               Guided Walkthrough · Step {state.activeStep + 1} of {DEMO_STEPS.length}
             </p>
             <h1 className="mt-0.5 text-xl font-bold text-slate-900">{currentStep.title}</h1>
@@ -412,7 +433,7 @@ export function GuidedDemoWorkspace() {
                   activeStep: Math.min(DEMO_STEPS.length - 1, prev.activeStep + 1),
                 }))
               }
-              className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-sky-700 disabled:opacity-40"
+              className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-sky-800 disabled:opacity-40"
             >
               Next Step
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
