@@ -52,6 +52,61 @@ export interface DemoReconciliationFinding {
   severity: "HIGH" | "MEDIUM";
   summary: string;
   status: "OPEN" | "RESOLVED";
+  linkedReference?: string;
+}
+
+export type DemoPaymentScenario =
+  | "HAPPY_PATH"
+  | "FAILED"
+  | "AMBIGUOUS"
+  | "LOST_CLAIM_RESPONSE";
+
+export type DemoPaymentSimState =
+  | "PENDING_CONFIRMATION"
+  | "CONFIRMED"
+  | "PROVISIONING"
+  | "ACTIVE"
+  | "CLAIMED"
+  | "FAILED"
+  | "RECONCILIATION_REQUIRED"
+  | "CLAIM_RESPONSE_LOST"
+  | "CLAIM_RECOVERED";
+
+export interface DemoPaymentEvent {
+  id: string;
+  label: string;
+  detail: string;
+  concept:
+    | "IDEMPOTENCY"
+    | "TOKEN_SEPARATION"
+    | "PAYMENT_VERIFICATION"
+    | "PROVISIONING_GATE"
+    | "CLAIM_RECOVERY"
+    | "RECONCILIATION";
+  timestampIso: string;
+}
+
+export interface DemoSyntheticCredentials {
+  /** Strictly in-memory synthetic preview credentials; NEVER persisted to browser storage. */
+  hotspotUsername: string;
+  hotspotPassword: string;
+  claimKey: string;
+}
+
+export interface DemoPaymentSimulation {
+  id: string;
+  reference: string;
+  idempotencyKey: string;
+  claimKey: string;
+  scenario: DemoPaymentScenario;
+  state: DemoPaymentSimState;
+  phoneE164: string;
+  packageSnapshot: DemoPackage;
+  createdAtIso: string;
+  updatedAtIso: string;
+  sessionProvisioned: boolean;
+  claimAttempts: number;
+  events: DemoPaymentEvent[];
 }
 
 export interface DemoIncident {
@@ -75,6 +130,8 @@ export interface DemoWorkspaceState {
   findings: DemoReconciliationFinding[];
   incidents: DemoIncident[];
   lastPollLabel: string;
+  nextSimSeq: number;
+  activeSimulation: DemoPaymentSimulation | null;
 }
 
 export const DEMO_STORAGE_KEY = "wiflow_demo_sandbox_v1";
@@ -283,6 +340,8 @@ export function createInitialDemoState(): DemoWorkspaceState {
       },
     ],
     lastPollLabel: "Just seeded (synthetic telemetry)",
+    nextSimSeq: 1001,
+    activeSimulation: null,
   };
 }
 
@@ -368,13 +427,502 @@ export function updateDemoState(
 }
 
 export function resetDemoState(): DemoWorkspaceState {
+  inMemoryClaimCredentials.clear();
   const fresh = clearDemoState();
   clientDemoSnapshot = fresh;
   notifyDemoListeners();
   return fresh;
 }
 
-/** Reset cached client snapshot in unit tests so each test starts from clean sessionStorage. */
+/** Reset cached client snapshot and in-memory credentials in unit tests. */
 export function resetDemoStoreForTests(): void {
+  inMemoryClaimCredentials.clear();
   clientDemoSnapshot = null;
+}
+
+// ---------------------------------------------------------------------------
+// M12.11.5-A: Deterministic Synthetic M-Pesa Payment Simulation Engine
+// (Strictly browser-only; zero network requests; credentials stay in memory only.)
+// ---------------------------------------------------------------------------
+
+export class InvalidDemoPhoneError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidDemoPhoneError";
+  }
+}
+
+export class InvalidDemoPaymentTransitionError extends Error {
+  constructor(fromState: DemoPaymentSimState, toState: DemoPaymentSimState) {
+    super(`Invalid synthetic payment transition: ${fromState} -> ${toState}.`);
+    this.name = "InvalidDemoPaymentTransitionError";
+  }
+}
+
+export const ALLOWED_DEMO_PAYMENT_TRANSITIONS: Readonly<
+  Record<DemoPaymentSimState, readonly DemoPaymentSimState[]>
+> = {
+  PENDING_CONFIRMATION: ["CONFIRMED", "FAILED", "RECONCILIATION_REQUIRED"],
+  CONFIRMED: ["PROVISIONING"],
+  PROVISIONING: ["ACTIVE"],
+  ACTIVE: ["CLAIMED", "CLAIM_RESPONSE_LOST"],
+  CLAIM_RESPONSE_LOST: ["CLAIM_RECOVERED"],
+  CLAIMED: [],
+  CLAIM_RECOVERED: [],
+  FAILED: [],
+  RECONCILIATION_REQUIRED: [],
+};
+
+/** Strictly in-memory synthetic credentials; never written to sessionStorage or localStorage. */
+const inMemoryClaimCredentials = new Map<string, DemoSyntheticCredentials>();
+
+/**
+ * Normalize Kenyan mobile numbers (07xx, 01xx, 254xx, +254xx) and standard international
+ * E.164 numbers (`^\+[1-9]\d{6,14}$`). Returns null if invalid.
+ */
+export function normalizeDemoPhone(raw: string): string | null {
+  const compact = raw.replace(/[\s\-()]/g, "").trim();
+  if (!compact) return null;
+
+  let candidate = compact;
+  if (/^0[17]\d{8}$/.test(compact)) {
+    candidate = `+254${compact.slice(1)}`;
+  } else if (/^254[17]\d{8}$/.test(compact)) {
+    candidate = `+${compact}`;
+  } else if (!compact.startsWith("+") && /^[1-9]\d{6,14}$/.test(compact)) {
+    candidate = `+${compact}`;
+  }
+
+  return /^\+[1-9]\d{6,14}$/.test(candidate) ? candidate : null;
+}
+
+export function getInMemoryDemoCredentials(
+  simulationId: string,
+): DemoSyntheticCredentials | null {
+  return inMemoryClaimCredentials.get(simulationId) ?? null;
+}
+
+function makeEvent(
+  simId: string,
+  seq: number,
+  concept: DemoPaymentEvent["concept"],
+  label: string,
+  detail: string,
+  nowIso: string,
+): DemoPaymentEvent {
+  return {
+    id: `${simId}-ev-${seq}`,
+    concept,
+    label,
+    detail,
+    timestampIso: nowIso,
+  };
+}
+
+export function initiateDemoMpesaPayment(input: {
+  packageId: string;
+  rawPhone: string;
+  scenario: DemoPaymentScenario;
+  idempotencyKey?: string;
+}): DemoPaymentSimulation {
+  const normalizedPhone = normalizeDemoPhone(input.rawPhone);
+  if (!normalizedPhone) {
+    throw new InvalidDemoPhoneError(
+      "Enter a valid Kenyan (e.g. 0712345678) or E.164 (+254712345678) demo phone number.",
+    );
+  }
+
+  const current = getDemoClientSnapshot();
+  const existing = current.activeSimulation;
+  if (
+    existing &&
+    input.idempotencyKey &&
+    existing.idempotencyKey === input.idempotencyKey
+  ) {
+    // Idempotent replay: return existing synthetic transaction without duplicating records.
+    return existing;
+  }
+
+  const pkg = current.packages.find((p) => p.id === input.packageId);
+  if (!pkg) {
+    throw new Error("Selected synthetic package was not found in the demo store.");
+  }
+
+  const nowIso = new Date().toISOString();
+  const seq = current.nextSimSeq;
+  const simId = `sim-${seq}`;
+  const reference = `SIM-WF-${seq}`;
+  const idempotencyKey = input.idempotencyKey?.trim() || `sim-idem-${seq}`;
+  const claimKey = `sim-claim-${seq}`;
+
+  const simulation: DemoPaymentSimulation = {
+    id: simId,
+    reference,
+    idempotencyKey,
+    claimKey,
+    scenario: input.scenario,
+    state: "PENDING_CONFIRMATION",
+    phoneE164: normalizedPhone,
+    packageSnapshot: { ...pkg },
+    createdAtIso: nowIso,
+    updatedAtIso: nowIso,
+    sessionProvisioned: false,
+    claimAttempts: 0,
+    events: [
+      makeEvent(
+        simId,
+        1,
+        "IDEMPOTENCY",
+        "Simulated STK Push Initiated",
+        `Request locked with Idempotency-Key (${idempotencyKey}) for ${pkg.name} (KES ${pkg.priceKes}) to ${normalizedPhone}.`,
+        nowIso,
+      ),
+      makeEvent(
+        simId,
+        2,
+        "TOKEN_SEPARATION",
+        "Separate Status & Claim Scopes Issued (Simulated)",
+        "Status polling uses a read-only status scope; hotspot login uses a separate one-time claim scope kept out of browser storage.",
+        nowIso,
+      ),
+    ],
+  };
+
+  updateDemoState((prev) => ({
+    ...prev,
+    nextSimSeq: prev.nextSimSeq + 1,
+    activeSimulation: simulation,
+  }));
+
+  return simulation;
+}
+
+export function transitionDemoMpesaPayment(
+  targetState: DemoPaymentSimState,
+): DemoPaymentSimulation {
+  const current = getDemoClientSnapshot();
+  const sim = current.activeSimulation;
+  if (!sim) {
+    throw new Error("No active synthetic M-Pesa payment simulation to transition.");
+  }
+
+  const allowed = ALLOWED_DEMO_PAYMENT_TRANSITIONS[sim.state];
+  if (!allowed.includes(targetState)) {
+    throw new InvalidDemoPaymentTransitionError(sim.state, targetState);
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextEventSeq = sim.events.length + 1;
+  let nextSim: DemoPaymentSimulation = {
+    ...sim,
+    state: targetState,
+    updatedAtIso: nowIso,
+  };
+
+  if (targetState === "CONFIRMED") {
+    const guestId = `cust-${sim.id}`;
+    const paymentId = `pay-${sim.id}`;
+    const guestName = `Demo Guest ${sim.phoneE164.slice(-4)}`;
+
+    nextSim = {
+      ...nextSim,
+      events: [
+        ...sim.events,
+        makeEvent(
+          sim.id,
+          nextEventSeq,
+          "PAYMENT_VERIFICATION",
+          "Simulated Payment Settlement Verified",
+          `Synthetic settlement confirmed for ${sim.reference} (KES ${sim.packageSnapshot.priceKes}); immutable ledger entry recorded before provisioning.`,
+          nowIso,
+        ),
+      ],
+    };
+
+    updateDemoState((prev) => {
+      const hasCustomer = prev.customers.some((c) => c.id === guestId);
+      const hasPayment = prev.payments.some((p) => p.id === paymentId);
+      return {
+        ...prev,
+        customers: hasCustomer
+          ? prev.customers
+          : [
+              {
+                id: guestId,
+                fullName: guestName,
+                phone: sim.phoneE164,
+                type: "GUEST",
+                status: "ACTIVE",
+                activePackage: sim.packageSnapshot.name,
+              },
+              ...prev.customers,
+            ],
+        payments: hasPayment
+          ? prev.payments
+          : [
+              {
+                id: paymentId,
+                receipt: sim.reference,
+                customerName: guestName,
+                phone: sim.phoneE164,
+                packageName: sim.packageSnapshot.name,
+                amountKes: sim.packageSnapshot.priceKes,
+                status: "CONFIRMED",
+                timeLabel: "Just now (simulated)",
+              },
+              ...prev.payments,
+            ],
+        activeSimulation: nextSim,
+      };
+    });
+    return nextSim;
+  }
+
+  if (targetState === "PROVISIONING") {
+    nextSim = {
+      ...nextSim,
+      events: [
+        ...sim.events,
+        makeEvent(
+          sim.id,
+          nextEventSeq,
+          "PROVISIONING_GATE",
+          "Simulated RADIUS Provisioning Queued",
+          `Preparing synthetic hotspot speed policy (${sim.packageSnapshot.speedLabel}) and session validity (${sim.packageSnapshot.validityLabel}).`,
+          nowIso,
+        ),
+      ],
+    };
+    updateDemoState((prev) => ({ ...prev, activeSimulation: nextSim }));
+    return nextSim;
+  }
+
+  if (targetState === "ACTIVE") {
+    if (!inMemoryClaimCredentials.has(sim.id)) {
+      inMemoryClaimCredentials.set(sim.id, {
+        hotspotUsername: `demo_${sim.reference.toLowerCase().replace(/[^a-z0-9]/g, "")}`,
+        hotspotPassword: `sim-pass-${sim.id}`,
+        claimKey: sim.claimKey,
+      });
+    }
+    const shouldIncrementSession = !sim.sessionProvisioned;
+    nextSim = {
+      ...nextSim,
+      sessionProvisioned: true,
+      events: [
+        ...sim.events,
+        makeEvent(
+          sim.id,
+          nextEventSeq,
+          "PROVISIONING_GATE",
+          "Simulated Access Provisioned & Ready",
+          "Synthetic provisioning verified. Hotspot access is now ready for one-time credential claim.",
+          nowIso,
+        ),
+      ],
+    };
+    updateDemoState((prev) => ({
+      ...prev,
+      routers: shouldIncrementSession
+        ? prev.routers.map((r, idx) =>
+            idx === 0 ? { ...r, activeSessions: r.activeSessions + 1 } : r,
+          )
+        : prev.routers,
+      activeSimulation: nextSim,
+    }));
+    return nextSim;
+  }
+
+  if (targetState === "CLAIMED") {
+    nextSim = {
+      ...nextSim,
+      claimAttempts: sim.claimAttempts + 1,
+      events: [
+        ...sim.events,
+        makeEvent(
+          sim.id,
+          nextEventSeq,
+          "CLAIM_RECOVERY",
+          "Simulated Credentials Claimed & Connected",
+          "Ephemeral credentials delivered in memory only for simulated hotspot sign-in.",
+          nowIso,
+        ),
+      ],
+    };
+    updateDemoState((prev) => ({ ...prev, activeSimulation: nextSim }));
+    return nextSim;
+  }
+
+  if (targetState === "CLAIM_RESPONSE_LOST") {
+    nextSim = {
+      ...nextSim,
+      claimAttempts: sim.claimAttempts + 1,
+      events: [
+        ...sim.events,
+        makeEvent(
+          sim.id,
+          nextEventSeq,
+          "CLAIM_RECOVERY",
+          "Simulated Claim Response Interrupted",
+          "Network dropped before the browser received credentials. Original claim key is preserved for safe one-time recovery without repeating payment.",
+          nowIso,
+        ),
+      ],
+    };
+    updateDemoState((prev) => ({ ...prev, activeSimulation: nextSim }));
+    return nextSim;
+  }
+
+  if (targetState === "CLAIM_RECOVERED") {
+    nextSim = {
+      ...nextSim,
+      claimAttempts: sim.claimAttempts + 1,
+      events: [
+        ...sim.events,
+        makeEvent(
+          sim.id,
+          nextEventSeq,
+          "CLAIM_RECOVERY",
+          "Original Credentials Recovered Safely",
+          "Retry matched the original claim key and recovered the exact in-memory credentials without creating a duplicate payment or session.",
+          nowIso,
+        ),
+      ],
+    };
+    updateDemoState((prev) => ({ ...prev, activeSimulation: nextSim }));
+    return nextSim;
+  }
+
+  if (targetState === "FAILED") {
+    nextSim = {
+      ...nextSim,
+      events: [
+        ...sim.events,
+        makeEvent(
+          sim.id,
+          nextEventSeq,
+          "PAYMENT_VERIFICATION",
+          "Simulated Payment Cancelled / Failed",
+          "Subscriber cancelled or payment failed. No confirmed ledger entry or hotspot session was created; safe retry is available.",
+          nowIso,
+        ),
+      ],
+    };
+    updateDemoState((prev) => ({ ...prev, activeSimulation: nextSim }));
+    return nextSim;
+  }
+
+  // targetState === "RECONCILIATION_REQUIRED"
+  const reconPaymentId = `pay-${sim.id}`;
+  const findingId = `find-${sim.id}`;
+  const guestName = `Demo Guest ${sim.phoneE164.slice(-4)}`;
+
+  nextSim = {
+    ...nextSim,
+    events: [
+      ...sim.events,
+      makeEvent(
+        sim.id,
+        nextEventSeq,
+        "RECONCILIATION",
+        "Ambiguous Outcome Routed to Reconciliation",
+        `Provider response for ${sim.reference} was inconclusive. Customer is advised not to pay again while an OPEN reconciliation finding is logged.`,
+        nowIso,
+      ),
+    ],
+  };
+
+  updateDemoState((prev) => {
+    const hasFinding = prev.findings.some((f) => f.id === findingId);
+    const hasPayment = prev.payments.some((p) => p.id === reconPaymentId);
+    return {
+      ...prev,
+      payments: hasPayment
+        ? prev.payments
+        : [
+            {
+              id: reconPaymentId,
+              receipt: sim.reference,
+              customerName: guestName,
+              phone: sim.phoneE164,
+              packageName: sim.packageSnapshot.name,
+              amountKes: sim.packageSnapshot.priceKes,
+              status: "RECONCILIATION_REQUIRED",
+              timeLabel: "Just now (simulated)",
+            },
+            ...prev.payments,
+          ],
+      findings: hasFinding
+        ? prev.findings
+        : [
+            {
+              id: findingId,
+              ruleCode: "PAYMENT_AMBIGUOUS_OUTCOME",
+              severity: "HIGH",
+              summary: `Ambiguous simulated STK outcome on ${sim.reference} (${sim.packageSnapshot.name}, KES ${sim.packageSnapshot.priceKes}) requires operator verification.`,
+              status: "OPEN",
+              linkedReference: sim.reference,
+            },
+            ...prev.findings,
+          ],
+      activeSimulation: nextSim,
+    };
+  });
+  return nextSim;
+}
+
+/** Advance the active synthetic simulation by one deterministic step according to its scenario. */
+export function advanceDemoMpesaPayment(): DemoPaymentSimulation {
+  const sim = getDemoClientSnapshot().activeSimulation;
+  if (!sim) {
+    throw new Error("No active synthetic M-Pesa payment simulation to advance.");
+  }
+
+  if (sim.state === "PENDING_CONFIRMATION") {
+    if (sim.scenario === "FAILED") return transitionDemoMpesaPayment("FAILED");
+    if (sim.scenario === "AMBIGUOUS") return transitionDemoMpesaPayment("RECONCILIATION_REQUIRED");
+    return transitionDemoMpesaPayment("CONFIRMED");
+  }
+  if (sim.state === "CONFIRMED") return transitionDemoMpesaPayment("PROVISIONING");
+  if (sim.state === "PROVISIONING") return transitionDemoMpesaPayment("ACTIVE");
+  if (sim.state === "ACTIVE") {
+    if (sim.scenario === "LOST_CLAIM_RESPONSE") {
+      return transitionDemoMpesaPayment("CLAIM_RESPONSE_LOST");
+    }
+    return transitionDemoMpesaPayment("CLAIMED");
+  }
+  if (sim.state === "CLAIM_RESPONSE_LOST") {
+    return transitionDemoMpesaPayment("CLAIM_RECOVERED");
+  }
+  return sim;
+}
+
+/** Idempotent bounded recovery for a lost credential-claim response. */
+export function retryDemoClaimCredentials(): {
+  simulation: DemoPaymentSimulation;
+  credentials: DemoSyntheticCredentials | null;
+} {
+  const sim = getDemoClientSnapshot().activeSimulation;
+  if (!sim) {
+    throw new Error("No active synthetic M-Pesa payment simulation to recover.");
+  }
+  if (sim.state === "CLAIM_RECOVERED") {
+    return {
+      simulation: sim,
+      credentials: getInMemoryDemoCredentials(sim.id),
+    };
+  }
+  const recovered = transitionDemoMpesaPayment("CLAIM_RECOVERED");
+  return {
+    simulation: recovered,
+    credentials: getInMemoryDemoCredentials(recovered.id),
+  };
+}
+
+/** Clear active simulation so the user can start a fresh safe retry after FAILED (or a new demo run). */
+export function clearActiveDemoSimulation(): void {
+  updateDemoState((prev) => ({
+    ...prev,
+    activeSimulation: null,
+  }));
 }
