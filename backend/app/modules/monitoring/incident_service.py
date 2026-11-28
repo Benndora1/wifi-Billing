@@ -32,6 +32,7 @@ from app.modules.identity.models import TenantMembership
 from app.modules.identity.service import AuthError
 from app.modules.monitoring.alerting_service import (
     ALERTABLE_EVENT_TYPES,
+    VALID_SUBSYSTEMS,
     enqueue_notifications_for_incident_event_in_tx,
 )
 from app.modules.monitoring.health_service import ComponentHealth
@@ -1388,6 +1389,7 @@ def suppress_incident(
             reason=clean_reason,
             details_json={"suppressed_until": suppressed_until.isoformat()},
             request_id=request_id,
+            settings=eff_settings,
         )
         session.flush()
         session.refresh(inc)
@@ -1991,3 +1993,113 @@ def expire_platform_suppressed_incidents(
             request_id=worker_ctx.request_id,
         )
     return {"scope": "PLATFORM", **counts}
+
+
+# ---------------------------------------------------------------------------
+# Milestone 11.7.5.3: Scoped Tenant Maintenance Suppression (Atomic Bulk)
+# ---------------------------------------------------------------------------
+_SUPPRESSIBLE_STATUSES: tuple[str, ...] = ("OPEN", "ACKNOWLEDGED", "INVESTIGATING")
+
+
+def suppress_scoped_tenant_incidents(
+    session_factory: sessionmaker[Session],
+    *,
+    tenant_ctx: VerifiedTenantContext,
+    source_subsystem: str,
+    suppressed_until: datetime,
+    reason: str,
+    resource_type: str | None = None,
+    resource_id: str | None = None,
+    max_items: int = 100,
+    actor_type: str = "TENANT_USER",
+    request_id: str | None = None,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Atomically suppress matching active TENANT incidents for a planned maintenance scope.
+
+    - Locks matching incidents in canonical `id ASC` order via `FOR UPDATE`.
+    - Suppresses only `OPEN`, `ACKNOWLEDGED`, and `INVESTIGATING` rows.
+    - Appends one immutable `SUPPRESSED` event and atomically enqueues eligible notifications
+      for each affected incident in the same transaction (all-or-nothing rollback on failure).
+    """
+    clean_reason = _require_non_empty_reason(reason, "suppress")
+    if source_subsystem not in VALID_SUBSYSTEMS:
+        raise IncidentTransitionError(f"Unsupported source_subsystem: {source_subsystem!r}.")
+    if suppressed_until.tzinfo is None or suppressed_until.utcoffset() is None:
+        raise IncidentTransitionError("suppressed_until must be timezone-aware.")
+
+    clean_rtype = resource_type.strip() if resource_type is not None else None
+    clean_rid = resource_id.strip() if resource_id is not None else None
+    if clean_rid and not clean_rtype:
+        raise IncidentTransitionError("resource_type is required when resource_id is specified.")
+
+    eff_limit = max(1, min(max_items, 200))
+    eff_actor, actor_uid = _resolve_actor(tenant_ctx, actor_type=actor_type)
+    eff_settings = settings or get_settings()
+    max_hours = max(1, eff_settings.incident_max_suppression_hours)
+
+    affected_ids: list[UUID] = []
+    with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        db_now = _db_clock_now(session)
+        if suppressed_until <= db_now:
+            raise IncidentTransitionError("suppressed_until must be in the future.")
+        if suppressed_until > db_now + timedelta(hours=max_hours):
+            raise IncidentTransitionError(
+                f"suppressed_until cannot exceed the maximum suppression window of {max_hours}h."
+            )
+
+        stmt = select(OperationalIncident).where(
+            OperationalIncident.scope == "TENANT",
+            OperationalIncident.tenant_id == tenant_ctx.tenant_id,
+            OperationalIncident.source_subsystem == source_subsystem,
+            OperationalIncident.status.in_(_SUPPRESSIBLE_STATUSES),
+        )
+        if clean_rtype:
+            stmt = stmt.where(OperationalIncident.resource_type == clean_rtype)
+        if clean_rid:
+            stmt = stmt.where(OperationalIncident.resource_id == clean_rid)
+
+        incidents = list(
+            session.scalars(
+                stmt.order_by(OperationalIncident.id.asc()).limit(eff_limit).with_for_update()
+            ).all()
+        )
+
+        for inc in incidents:
+            if "SUPPRESSED" not in ALLOWED_LIFECYCLE_TRANSITIONS.get(inc.status, frozenset()):
+                continue
+            prior = inc.status
+            inc.status = "SUPPRESSED"
+            inc.suppressed_until = suppressed_until
+            inc.updated_at = db_now
+            _append_incident_event(
+                session,
+                incident=inc,
+                event_type="SUPPRESSED",
+                actor_type=eff_actor,
+                actor_user_id=actor_uid,
+                status_before=prior,
+                status_after="SUPPRESSED",
+                reason=clean_reason,
+                details_json={
+                    "suppressed_until": suppressed_until.isoformat(),
+                    "scoped_maintenance": True,
+                    "source_subsystem": source_subsystem,
+                    "resource_type": clean_rtype,
+                    "resource_id": clean_rid,
+                },
+                request_id=request_id,
+                settings=eff_settings,
+            )
+            affected_ids.append(inc.id)
+
+        session.flush()
+
+    return {
+        "tenant_id": tenant_ctx.tenant_id,
+        "source_subsystem": source_subsystem,
+        "resource_type": clean_rtype,
+        "resource_id": clean_rid,
+        "suppressed_count": len(affected_ids),
+        "incident_ids": affected_ids,
+    }
