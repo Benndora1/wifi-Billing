@@ -450,7 +450,7 @@ def test_m12_9_2_isolation_registered_customer_safety_audit_and_outcomes(
         )
     assert len(adapter.calls) == calls_before
 
-    replayed_intent, _ = initiate_portal_stk_push_payment(
+    replayed_res = initiate_portal_stk_push_payment(
         m12_9_2_session_factory,
         settings=settings,
         adapter=adapter,
@@ -459,7 +459,8 @@ def test_m12_9_2_isolation_registered_customer_safety_audit_and_outcomes(
         internet_package_id=pkg_a_id,
         payer_phone_e164=phone,
     )
-    assert replayed_intent.status == "INITIATING"
+    assert replayed_res.intent.status == "INITIATING"
+    assert replayed_res.status_token is None and replayed_res.claim_token is None
     assert len(adapter.calls) == calls_before
 
 
@@ -479,7 +480,7 @@ def test_m12_9_2_concurrent_idempotency_and_distinct_purchases_real_postgres(
     adapter_same = _RecordingStkAdapter(mode="accept", delay_seconds=0.1)
 
     def _run_same(_idx: int) -> UUID:
-        intent, _ = initiate_portal_stk_push_payment(
+        res = initiate_portal_stk_push_payment(
             m12_9_2_session_factory,
             settings=settings,
             adapter=adapter_same,
@@ -488,7 +489,7 @@ def test_m12_9_2_concurrent_idempotency_and_distinct_purchases_real_postgres(
             internet_package_id=pkg_a_id,
             payer_phone_e164="+254711000111",
         )
-        return intent.id
+        return res.intent.id
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         results = list(pool.map(_run_same, range(5)))
@@ -512,7 +513,7 @@ def test_m12_9_2_concurrent_idempotency_and_distinct_purchases_real_postgres(
     adapter_distinct = _RecordingStkAdapter(mode="accept")
 
     def _run_distinct(idx: int) -> UUID:
-        intent, _ = initiate_portal_stk_push_payment(
+        res = initiate_portal_stk_push_payment(
             m12_9_2_session_factory,
             settings=settings,
             adapter=adapter_distinct,
@@ -521,7 +522,7 @@ def test_m12_9_2_concurrent_idempotency_and_distinct_purchases_real_postgres(
             internet_package_id=pkg_a_id,
             payer_phone_e164=f"+25472200010{idx}",
         )
-        return intent.id
+        return res.intent.id
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         distinct_ids = list(pool.map(_run_distinct, range(3)))
@@ -808,7 +809,7 @@ def test_m12_9_2_l1_stale_initiating_reconciliation_on_replay_without_retry(
         session.flush()
 
     # Replay 1: transitions stale INITIATING -> RECONCILIATION_REQUIRED without calling Daraja
-    replayed1, _ = initiate_portal_stk_push_payment(
+    replayed1 = initiate_portal_stk_push_payment(
         m12_9_2_session_factory,
         settings=settings,
         adapter=adapter,
@@ -817,12 +818,12 @@ def test_m12_9_2_l1_stale_initiating_reconciliation_on_replay_without_retry(
         internet_package_id=pkg_id,
         payer_phone_e164=phone,
     )
-    assert replayed1.id == intent_id
-    assert replayed1.status == "RECONCILIATION_REQUIRED"
+    assert replayed1.intent.id == intent_id
+    assert replayed1.intent.status == "RECONCILIATION_REQUIRED"
     assert len(adapter.calls) == 0
 
     # Replay 2: idempotent, still 1 OPEN reconciliation row and 0 Daraja calls
-    replayed2, _ = initiate_portal_stk_push_payment(
+    replayed2 = initiate_portal_stk_push_payment(
         m12_9_2_session_factory,
         settings=settings,
         adapter=adapter,
@@ -831,7 +832,7 @@ def test_m12_9_2_l1_stale_initiating_reconciliation_on_replay_without_retry(
         internet_package_id=pkg_id,
         payer_phone_e164=phone,
     )
-    assert replayed2.status == "RECONCILIATION_REQUIRED"
+    assert replayed2.intent.status == "RECONCILIATION_REQUIRED"
     assert len(adapter.calls) == 0
 
     with tenant_scoped_transaction(m12_9_2_session_factory, ctx) as session:

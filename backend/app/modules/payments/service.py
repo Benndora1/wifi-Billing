@@ -29,9 +29,10 @@ from app.integrations.payments.base import (
     StkPushRequest,
 )
 from app.modules.audit.models import AuditLog
-from app.modules.customers.models import Customer
+from app.modules.customers.models import Customer, NetworkAccount
 from app.modules.identity.service import AuthError, ConflictError, _internal_auth_system_tx
-from app.modules.packages.models import InternetPackage
+from app.modules.network.models import NetworkSession
+from app.modules.packages.models import InternetPackage, PackageSnapshot
 from app.modules.packages.service import create_package_snapshot, create_package_snapshot_in_tx
 from app.modules.payments.models import (
     OutboxEvent,
@@ -42,7 +43,15 @@ from app.modules.payments.models import (
     PaymentIntent,
     PaymentReconciliation,
     PaymentRefund,
+    PortalCredentialClaim,
     Receipt,
+)
+from app.modules.radius.models import RadCheck
+from app.modules.radius.service import format_mikrotik_rate_limit
+from app.modules.subscriptions.models import (
+    ProvisioningJob,
+    Subscription,
+    SubscriptionAllocation,
 )
 
 _MPESA_RECEIPT_RE = re.compile(r"^[A-Z0-9]{6,32}$")
@@ -397,6 +406,44 @@ def _acquire_stk_idempotency_lock(
 
 
 STALE_INITIATING_GRACE_SECONDS = 120
+CLAIM_RECOVERY_WINDOW_SECONDS = 60
+CLAIM_MAX_DISCLOSURES = 2
+PAID_TOKEN_MAX_LIFETIME_MINUTES = 60
+
+
+@dataclass(frozen=True, slots=True)
+class PortalStkInitiationResult:
+    intent: PaymentIntent
+    package_name: str
+    status_token: str | None = None
+    claim_token: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PortalPaymentStatusResult:
+    payment_intent_id: UUID
+    portal_status: str
+    package_name: str
+    expected_amount: Decimal
+    currency_code: str
+    rate_limit: str | None
+    session_timeout_seconds: int | None
+    expires_at: datetime | None
+    credentials_ready: bool
+    credentials_claimed: bool
+    status_token_expires_at: datetime
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class PortalCredentialClaimResult:
+    hotspot_username: str
+    hotspot_password: str
+    package_name: str
+    rate_limit: str
+    session_timeout_seconds: int | None
+    expires_at: datetime | None
+    message: str
 
 
 def initiate_portal_stk_push_payment(
@@ -413,7 +460,7 @@ def initiate_portal_stk_push_payment(
     client_ip: str | None = None,
     stale_initiating_grace_seconds: int = STALE_INITIATING_GRACE_SECONDS,
     _crash_after_tx1: bool = False,
-) -> tuple[PaymentIntent, str]:
+) -> PortalStkInitiationResult:
     """Initiate an unauthenticated captive-portal M-Pesa STK Push strictly server-authoritatively.
 
     Security & concurrency invariants:
@@ -566,7 +613,12 @@ def initiate_portal_stk_push_payment(
                     )
                     session.flush()
                     session.refresh(existing)
-            return existing, pkg_name
+            return PortalStkInitiationResult(
+                intent=existing,
+                package_name=pkg_name,
+                status_token=None,
+                claim_token=None,
+            )
 
         # Create isolated GUEST customer per logical purchase (never link to REGISTERED customer).
         guest = Customer(
@@ -592,6 +644,7 @@ def initiate_portal_stk_push_payment(
         internal_ref = f"WF{secrets.token_hex(5).upper()}"
 
         # Explicit lifecycle: CREATED -> INITIATING committed before external Daraja I/O.
+        intent_expires_at = datetime.now(UTC) + timedelta(minutes=15)
         intent = PaymentIntent(
             tenant_id=portal_ctx.tenant_id,
             gateway_account_id=gateway.id,
@@ -605,11 +658,27 @@ def initiate_portal_stk_push_payment(
             payer_phone_e164=clean_phone,
             provider_code=gateway.provider_code,
             status="CREATED",
-            expires_at=datetime.now(UTC) + timedelta(minutes=15),
+            expires_at=intent_expires_at,
         )
         session.add(intent)
         session.flush()
         intent.status = "INITIATING"
+        session.flush()
+
+        # M12.9.3: Create durable PortalCredentialClaim with two distinct opaque tokens
+        # (status_token for GET /status; claim_token for POST /claim-credentials).
+        raw_status_token = secrets.token_urlsafe(32)
+        raw_claim_token = secrets.token_urlsafe(32)
+        claim = PortalCredentialClaim(
+            tenant_id=portal_ctx.tenant_id,
+            payment_intent_id=intent.id,
+            status="UNCLAIMED",
+            status_token_hash=_hash_secret(raw_status_token),
+            claim_token_hash=_hash_secret(raw_claim_token),
+            status_token_expires_at=intent_expires_at,
+            claim_token_expires_at=intent_expires_at,
+        )
+        session.add(claim)
         session.flush()
         intent_id = intent.id
 
@@ -697,7 +766,394 @@ def initiate_portal_stk_push_payment(
                 },
             )
         )
-        return locked_intent, pkg_name
+        return PortalStkInitiationResult(
+            intent=locked_intent,
+            package_name=pkg_name,
+            status_token=raw_status_token,
+            claim_token=raw_claim_token,
+        )
+
+
+def _evaluate_portal_intent_state_in_tx(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    intent: PaymentIntent,
+) -> tuple[
+    str,
+    Payment | None,
+    Subscription | None,
+    PackageSnapshot | None,
+    tuple[NetworkAccount, str] | None,
+]:
+    """Authoritatively derive public portal status from verified payment & RADIUS provisioning."""
+    snapshot = (
+        session.get(PackageSnapshot, intent.package_snapshot_id)
+        if intent.package_snapshot_id is not None
+        else None
+    )
+
+    if intent.status in ("CREATED", "INITIATING", "PENDING_CONFIRMATION"):
+        return "PENDING", None, None, snapshot, None
+    if intent.status in ("FAILED", "EXPIRED"):
+        return "FAILED", None, None, snapshot, None
+    if intent.status == "RECONCILIATION_REQUIRED":
+        return "RECONCILIATION_REQUIRED", None, None, snapshot, None
+
+    # intent.status == "CONFIRMED": verify Payment -> Subscription -> ACTIVATE_RADIUS -> RadCheck
+    payment = session.scalar(
+        select(Payment).where(
+            Payment.tenant_id == tenant_id,
+            Payment.payment_intent_id == intent.id,
+        )
+    )
+    if payment is None:
+        return "CONFIRMED", None, None, snapshot, None
+
+    alloc = session.scalar(
+        select(PaymentAllocation).where(
+            PaymentAllocation.tenant_id == tenant_id,
+            PaymentAllocation.payment_id == payment.id,
+            PaymentAllocation.allocation_type == "PACKAGE_PURCHASE",
+        )
+    )
+    if alloc is None:
+        return "CONFIRMED", payment, None, snapshot, None
+
+    sub_link = session.scalar(
+        select(SubscriptionAllocation).where(
+            SubscriptionAllocation.tenant_id == tenant_id,
+            SubscriptionAllocation.payment_allocation_id == alloc.id,
+        )
+    )
+    if sub_link is None:
+        return "CONFIRMED", payment, None, snapshot, None
+
+    sub = session.get(Subscription, sub_link.subscription_id)
+    if sub is None:
+        return "CONFIRMED", payment, None, snapshot, None
+
+    if snapshot is None:
+        snapshot = session.get(PackageSnapshot, sub.package_snapshot_id)
+
+    job = session.scalar(
+        select(ProvisioningJob)
+        .where(
+            ProvisioningJob.tenant_id == tenant_id,
+            ProvisioningJob.subscription_id == sub.id,
+            ProvisioningJob.job_type == "ACTIVATE_RADIUS",
+        )
+        .order_by(ProvisioningJob.created_at.desc())
+        .limit(1)
+    )
+    if job is None or job.status in ("PENDING", "RUNNING", "PARTIAL_RETRY"):
+        return "PROVISIONING", payment, sub, snapshot, None
+    if job.status in ("FAILED", "DEAD_LETTER"):
+        return "RECONCILIATION_REQUIRED", payment, sub, snapshot, None
+
+    if job.status == "SUCCEEDED" and sub.status in ("ACTIVE", "READY_FOR_FIRST_USE"):
+        customer = session.get(Customer, sub.customer_id)
+        account = session.get(NetworkAccount, sub.network_account_id)
+        if customer is not None and customer.customer_type == "GUEST" and account is not None:
+            pw_row = session.scalar(
+                select(RadCheck).where(
+                    RadCheck.tenant_id == tenant_id,
+                    RadCheck.network_account_id == account.id,
+                    RadCheck.attribute == "Cleartext-Password",
+                )
+            )
+            if pw_row is not None and pw_row.value:
+                return "ACTIVE", payment, sub, snapshot, (account, pw_row.value)
+
+    return "PROVISIONING", payment, sub, snapshot, None
+
+
+def get_portal_payment_status(
+    session_factory: sessionmaker[Session],
+    *,
+    tenant_slug: str,
+    payment_intent_id: UUID,
+    status_token: str,
+) -> PortalPaymentStatusResult:
+    """Return authoritative captive-portal payment/provisioning status (NEVER returns password).
+
+    Statefulness note: When payment is CONFIRMED and the claim is still UNCLAIMED, this
+    endpoint deliberately slides `status_token_expires_at` / `claim_token_expires_at` forward
+    by 15 minutes up to a hard ceiling of `payment.received_at + 60 minutes` under `FOR UPDATE`
+    so delayed provisioning never locks out a paying customer. Zero payment or provisioning
+    records are mutated.
+    """
+    clean_token = status_token.strip()
+    if not clean_token:
+        raise AuthError(
+            "Invalid or expired status token.",
+            status_code=401,
+            code="PORTAL_STATUS_TOKEN_INVALID",
+        )
+
+    from app.modules.vouchers.service import _resolve_active_public_tenant
+
+    with _internal_auth_system_tx(session_factory) as session:
+        tenant = _resolve_active_public_tenant(session, tenant_slug)
+        portal_ctx = PublicPortalTenantContext(tenant_id=tenant.id, tenant_slug=tenant.slug)
+
+    token_hash = _hash_secret(clean_token)
+    with public_portal_tenant_transaction(session_factory, portal_ctx) as session:
+        db_now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
+        claim = session.scalar(
+            select(PortalCredentialClaim)
+            .where(
+                PortalCredentialClaim.tenant_id == portal_ctx.tenant_id,
+                PortalCredentialClaim.payment_intent_id == payment_intent_id,
+            )
+            .with_for_update()
+        )
+        if (
+            claim is None
+            or not hmac.compare_digest(claim.status_token_hash, token_hash)
+            or db_now > claim.status_token_expires_at
+        ):
+            raise AuthError(
+                "Invalid or expired status token.",
+                status_code=401,
+                code="PORTAL_STATUS_TOKEN_INVALID",
+            )
+
+        intent = session.get(PaymentIntent, payment_intent_id)
+        if intent is None:
+            raise AuthError(
+                "Invalid or expired status token.",
+                status_code=401,
+                code="PORTAL_STATUS_TOKEN_INVALID",
+            )
+
+        portal_status, payment, sub, snapshot, _creds = _evaluate_portal_intent_state_in_tx(
+            session, tenant_id=portal_ctx.tenant_id, intent=intent
+        )
+
+        # Bounded sliding token renewal ONLY after payment confirmation while unclaimed.
+        if (
+            intent.status == "CONFIRMED"
+            and payment is not None
+            and portal_status in ("CONFIRMED", "PROVISIONING", "ACTIVE")
+            and claim.status == "UNCLAIMED"
+        ):
+            hard_ceiling = payment.received_at + timedelta(
+                minutes=PAID_TOKEN_MAX_LIFETIME_MINUTES
+            )
+            proposed = min(db_now + timedelta(minutes=15), hard_ceiling)
+            if proposed > claim.status_token_expires_at:
+                claim.status_token_expires_at = proposed
+                claim.claim_token_expires_at = max(claim.claim_token_expires_at, proposed)
+                session.flush()
+
+        rate_limit = (
+            format_mikrotik_rate_limit(
+                upload_kbps=snapshot.upload_kbps, download_kbps=snapshot.download_kbps
+            )
+            if snapshot is not None
+            else None
+        )
+        timeout_sec = (
+            snapshot.validity_minutes * 60
+            if snapshot is not None and snapshot.validity_minutes
+            else None
+        )
+        pkg_name = snapshot.package_name if snapshot is not None else "Wi-Fi Package"
+        sub_expires = sub.expires_at if sub is not None else None
+
+        msg_map = {
+            "PENDING": "Waiting for M-Pesa payment confirmation.",
+            "CONFIRMED": "Payment verified. Preparing your Wi-Fi access...",
+            "PROVISIONING": "Provisioning your Wi-Fi session...",
+            "ACTIVE": "Wi-Fi access is ready. Claim credentials to connect.",
+            "FAILED": intent.failure_reason or "Payment failed or expired.",
+            "RECONCILIATION_REQUIRED": (
+                "Payment requires operator verification. Please contact hotspot support."
+            ),
+        }
+
+        return PortalPaymentStatusResult(
+            payment_intent_id=intent.id,
+            portal_status=portal_status,
+            package_name=pkg_name,
+            expected_amount=intent.expected_amount,
+            currency_code=intent.currency_code,
+            rate_limit=rate_limit,
+            session_timeout_seconds=timeout_sec,
+            expires_at=sub_expires,
+            credentials_ready=(portal_status == "ACTIVE" and claim.status == "UNCLAIMED"),
+            credentials_claimed=(claim.status == "CLAIMED"),
+            status_token_expires_at=claim.status_token_expires_at,
+            message=msg_map.get(portal_status, "Checking payment status..."),
+        )
+
+
+def claim_portal_credentials(
+    session_factory: sessionmaker[Session],
+    *,
+    tenant_slug: str,
+    payment_intent_id: UUID,
+    claim_token: str,
+    claim_idempotency_key: str,
+    request_id: str | None = None,
+    client_ip: str | None = None,
+) -> PortalCredentialClaimResult:
+    """Atomically claim ephemeral hotspot credentials for a verified, provisioned portal purchase.
+
+    - Requires the dedicated `claim_token` (distinct from `status_token`).
+    - Serializes concurrent claims via `SELECT ... FOR UPDATE` on `portal_credential_claims`.
+    - Succeeds ONLY when `portal_status == 'ACTIVE'` (verified payment + succeeded RADIUS job).
+    - Allows at most 1 bounded lost-response recovery retry within 60 seconds with the exact
+      same `X-Claim-Idempotency-Key` and zero `NetworkSession` rows; all other retries fail
+      permanently with 410 GONE (`CREDENTIALS_ALREADY_CLAIMED`).
+    """
+    clean_token = claim_token.strip()
+    clean_nonce = claim_idempotency_key.strip()
+    if not clean_token:
+        raise AuthError(
+            "Invalid or expired credential claim token.",
+            status_code=401,
+            code="PORTAL_CLAIM_TOKEN_INVALID",
+        )
+    if not clean_nonce or len(clean_nonce) > 128:
+        raise AuthError(
+            "X-Claim-Idempotency-Key header is required (1–128 characters).",
+            status_code=400,
+            code="MISSING_CLAIM_IDEMPOTENCY_KEY",
+        )
+
+    from app.modules.vouchers.service import _resolve_active_public_tenant
+
+    with _internal_auth_system_tx(session_factory) as session:
+        tenant = _resolve_active_public_tenant(session, tenant_slug)
+        portal_ctx = PublicPortalTenantContext(tenant_id=tenant.id, tenant_slug=tenant.slug)
+
+    token_hash = _hash_secret(clean_token)
+    with public_portal_tenant_transaction(session_factory, portal_ctx) as session:
+        db_now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
+        claim = session.scalar(
+            select(PortalCredentialClaim)
+            .where(
+                PortalCredentialClaim.tenant_id == portal_ctx.tenant_id,
+                PortalCredentialClaim.payment_intent_id == payment_intent_id,
+            )
+            .with_for_update()
+        )
+        if (
+            claim is None
+            or not hmac.compare_digest(claim.claim_token_hash, token_hash)
+            or db_now > claim.claim_token_expires_at
+        ):
+            raise AuthError(
+                "Invalid or expired credential claim token.",
+                status_code=401,
+                code="PORTAL_CLAIM_TOKEN_INVALID",
+            )
+
+        if claim.status == "REVOKED":
+            raise AuthError(
+                "Credential claim has been revoked.",
+                status_code=410,
+                code="CREDENTIALS_REVOKED",
+            )
+
+        intent = session.get(PaymentIntent, payment_intent_id)
+        if intent is None:
+            raise AuthError(
+                "Invalid or expired credential claim token.",
+                status_code=401,
+                code="PORTAL_CLAIM_TOKEN_INVALID",
+            )
+
+        portal_status, _payment, sub, snapshot, creds = _evaluate_portal_intent_state_in_tx(
+            session, tenant_id=portal_ctx.tenant_id, intent=intent
+        )
+        if portal_status != "ACTIVE" or creds is None or snapshot is None:
+            raise AuthError(
+                "Wi-Fi credentials are not ready yet; payment and provisioning must finish first.",
+                status_code=409,
+                code="CREDENTIALS_NOT_READY",
+            )
+
+        account, hotspot_password = creds
+        is_recovery_replay = False
+
+        if claim.status == "UNCLAIMED":
+            claim.status = "CLAIMED"
+            claim.claim_nonce = clean_nonce
+            claim.claim_attempts = 1
+            claim.first_claimed_at = db_now
+            claim.last_claimed_at = db_now
+        elif claim.status == "CLAIMED":
+            has_session = (
+                session.scalar(
+                    select(NetworkSession.id)
+                    .where(
+                        NetworkSession.tenant_id == portal_ctx.tenant_id,
+                        NetworkSession.network_account_id == account.id,
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+            within_window = (
+                claim.first_claimed_at is not None
+                and db_now <= claim.first_claimed_at + timedelta(
+                    seconds=CLAIM_RECOVERY_WINDOW_SECONDS
+                )
+            )
+            same_nonce = claim.claim_nonce is not None and hmac.compare_digest(
+                claim.claim_nonce, clean_nonce
+            )
+            if (
+                same_nonce
+                and within_window
+                and claim.claim_attempts < CLAIM_MAX_DISCLOSURES
+                and not has_session
+            ):
+                claim.claim_attempts += 1
+                claim.last_claimed_at = db_now
+                is_recovery_replay = True
+            else:
+                raise AuthError(
+                    "Wi-Fi credentials for this purchase have already been claimed.",
+                    status_code=410,
+                    code="CREDENTIALS_ALREADY_CLAIMED",
+                )
+
+        session.add(
+            AuditLog(
+                tenant_id=portal_ctx.tenant_id,
+                actor_user_id=None,
+                action="portal.credentials_claimed",
+                resource_type="payment_intent",
+                resource_id=str(intent.id),
+                request_id=request_id,
+                ip_address=client_ip,
+                metadata_json={
+                    "actor_type": "CAPTIVE_PORTAL_GUEST",
+                    "tenant_slug": portal_ctx.tenant_slug,
+                    "claim_attempt": claim.claim_attempts,
+                    "recovery_replay": is_recovery_replay,
+                },
+            )
+        )
+        session.flush()
+
+        rate_limit = format_mikrotik_rate_limit(
+            upload_kbps=snapshot.upload_kbps, download_kbps=snapshot.download_kbps
+        )
+        timeout_sec = snapshot.validity_minutes * 60 if snapshot.validity_minutes else None
+        return PortalCredentialClaimResult(
+            hotspot_username=account.username,
+            hotspot_password=hotspot_password,
+            package_name=snapshot.package_name,
+            rate_limit=rate_limit,
+            session_timeout_seconds=timeout_sec,
+            expires_at=sub.expires_at if sub is not None else None,
+            message="Wi-Fi credentials issued. Completing hotspot login...",
+        )
 
 
 def _settle_confirmed_provider_payment(

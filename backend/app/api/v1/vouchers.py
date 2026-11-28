@@ -3,7 +3,7 @@ from functools import lru_cache
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.v1.payments import get_payment_adapter
@@ -15,9 +15,15 @@ from app.modules.identity.dependencies import (
     require_tenant_permission,
 )
 from app.modules.identity.service import AuthError
-from app.modules.payments.service import initiate_portal_stk_push_payment
+from app.modules.payments.service import (
+    claim_portal_credentials,
+    get_portal_payment_status,
+    initiate_portal_stk_push_payment,
+)
 from app.modules.vouchers.models import Voucher, VoucherBatch
 from app.modules.vouchers.schemas import (
+    PortalCredentialClaimResponse,
+    PortalPaymentStatusResponse,
     PortalStkPushRequest,
     PortalStkPushResponse,
     PublicPortalConfigResponse,
@@ -296,6 +302,7 @@ def portal_initiate_stk_push_endpoint(
     tenant_slug: str,
     payload: PortalStkPushRequest,
     request: Request,
+    response: Response,
     session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
     settings: Annotated[Settings, Depends(get_settings)],
     adapter: Annotated[PaymentProviderAdapter, Depends(get_payment_adapter)],
@@ -337,7 +344,7 @@ def portal_initiate_stk_push_endpoint(
         )
 
     try:
-        intent, package_name = initiate_portal_stk_push_payment(
+        result = initiate_portal_stk_push_payment(
             session_factory,
             settings=settings,
             adapter=adapter,
@@ -353,6 +360,7 @@ def portal_initiate_stk_push_endpoint(
         _raise_http(exc)
         raise  # pragma: no cover
 
+    intent = result.intent
     if intent.status == "PENDING_CONFIRMATION":
         msg = "M-Pesa payment prompt sent. Please enter your M-Pesa PIN to complete payment."
     elif intent.status == "RECONCILIATION_REQUIRED":
@@ -365,13 +373,123 @@ def portal_initiate_stk_push_endpoint(
     else:
         msg = intent.failure_reason or "Unable to initiate M-Pesa payment."
 
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
     return PortalStkPushResponse(
         payment_intent_id=intent.id,
         internal_reference=intent.internal_reference,
         status=intent.status,
-        package_name=package_name,
+        package_name=result.package_name,
         expected_amount=intent.expected_amount,
         currency_code=intent.currency_code,
         expires_at=intent.expires_at,
         message=msg,
+        status_token=result.status_token,
+        claim_token=result.claim_token,
+    )
+
+
+@portal_router.get(
+    "/{tenant_slug}/payments/intents/{intent_id}/status",
+    response_model=PortalPaymentStatusResponse,
+)
+def portal_payment_status_endpoint(
+    tenant_slug: str,
+    intent_id: UUID,
+    response: Response,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    status_token: Annotated[str | None, Header(alias="X-Portal-Status-Token")] = None,
+) -> PortalPaymentStatusResponse:
+    """Return authoritative payment & provisioning status (never exposes RADIUS credentials)."""
+    if not status_token or not status_token.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "PORTAL_STATUS_TOKEN_INVALID",
+                "message": "X-Portal-Status-Token header is required.",
+            },
+        )
+    try:
+        res = get_portal_payment_status(
+            session_factory,
+            tenant_slug=tenant_slug,
+            payment_intent_id=intent_id,
+            status_token=status_token,
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    return PortalPaymentStatusResponse(
+        payment_intent_id=res.payment_intent_id,
+        portal_status=res.portal_status,
+        package_name=res.package_name,
+        expected_amount=res.expected_amount,
+        currency_code=res.currency_code,
+        rate_limit=res.rate_limit,
+        session_timeout_seconds=res.session_timeout_seconds,
+        expires_at=res.expires_at,
+        credentials_ready=res.credentials_ready,
+        credentials_claimed=res.credentials_claimed,
+        status_token_expires_at=res.status_token_expires_at,
+        message=res.message,
+    )
+
+
+@portal_router.post(
+    "/{tenant_slug}/payments/intents/{intent_id}/claim-credentials",
+    response_model=PortalCredentialClaimResponse,
+)
+def portal_claim_credentials_endpoint(
+    tenant_slug: str,
+    intent_id: UUID,
+    request: Request,
+    response: Response,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    claim_token: Annotated[str | None, Header(alias="X-Portal-Claim-Token")] = None,
+    claim_idempotency_key: Annotated[str | None, Header(alias="X-Claim-Idempotency-Key")] = None,
+) -> PortalCredentialClaimResponse:
+    """Atomically claim provisioned hotspot credentials (strictly Cache-Control: no-store)."""
+    if not claim_token or not claim_token.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "PORTAL_CLAIM_TOKEN_INVALID",
+                "message": "X-Portal-Claim-Token header is required.",
+            },
+        )
+    if not claim_idempotency_key or not claim_idempotency_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "MISSING_CLAIM_IDEMPOTENCY_KEY",
+                "message": "X-Claim-Idempotency-Key header is required.",
+            },
+        )
+    try:
+        res = claim_portal_credentials(
+            session_factory,
+            tenant_slug=tenant_slug,
+            payment_intent_id=intent_id,
+            claim_token=claim_token,
+            claim_idempotency_key=claim_idempotency_key,
+            request_id=request.headers.get("X-Request-ID"),
+            client_ip=_client_ip(request),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    return PortalCredentialClaimResponse(
+        hotspot_username=res.hotspot_username,
+        hotspot_password=res.hotspot_password,
+        package_name=res.package_name,
+        rate_limit=res.rate_limit,
+        session_timeout_seconds=res.session_timeout_seconds,
+        expires_at=res.expires_at,
+        message=res.message,
     )

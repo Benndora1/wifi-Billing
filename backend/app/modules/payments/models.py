@@ -445,3 +445,59 @@ class OutboxEvent(UUIDPrimaryKeyMixin, Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
     )
+
+
+class PortalCredentialClaim(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Durable tenant-scoped status & credential-claim record for captive-portal purchases.
+
+    Stores SHA-256 hashes of two conceptually and cryptographically separate opaque bearer
+    tokens (`status_token_hash` for status polling; `claim_token_hash` for credential claim).
+    Protected by FORCE RLS with no DELETE policy.
+    """
+
+    __tablename__ = "portal_credential_claims"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "payment_intent_id",
+            name="uq_portal_credential_claims_tenant_intent",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "payment_intent_id"],
+            ["payment_intents.tenant_id", "payment_intents.id"],
+            ondelete="RESTRICT",
+            name="fk_portal_credential_claims_tenant_intent",
+        ),
+        CheckConstraint(
+            "status IN ('UNCLAIMED', 'CLAIMED', 'REVOKED')",
+            name="pcc_status_valid",
+        ),
+        CheckConstraint("claim_attempts >= 0", name="pcc_claim_attempts_non_neg"),
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    payment_intent_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="UNCLAIMED")
+    status_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    claim_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status_token_expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    claim_token_expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    claim_nonce: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    claim_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    first_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

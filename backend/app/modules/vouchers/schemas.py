@@ -116,6 +116,8 @@ class PortalStkPushResponse(BaseModel):
     """Minimal safe public response for captive-portal STK Push initiation.
 
     Never exposes customer_id, gateway_account_id, Daraja credentials, or internal metadata.
+    `status_token` and `claim_token` are two distinct opaque bearer tokens returned ONLY on
+    initial creation (omitted on Idempotency-Key replays).
     """
 
     payment_intent_id: UUID
@@ -125,4 +127,35 @@ class PortalStkPushResponse(BaseModel):
     expected_amount: Decimal
     currency_code: str
     expires_at: datetime
+    message: str
+    status_token: str | None = None
+    claim_token: str | None = None
+
+
+class PortalPaymentStatusResponse(BaseModel):
+    """Authoritative public payment & provisioning status (NEVER includes hotspot password)."""
+
+    payment_intent_id: UUID
+    portal_status: str
+    package_name: str
+    expected_amount: Decimal
+    currency_code: str
+    rate_limit: str | None = None
+    session_timeout_seconds: int | None = None
+    expires_at: datetime | None = None
+    credentials_ready: bool
+    credentials_claimed: bool
+    status_token_expires_at: datetime
+    message: str
+
+
+class PortalCredentialClaimResponse(BaseModel):
+    """One-time / bounded-recovery hotspot credential handoff payload (Cache-Control: no-store)."""
+
+    hotspot_username: str
+    hotspot_password: str
+    package_name: str
+    rate_limit: str
+    session_timeout_seconds: int | None = None
+    expires_at: datetime | None = None
     message: str
