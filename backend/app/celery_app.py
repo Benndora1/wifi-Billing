@@ -1,0 +1,195 @@
+"""Milestone 12.10.2: Celery application entrypoint, beat schedule, and worker lifecycle wiring.
+
+Thin task wrappers that delegate strictly to existing tenant-scoped / platform-worker services
+(zero duplicated business logic, zero BYPASSRLS).
+"""
+
+import logging
+from typing import Any
+from uuid import uuid4
+
+from celery import Celery  # type: ignore[import-untyped]
+
+from app.core.config import get_settings
+from app.db.session import get_session_factory
+from app.db.tenant_context import VerifiedPlatformWorkerContext
+from app.integrations.radius.coa import RadclientCoaAdapter
+from app.modules.monitoring.alerting_service import deliver_platform_notifications
+from app.modules.monitoring.incident_service import (
+    evaluate_platform_sla_escalations,
+    expire_platform_suppressed_incidents,
+)
+from app.modules.monitoring.worker_lifecycle import attach_celery_lifecycle_hooks
+from app.modules.subscriptions.service import (
+    discover_tenants_with_due_subscriptions,
+    discover_tenants_with_pending_outbox,
+    process_tenant_outbox_events,
+    sweep_due_subscriptions_for_tenant,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def create_celery_app() -> Celery:
+    settings = get_settings()
+    app = Celery(
+        "wiflow",
+        broker=settings.redis_url,
+        backend=settings.redis_url,
+    )
+    app.conf.update(
+        task_serializer="json",
+        accept_content=["json"],
+        result_serializer="json",
+        timezone="UTC",
+        enable_utc=True,
+        task_acks_late=True,
+        worker_prefetch_multiplier=1,
+        beat_schedule={
+            "sweep-payment-outbox-every-5s": {
+                "task": "wiflow.sweep_payment_outbox",
+                "schedule": 5.0,
+            },
+            "sweep-due-subscriptions-every-60s": {
+                "task": "wiflow.sweep_due_subscriptions",
+                "schedule": 60.0,
+            },
+            "deliver-platform-notifications-every-30s": {
+                "task": "wiflow.deliver_platform_notifications",
+                "schedule": 30.0,
+            },
+            "sweep-platform-sla-and-suppressions-every-60s": {
+                "task": "wiflow.sweep_platform_sla_and_suppressions",
+                "schedule": 60.0,
+            },
+        },
+    )
+    return app
+
+
+celery_app = create_celery_app()
+
+# Register worker_ready / worker_shutdown heartbeat hooks (inactive until a Celery worker boots).
+attach_celery_lifecycle_hooks(
+    get_session_factory(),
+    worker_name="wiflow-celery-worker",
+    worker_type="GENERAL",
+)
+
+
+@celery_app.task(name="wiflow.sweep_payment_outbox")  # type: ignore[misc]
+def sweep_payment_outbox_task(limit: int = 100, max_events_per_tenant: int = 50) -> dict[str, Any]:
+    """Discover tenants with pending payment outbox events and provision under tenant RLS."""
+    settings = get_settings()
+    session_factory = get_session_factory()
+    coa_adapter = RadclientCoaAdapter()
+
+    tenant_ids = discover_tenants_with_pending_outbox(session_factory, limit=limit)
+    tenants_processed = 0
+    total_events = 0
+    errors = 0
+
+    for tenant_id in tenant_ids:
+        try:
+            result = process_tenant_outbox_events(
+                session_factory,
+                settings=settings,
+                coa_adapter=coa_adapter,
+                tenant_id=tenant_id,
+                max_events=max_events_per_tenant,
+            )
+            tenants_processed += 1
+            total_events += int(result.get("processed", 0))
+        except Exception:
+            errors += 1
+            logger.exception("Outbox processing failed for tenant_id=%s", tenant_id)
+
+    return {
+        "tenants_discovered": len(tenant_ids),
+        "tenants_processed": tenants_processed,
+        "events_processed": total_events,
+        "errors": errors,
+    }
+
+
+@celery_app.task(name="wiflow.sweep_due_subscriptions")  # type: ignore[misc]
+def sweep_due_subscriptions_task(limit: int = 100) -> dict[str, Any]:
+    """Discover tenants with due/expiring subscriptions and sweep each under tenant RLS."""
+    settings = get_settings()
+    session_factory = get_session_factory()
+    coa_adapter = RadclientCoaAdapter()
+
+    tenant_ids = discover_tenants_with_due_subscriptions(session_factory, limit=limit)
+    tenants_processed = 0
+    activated = 0
+    expired = 0
+    errors = 0
+
+    for tenant_id in tenant_ids:
+        try:
+            result = sweep_due_subscriptions_for_tenant(
+                session_factory,
+                settings=settings,
+                coa_adapter=coa_adapter,
+                tenant_id=tenant_id,
+            )
+            tenants_processed += 1
+            activated += int(result.get("activated", 0))
+            expired += int(result.get("expired", 0))
+        except Exception:
+            errors += 1
+            logger.exception("Due subscription sweep failed for tenant_id=%s", tenant_id)
+
+    return {
+        "tenants_discovered": len(tenant_ids),
+        "tenants_processed": tenants_processed,
+        "activated": activated,
+        "expired": expired,
+        "errors": errors,
+    }
+
+
+@celery_app.task(name="wiflow.deliver_platform_notifications")  # type: ignore[misc]
+def deliver_platform_notifications_task(batch_size: int = 20) -> dict[str, Any]:
+    """Deliver due PLATFORM alert notifications strictly under platform_worker_transaction."""
+    settings = get_settings()
+    session_factory = get_session_factory()
+    worker_ctx = VerifiedPlatformWorkerContext(
+        worker_name="wiflow-celery-worker",
+        task_name="wiflow.deliver_platform_notifications",
+        request_id=f"celery-notif-{uuid4().hex[:12]}",
+    )
+    return deliver_platform_notifications(
+        session_factory,
+        settings=settings,
+        worker_ctx=worker_ctx,
+        batch_size=batch_size,
+    )
+
+
+@celery_app.task(name="wiflow.sweep_platform_sla_and_suppressions")  # type: ignore[misc]
+def sweep_platform_sla_and_suppressions_task(max_items: int = 100) -> dict[str, Any]:
+    """Expire overdue PLATFORM suppressions and evaluate PLATFORM SLA escalations."""
+    settings = get_settings()
+    session_factory = get_session_factory()
+    worker_ctx = VerifiedPlatformWorkerContext(
+        worker_name="wiflow-celery-worker",
+        task_name="wiflow.sweep_platform_sla_and_suppressions",
+        request_id=f"celery-sla-{uuid4().hex[:12]}",
+    )
+    suppression_result = expire_platform_suppressed_incidents(
+        session_factory,
+        settings=settings,
+        worker_ctx=worker_ctx,
+        max_items=max_items,
+    )
+    sla_result = evaluate_platform_sla_escalations(
+        session_factory,
+        settings=settings,
+        worker_ctx=worker_ctx,
+        max_items=max_items,
+    )
+    return {
+        "suppressions": suppression_result,
+        "sla_escalations": sla_result,
+    }

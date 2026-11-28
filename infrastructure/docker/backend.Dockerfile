@@ -11,6 +11,8 @@ COPY requirements/base.txt requirements/base.txt
 RUN pip install --no-cache-dir -r requirements/base.txt
 
 COPY app ./app
+COPY migrations ./migrations
+COPY alembic.ini ./alembic.ini
 COPY pyproject.toml ./pyproject.toml
 
 EXPOSE 8000
