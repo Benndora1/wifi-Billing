@@ -395,7 +395,7 @@ def deliver_webhook_notification(
         "X-WiFlow-Timestamp": str(ts),
     }
     if claimed.secret_plaintext:
-        headers["X-WiFlow-Signature"] = sign_webhook_payload(
+        headers["X-WiFlow-Signature-256"] = sign_webhook_payload(
             claimed.secret_plaintext, ts, body_bytes
         )
 
@@ -560,10 +560,21 @@ def deliver_email_notification(
                 client.starttls(context=ssl.create_default_context())
             if settings.alert_smtp_username:
                 client.login(settings.alert_smtp_username, settings.alert_smtp_password)
-            client.send_message(
+            refused = client.send_message(
                 msg,
                 from_addr=settings.alert_smtp_from_email,
                 to_addrs=clean_recipients,
+            )
+        if refused:
+            codes = [code for code, _reason in refused.values()]
+            is_permanent = bool(codes) and all(500 <= c < 600 for c in codes)
+            return DeliveryOutcome(
+                succeeded=False,
+                permanent_failure=is_permanent,
+                error=(
+                    f"SMTP partial recipient refusal "
+                    f"({len(refused)}/{len(clean_recipients)} refused, codes={codes})."
+                ),
             )
         return DeliveryOutcome(succeeded=True)
     except smtplib.SMTPAuthenticationError as exc:

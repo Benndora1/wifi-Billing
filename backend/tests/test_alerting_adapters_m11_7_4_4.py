@@ -229,7 +229,8 @@ def test_m11_7_4_4_real_tls_sni_host_pinning_hmac_redirects_and_response_cap() -
                     "delivery_id": self.headers.get("X-WiFlow-Delivery-Id"),
                     "idempotency_key": self.headers.get("X-WiFlow-Idempotency-Key"),
                     "timestamp": self.headers.get("X-WiFlow-Timestamp"),
-                    "signature": self.headers.get("X-WiFlow-Signature"),
+                    "signature": self.headers.get("X-WiFlow-Signature-256"),
+                    "legacy_signature": self.headers.get("X-WiFlow-Signature"),
                     "body": raw_body,
                 }
             )
@@ -289,6 +290,7 @@ def test_m11_7_4_4_real_tls_sni_host_pinning_hmac_redirects_and_response_cap() -
             assert req["delivery_id"] == str(claimed.notification_id)
             assert req["idempotency_key"] == "incident:abc:event:def"
             assert req["timestamp"] == str(now_ts)
+            assert req["legacy_signature"] is None
             assert (
                 verify_webhook_signature(
                     secret="whsec_prod_tls_secret_999",
@@ -357,6 +359,34 @@ def test_m11_7_4_4_real_tls_sni_host_pinning_hmac_redirects_and_response_cap() -
             assert redir.permanent_failure is True
             assert redir.http_status == 302
 
+            # Permanent 400 -> permanent failure; transient 503 -> retryable failure.
+            mode["status"] = 400
+            mode["location"] = None
+            mode["body"] = b"bad request"
+            resp_400 = deliver_webhook_notification(
+                claimed,
+                settings,
+                ssl_context=client_ssl,
+                allow_private_ips=True,
+                resolver_fn=_pinned_resolver,
+            )
+            assert resp_400.succeeded is False
+            assert resp_400.permanent_failure is True
+            assert resp_400.http_status == 400
+
+            mode["status"] = 503
+            mode["body"] = b"unavailable"
+            resp_503 = deliver_webhook_notification(
+                claimed,
+                settings,
+                ssl_context=client_ssl,
+                allow_private_ips=True,
+                resolver_fn=_pinned_resolver,
+            )
+            assert resp_503.succeeded is False
+            assert resp_503.permanent_failure is False
+            assert resp_503.http_status == 503
+
             # Oversized response body still succeeds without unbounded buffering.
             mode["status"] = 200
             mode["location"] = None
@@ -401,13 +431,20 @@ def test_m11_7_4_4_smtp_transient_vs_permanent_classification() -> None:
     assert unconf.succeeded is False and unconf.permanent_failure is True
 
     class _FakeSmtp:
-        def __init__(self, exc: Exception | None = None) -> None:
+        def __init__(
+            self,
+            exc: Exception | None = None,
+            refused: dict[str, tuple[int, bytes]] | None = None,
+        ) -> None:
             self._exc = exc
+            self._refused = refused or {}
             self.sent: list[Any] = []
             self.started_tls = False
             self.logged_in = False
 
         def __enter__(self) -> "_FakeSmtp":
+            if isinstance(self._exc, smtplib.SMTPConnectError | TimeoutError):
+                raise self._exc
             return self
 
         def __exit__(self, *_args: Any) -> None:
@@ -422,10 +459,11 @@ def test_m11_7_4_4_smtp_transient_vs_permanent_classification() -> None:
                 raise self._exc
             self.logged_in = True
 
-        def send_message(self, msg: Any, **_kwargs: Any) -> None:
+        def send_message(self, msg: Any, **_kwargs: Any) -> dict[str, tuple[int, bytes]]:
             if self._exc is not None:
                 raise self._exc
             self.sent.append(msg)
+            return self._refused
 
     smtp_settings = _make_settings(
         alert_smtp_host="smtp.example.test",
@@ -477,6 +515,45 @@ def test_m11_7_4_4_smtp_transient_vs_permanent_classification() -> None:
         smtp_factory=lambda _s: _FakeSmtp(smtplib.SMTPResponseException(421, b"Busy")),
     )
     assert trans_421.succeeded is False and trans_421.permanent_failure is False
+
+    # Mixed recipient results (partial refusal dict from send_message) MUST NEVER report SENT:
+    # - partial 550 refusal -> permanent failure
+    # - partial 450 refusal (or mixed 550+450) -> transient failure
+    multi_claimed = _sample_claimed(
+        channel_type="EMAIL",
+        config_json={"recipients": ["ok@isp.test", "bad@isp.test"]},
+        secret_plaintext=None,
+    )
+    partial_550 = deliver_email_notification(
+        multi_claimed,
+        smtp_settings,
+        smtp_factory=lambda _s: _FakeSmtp(refused={"bad@isp.test": (550, b"No such user")}),
+    )
+    assert partial_550.succeeded is False and partial_550.permanent_failure is True
+
+    partial_mixed = deliver_email_notification(
+        multi_claimed,
+        smtp_settings,
+        smtp_factory=lambda _s: _FakeSmtp(
+            refused={"bad@isp.test": (550, b"No such user"), "temp@isp.test": (450, b"Try later")}
+        ),
+    )
+    assert partial_mixed.succeeded is False and partial_mixed.permanent_failure is False
+
+    # Connection and timeout failures -> transient
+    conn_err = deliver_email_notification(
+        claimed,
+        smtp_settings,
+        smtp_factory=lambda _s: _FakeSmtp(smtplib.SMTPConnectError(421, b"Connect refused")),
+    )
+    assert conn_err.succeeded is False and conn_err.permanent_failure is False
+
+    timeout_err = deliver_email_notification(
+        claimed,
+        smtp_settings,
+        smtp_factory=lambda _s: _FakeSmtp(TimeoutError("SMTP timed out")),
+    )
+    assert timeout_err.succeeded is False and timeout_err.permanent_failure is False
 
 
 @pytest.fixture(scope="module")
