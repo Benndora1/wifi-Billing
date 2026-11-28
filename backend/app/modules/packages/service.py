@@ -271,6 +271,99 @@ def update_internet_package(
         return pkg
 
 
+def create_package_snapshot_in_tx(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    package_id: UUID,
+    actor_user_id: UUID | None = None,
+    request_id: str | None = None,
+) -> PackageSnapshot:
+    """Capture an immutable snapshot of an active InternetPackage inside an active tenant TX."""
+    pkg = session.scalar(select(InternetPackage).where(InternetPackage.id == package_id))
+    if pkg is None:
+        raise AuthError("Internet package not found.", status_code=404)
+    if pkg.status != "ACTIVE":
+        raise AuthError("Only ACTIVE packages can be snapshotted.", status_code=409)
+
+    bw = session.scalar(
+        select(BandwidthProfile).where(BandwidthProfile.id == pkg.bandwidth_profile_id)
+    )
+    if bw is None:
+        raise AuthError("Associated bandwidth profile not found.", status_code=404)
+
+    canonical_payload: dict[str, Any] = {
+        "package_id": str(pkg.id),
+        "package_version": pkg.version,
+        "package_code": pkg.code,
+        "package_name": pkg.name,
+        "package_type": pkg.package_type,
+        "price": str(pkg.price),
+        "currency_code": pkg.currency_code,
+        "validity_minutes": pkg.validity_minutes,
+        "validity_start_policy": pkg.validity_start_policy,
+        "data_allowance_mb": pkg.data_allowance_mb,
+        "is_unlimited": pkg.is_unlimited,
+        "fair_usage_policy": pkg.fair_usage_policy,
+        "concurrent_session_limit": pkg.concurrent_session_limit,
+        "renewal_policy": pkg.renewal_policy,
+        "bandwidth_profile": {
+            "id": str(bw.id),
+            "code": bw.code,
+            "name": bw.name,
+            "download_kbps": bw.download_kbps,
+            "upload_kbps": bw.upload_kbps,
+            "burst_download_kbps": bw.burst_download_kbps,
+            "burst_upload_kbps": bw.burst_upload_kbps,
+            "priority": bw.priority,
+        },
+    }
+
+    snapshot = PackageSnapshot(
+        tenant_id=tenant_id,
+        internet_package_id=pkg.id,
+        package_version=pkg.version,
+        package_name=pkg.name,
+        package_code=pkg.code,
+        package_type=pkg.package_type,
+        price=pkg.price,
+        currency_code=pkg.currency_code,
+        validity_minutes=pkg.validity_minutes,
+        validity_start_policy=pkg.validity_start_policy,
+        data_allowance_mb=pkg.data_allowance_mb,
+        is_unlimited=pkg.is_unlimited,
+        fair_usage_policy=pkg.fair_usage_policy,
+        concurrent_session_limit=pkg.concurrent_session_limit,
+        renewal_policy=pkg.renewal_policy,
+        bandwidth_profile_id=bw.id,
+        bandwidth_profile_code=bw.code,
+        download_kbps=bw.download_kbps,
+        upload_kbps=bw.upload_kbps,
+        burst_download_kbps=bw.burst_download_kbps,
+        burst_upload_kbps=bw.burst_upload_kbps,
+        snapshot_json=canonical_payload,
+    )
+    session.add(snapshot)
+    session.flush()
+
+    session.add(
+        AuditLog(
+            tenant_id=tenant_id,
+            actor_user_id=actor_user_id,
+            action="package_snapshot.created",
+            resource_type="package_snapshot",
+            resource_id=str(snapshot.id),
+            request_id=request_id,
+            metadata_json={
+                "internet_package_id": str(pkg.id),
+                "package_version": pkg.version,
+                "price": str(pkg.price),
+            },
+        )
+    )
+    return snapshot
+
+
 def create_package_snapshot(
     session_factory: sessionmaker[Session],
     *,
@@ -280,88 +373,13 @@ def create_package_snapshot(
 ) -> PackageSnapshot:
     """Capture an immutable snapshot of an active InternetPackage and its BandwidthProfile."""
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
-        pkg = session.scalar(select(InternetPackage).where(InternetPackage.id == package_id))
-        if pkg is None:
-            raise AuthError("Internet package not found.", status_code=404)
-        if pkg.status != "ACTIVE":
-            raise AuthError("Only ACTIVE packages can be snapshotted.", status_code=409)
-
-        bw = session.scalar(
-            select(BandwidthProfile).where(BandwidthProfile.id == pkg.bandwidth_profile_id)
-        )
-        if bw is None:
-            raise AuthError("Associated bandwidth profile not found.", status_code=404)
-
-        canonical_payload: dict[str, Any] = {
-            "package_id": str(pkg.id),
-            "package_version": pkg.version,
-            "package_code": pkg.code,
-            "package_name": pkg.name,
-            "package_type": pkg.package_type,
-            "price": str(pkg.price),
-            "currency_code": pkg.currency_code,
-            "validity_minutes": pkg.validity_minutes,
-            "validity_start_policy": pkg.validity_start_policy,
-            "data_allowance_mb": pkg.data_allowance_mb,
-            "is_unlimited": pkg.is_unlimited,
-            "fair_usage_policy": pkg.fair_usage_policy,
-            "concurrent_session_limit": pkg.concurrent_session_limit,
-            "renewal_policy": pkg.renewal_policy,
-            "bandwidth_profile": {
-                "id": str(bw.id),
-                "code": bw.code,
-                "name": bw.name,
-                "download_kbps": bw.download_kbps,
-                "upload_kbps": bw.upload_kbps,
-                "burst_download_kbps": bw.burst_download_kbps,
-                "burst_upload_kbps": bw.burst_upload_kbps,
-                "priority": bw.priority,
-            },
-        }
-
-        snapshot = PackageSnapshot(
+        return create_package_snapshot_in_tx(
+            session,
             tenant_id=tenant_ctx.tenant_id,
-            internet_package_id=pkg.id,
-            package_version=pkg.version,
-            package_name=pkg.name,
-            package_code=pkg.code,
-            package_type=pkg.package_type,
-            price=pkg.price,
-            currency_code=pkg.currency_code,
-            validity_minutes=pkg.validity_minutes,
-            validity_start_policy=pkg.validity_start_policy,
-            data_allowance_mb=pkg.data_allowance_mb,
-            is_unlimited=pkg.is_unlimited,
-            fair_usage_policy=pkg.fair_usage_policy,
-            concurrent_session_limit=pkg.concurrent_session_limit,
-            renewal_policy=pkg.renewal_policy,
-            bandwidth_profile_id=bw.id,
-            bandwidth_profile_code=bw.code,
-            download_kbps=bw.download_kbps,
-            upload_kbps=bw.upload_kbps,
-            burst_download_kbps=bw.burst_download_kbps,
-            burst_upload_kbps=bw.burst_upload_kbps,
-            snapshot_json=canonical_payload,
+            package_id=package_id,
+            actor_user_id=tenant_ctx.user_id,
+            request_id=request_id,
         )
-        session.add(snapshot)
-        session.flush()
-
-        session.add(
-            AuditLog(
-                tenant_id=tenant_ctx.tenant_id,
-                actor_user_id=tenant_ctx.user_id,
-                action="package_snapshot.created",
-                resource_type="package_snapshot",
-                resource_id=str(snapshot.id),
-                request_id=request_id,
-                metadata_json={
-                    "internet_package_id": str(pkg.id),
-                    "package_version": pkg.version,
-                    "price": str(pkg.price),
-                },
-            )
-        )
-        return snapshot
 
 
 def get_package_snapshot(

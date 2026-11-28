@@ -31,6 +31,22 @@ class VerifiedTenantContext:
 
 
 @dataclass(frozen=True, slots=True)
+class PublicPortalTenantContext:
+    """Unauthenticated captive-portal tenant context derived from an active public tenant slug.
+
+    Intentionally omits `user_id` and `membership_id` so staff-only services requiring
+    `VerifiedTenantContext` can never accidentally accept a public portal context.
+    """
+
+    tenant_id: UUID
+    tenant_slug: str
+
+    def __post_init__(self) -> None:
+        if not self.tenant_slug.strip():
+            raise ValueError("tenant_slug is required for PublicPortalTenantContext.")
+
+
+@dataclass(frozen=True, slots=True)
 class VerifiedPlatformAdminContext:
     """Trusted context for explicit, audited platform-wide administrative operations."""
 
@@ -136,6 +152,32 @@ def tenant_scoped_transaction(
     """Open an explicit transaction with transaction-local tenant RLS context."""
     with session_factory() as session, session.begin():
         set_tenant_context(session, context)
+        yield session
+
+
+@contextmanager
+def public_portal_tenant_transaction(
+    session_factory: sessionmaker[Session],
+    context: PublicPortalTenantContext,
+) -> Iterator[Session]:
+    """Open an explicit transaction with tenant RLS context for public portal flows.
+
+    Explicitly disables platform-admin and platform-worker modes and binds PostgreSQL RLS
+    strictly to `context.tenant_id` without fabricating staff user or membership UUIDs.
+    """
+    with session_factory() as session, session.begin():
+        session.execute(
+            text("SELECT set_config(:key, :value, true)"),
+            {"key": PLATFORM_ADMIN_SETTING_KEY, "value": "false"},
+        )
+        session.execute(
+            text("SELECT set_config(:key, :value, true)"),
+            {"key": PLATFORM_WORKER_SETTING_KEY, "value": "false"},
+        )
+        session.execute(
+            text("SELECT set_config(:key, :value, true)"),
+            {"key": TENANT_SETTING_KEY, "value": str(context.tenant_id)},
+        )
         yield session
 
 

@@ -34,6 +34,7 @@ class ProviderInitiationResult:
     response_code: str | None = None
     response_description: str | None = None
     error_message: str | None = None
+    ambiguous: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class VoucherBatchCreateRequest(BaseModel):
@@ -91,4 +91,38 @@ class VoucherRedeemResponse(BaseModel):
     rate_limit: str
     session_timeout_seconds: int | None
     expires_at: datetime | None
+    message: str
+
+
+class PortalStkPushRequest(BaseModel):
+    """Public captive-portal M-Pesa STK Push request.
+
+    Strictly forbids extra fields so client-supplied price, currency, gateway_account_id,
+    or customer_id can never be accepted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    internet_package_id: UUID
+    payer_phone_e164: str = Field(max_length=20, pattern=r"^\+[1-9]\d{6,14}$")
+    mac_address: str | None = Field(
+        default=None,
+        max_length=32,
+        pattern=r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$",
+    )
+
+
+class PortalStkPushResponse(BaseModel):
+    """Minimal safe public response for captive-portal STK Push initiation.
+
+    Never exposes customer_id, gateway_account_id, Daraja credentials, or internal metadata.
+    """
+
+    payment_intent_id: UUID
+    internal_reference: str
+    status: str
+    package_name: str
+    expected_amount: Decimal
+    currency_code: str
+    expires_at: datetime
     message: str

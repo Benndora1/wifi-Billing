@@ -14,18 +14,25 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.encryption import build_credential_aad, decrypt_secret, encrypt_secret
-from app.db.tenant_context import VerifiedTenantContext, tenant_scoped_transaction
+from app.db.tenant_context import (
+    PublicPortalTenantContext,
+    VerifiedTenantContext,
+    public_portal_tenant_transaction,
+    tenant_scoped_transaction,
+)
 from app.integrations.payments.base import (
     GatewayCredentialsConfig,
     ParsedPaymentCallback,
     PaymentProviderAdapter,
+    ProviderInitiationResult,
     ProviderStatusResult,
     StkPushRequest,
 )
 from app.modules.audit.models import AuditLog
 from app.modules.customers.models import Customer
 from app.modules.identity.service import AuthError, ConflictError, _internal_auth_system_tx
-from app.modules.packages.service import create_package_snapshot
+from app.modules.packages.models import InternetPackage
+from app.modules.packages.service import create_package_snapshot, create_package_snapshot_in_tx
 from app.modules.payments.models import (
     OutboxEvent,
     Payment,
@@ -372,6 +379,272 @@ def initiate_stk_push_payment(
             )
         )
         return locked_intent
+
+
+def _acquire_stk_idempotency_lock(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    idempotency_key: str,
+) -> None:
+    """Serialize concurrent STK Push initiation for one (tenant_id, idempotency_key) in TX."""
+    digest = hashlib.blake2b(
+        f"wiflow:stk_idem:{tenant_id}:{idempotency_key}".encode(),
+        digest_size=8,
+    ).digest()
+    lock_key = int.from_bytes(digest, byteorder="big", signed=True)
+    session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock_key})
+
+
+def initiate_portal_stk_push_payment(
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Settings,
+    adapter: PaymentProviderAdapter,
+    tenant_slug: str,
+    idempotency_key: str,
+    internet_package_id: UUID,
+    payer_phone_e164: str,
+    mac_address: str | None = None,
+    request_id: str | None = None,
+    client_ip: str | None = None,
+    _crash_after_tx1: bool = False,
+) -> tuple[PaymentIntent, str]:
+    """Initiate an unauthenticated captive-portal M-Pesa STK Push strictly server-authoritatively.
+
+    Security & concurrency invariants:
+    - Resolves ACTIVE tenant (with ACTIVE/TRIAL SaaS subscription) via `tenant_slug`.
+    - Uses `PublicPortalTenantContext` + `public_portal_tenant_transaction` (never fabricates
+      staff user/membership UUIDs; writes `actor_user_id=None` on `AuditLog`).
+    - Serializes `(tenant_id, idempotency_key)` with `pg_advisory_xact_lock` inside TX 1.
+    - Creates one isolated `GUEST` customer per logical purchase inside TX 1 (never binds
+      unauthenticated visitors to existing `REGISTERED` customers).
+    - Derives `expected_amount`, `currency_code`, and active `MPESA_DARAJA` gateway strictly
+      from PostgreSQL.
+    - Commits TX 1 (`CREATED -> INITIATING`) completely BEFORE calling Daraja externally.
+    - Transitions explicitly to `PENDING_CONFIRMATION` (accepted), `FAILED` (definitive
+      rejection), or `RECONCILIATION_REQUIRED` (ambiguous network/5xx outcome — never auto-retried).
+    """
+    clean_idem = idempotency_key.strip()
+    if not clean_idem or len(clean_idem) > 128:
+        raise AuthError(
+            "Idempotency-Key header is required (1–128 characters).",
+            status_code=400,
+            code="MISSING_IDEMPOTENCY_KEY",
+        )
+
+    clean_phone = payer_phone_e164.strip()
+    if not _E164_PHONE_RE.match(clean_phone):
+        raise AuthError(
+            "Valid E.164 phone number is required (e.g. +254712345678).",
+            status_code=422,
+            code="INVALID_PHONE",
+        )
+    clean_mac = mac_address.strip().upper() if mac_address and mac_address.strip() else None
+
+    # Step 0: Resolve ACTIVE public tenant + active/trial SaaS subscription.
+    from app.modules.vouchers.service import _resolve_active_public_tenant
+
+    with _internal_auth_system_tx(session_factory) as session:
+        tenant = _resolve_active_public_tenant(session, tenant_slug)
+        portal_ctx = PublicPortalTenantContext(tenant_id=tenant.id, tenant_slug=tenant.slug)
+
+    # Step 1 (TX 1): Acquire advisory lock, validate package/gateway, check idempotency,
+    # create isolated GUEST customer + PackageSnapshot + PaymentIntent(CREATED -> INITIATING).
+    with public_portal_tenant_transaction(session_factory, portal_ctx) as session:
+        _acquire_stk_idempotency_lock(
+            session,
+            tenant_id=portal_ctx.tenant_id,
+            idempotency_key=clean_idem,
+        )
+
+        pkg = session.scalar(
+            select(InternetPackage).where(
+                InternetPackage.id == internet_package_id,
+                InternetPackage.status == "ACTIVE",
+            )
+        )
+        if pkg is None:
+            raise AuthError(
+                "Selected internet package is not available.",
+                status_code=404,
+                code="PACKAGE_NOT_AVAILABLE",
+            )
+
+        gateway = session.scalar(
+            select(PaymentGatewayAccount)
+            .where(
+                PaymentGatewayAccount.provider_code == "MPESA_DARAJA",
+                PaymentGatewayAccount.is_active.is_(True),
+            )
+            .order_by(PaymentGatewayAccount.created_at.desc())
+            .limit(1)
+        )
+        if gateway is None:
+            raise AuthError(
+                "Mobile money checkout is currently unavailable for this hotspot.",
+                status_code=503,
+                code="PORTAL_PAYMENT_UNAVAILABLE",
+            )
+
+        quantized_amount = pkg.price.quantize(Decimal("0.01"))
+        clean_currency = pkg.currency_code.strip().upper()
+        description = f"WiFi {pkg.name[:24]}"
+        pkg_name = pkg.name
+
+        fingerprint = _compute_intent_fingerprint(
+            gateway_account_id=gateway.id,
+            customer_id=None,
+            internet_package_id=pkg.id,
+            expected_amount=quantized_amount,
+            currency_code=clean_currency,
+            payer_phone_e164=clean_phone,
+            description=f"{description}|{clean_mac or ''}",
+        )
+
+        existing = session.scalar(
+            select(PaymentIntent).where(
+                PaymentIntent.tenant_id == portal_ctx.tenant_id,
+                PaymentIntent.idempotency_key == clean_idem,
+            )
+        )
+        if existing is not None:
+            if existing.request_fingerprint != fingerprint:
+                raise ConflictError(
+                    "Idempotency-Key already used with different payment parameters."
+                )
+            return existing, pkg_name
+
+        # Create isolated GUEST customer per logical purchase (never link to REGISTERED customer).
+        guest = Customer(
+            tenant_id=portal_ctx.tenant_id,
+            full_name=f"Portal Guest {clean_phone[-4:]}",
+            primary_phone_e164=clean_phone,
+            customer_type="GUEST",
+            status="ACTIVE",
+            notes=f"Captive portal purchase ({clean_mac})" if clean_mac else "Captive portal guest",
+        )
+        session.add(guest)
+        session.flush()
+
+        snapshot = create_package_snapshot_in_tx(
+            session,
+            tenant_id=portal_ctx.tenant_id,
+            package_id=pkg.id,
+            actor_user_id=None,
+            request_id=request_id,
+        )
+
+        gateway_config = _decrypt_gateway_config(gateway, settings=settings)
+        internal_ref = f"WF{secrets.token_hex(5).upper()}"
+
+        # Explicit lifecycle: CREATED -> INITIATING committed before external Daraja I/O.
+        intent = PaymentIntent(
+            tenant_id=portal_ctx.tenant_id,
+            gateway_account_id=gateway.id,
+            customer_id=guest.id,
+            package_snapshot_id=snapshot.id,
+            idempotency_key=clean_idem,
+            request_fingerprint=fingerprint,
+            internal_reference=internal_ref,
+            expected_amount=quantized_amount,
+            currency_code=clean_currency,
+            payer_phone_e164=clean_phone,
+            provider_code=gateway.provider_code,
+            status="CREATED",
+            expires_at=datetime.now(UTC) + timedelta(minutes=15),
+        )
+        session.add(intent)
+        session.flush()
+        intent.status = "INITIATING"
+        session.flush()
+        intent_id = intent.id
+
+    if _crash_after_tx1:
+        raise RuntimeError("Simulated crash between TX1 commit and Daraja initiation.")
+
+    # Step 2: External Daraja HTTP call strictly OUTSIDE any open DB transaction.
+    try:
+        stk_result = adapter.initiate_stk_push(
+            gateway_config,
+            StkPushRequest(
+                amount=quantized_amount,
+                currency_code=clean_currency,
+                payer_phone_e164=clean_phone,
+                account_reference=internal_ref,
+                transaction_desc=description,
+            ),
+        )
+    except Exception as exc:
+        stk_result = ProviderInitiationResult(
+            accepted=False,
+            ambiguous=True,
+            error_message=f"Ambiguous provider initiation exception: {type(exc).__name__}",
+        )
+
+    # Step 3 (TX 2): Persist outcome (PENDING_CONFIRMATION | FAILED | RECONCILIATION_REQUIRED).
+    with public_portal_tenant_transaction(session_factory, portal_ctx) as session:
+        locked_intent = session.scalar(
+            select(PaymentIntent).where(PaymentIntent.id == intent_id).with_for_update()
+        )
+        if locked_intent is None:
+            raise AuthError("Payment intent disappeared during initiation.", status_code=500)
+
+        if stk_result.accepted and stk_result.checkout_request_id:
+            locked_intent.status = "PENDING_CONFIRMATION"
+            locked_intent.provider_checkout_request_id = stk_result.checkout_request_id
+            locked_intent.provider_merchant_request_id = stk_result.merchant_request_id
+            locked_intent.failure_reason = None
+        elif stk_result.ambiguous or (stk_result.accepted and not stk_result.checkout_request_id):
+            locked_intent.status = "RECONCILIATION_REQUIRED"
+            locked_intent.failure_reason = (
+                stk_result.error_message
+                or "Ambiguous provider outcome during STK Push initiation."
+            )[:500]
+            _ensure_reconciliation_and_outbox(
+                session,
+                tenant_id=portal_ctx.tenant_id,
+                intent=locked_intent,
+                reconciliation_type="MANUAL_MATCH",
+                reason=(
+                    "Ambiguous Daraja STK initiation outcome without confirmed CheckoutRequestID; "
+                    "manual reconciliation required."
+                ),
+                outbox_reason="ambiguous_stk_initiation",
+                checkout_request_id=locked_intent.provider_checkout_request_id or "UNAVAILABLE",
+            )
+        else:
+            locked_intent.status = "FAILED"
+            locked_intent.failure_reason = (
+                stk_result.error_message
+                or stk_result.response_description
+                or "STK Push rejected by provider"
+            )[:500]
+
+        session.flush()
+        session.refresh(locked_intent)
+        session.add(
+            AuditLog(
+                tenant_id=portal_ctx.tenant_id,
+                actor_user_id=None,
+                action="portal.stk_push_initiated",
+                resource_type="payment_intent",
+                resource_id=str(locked_intent.id),
+                request_id=request_id,
+                ip_address=client_ip,
+                metadata_json={
+                    "actor_type": "CAPTIVE_PORTAL_GUEST",
+                    "tenant_slug": portal_ctx.tenant_slug,
+                    "status": locked_intent.status,
+                    "internal_reference": locked_intent.internal_reference,
+                    "expected_amount": str(locked_intent.expected_amount),
+                    "currency_code": locked_intent.currency_code,
+                    "checkout_request_id": locked_intent.provider_checkout_request_id,
+                    "ambiguous": stk_result.ambiguous,
+                },
+            )
+        )
+        return locked_intent, pkg_name
 
 
 def _settle_confirmed_provider_payment(

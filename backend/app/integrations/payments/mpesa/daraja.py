@@ -97,6 +97,13 @@ class DarajaMpesaAdapter:
                     json=payload,
                     headers={"Authorization": f"Bearer {token}"},
                 )
+                if res.status_code >= 500:
+                    return ProviderInitiationResult(
+                        accepted=False,
+                        response_code=str(res.status_code),
+                        error_message=f"Daraja STK initiation HTTP {res.status_code}",
+                        ambiguous=True,
+                    )
                 body = res.json()
                 response_code = str(body.get("ResponseCode", ""))
                 accepted = res.status_code == 200 and response_code == "0"
@@ -108,11 +115,13 @@ class DarajaMpesaAdapter:
                     response_description=body.get("ResponseDescription")
                     or body.get("errorMessage"),
                     error_message=None if accepted else str(body.get("errorMessage") or "Rejected"),
+                    ambiguous=False,
                 )
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:
             return ProviderInitiationResult(
                 accepted=False,
                 error_message=f"Daraja STK initiation failed: {type(exc).__name__}",
+                ambiguous=True,
             )
 
     def query_transaction_status(

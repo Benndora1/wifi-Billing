@@ -3,18 +3,23 @@ from functools import lru_cache
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import get_settings
+from app.api.v1.payments import get_payment_adapter
+from app.core.config import Settings, get_settings
 from app.db.tenant_context import VerifiedTenantContext
+from app.integrations.payments.base import PaymentProviderAdapter
 from app.modules.identity.dependencies import (
     get_db_session_factory,
     require_tenant_permission,
 )
 from app.modules.identity.service import AuthError
+from app.modules.payments.service import initiate_portal_stk_push_payment
 from app.modules.vouchers.models import Voucher, VoucherBatch
 from app.modules.vouchers.schemas import (
+    PortalStkPushRequest,
+    PortalStkPushResponse,
     PublicPortalConfigResponse,
     PublicPortalPackageResponse,
     VoucherBatchCreateRequest,
@@ -32,7 +37,11 @@ from app.modules.vouchers.service import (
     redeem_voucher_public,
     revoke_voucher,
 )
-from app.modules.vouchers.throttling import PortalRedeemThrottler
+from app.modules.vouchers.throttling import (
+    PortalPaymentThrottler,
+    PortalRateLimiterUnavailableError,
+    PortalRedeemThrottler,
+)
 
 vouchers_router = APIRouter(prefix="/vouchers", tags=["vouchers"])
 portal_router = APIRouter(prefix="/portal", tags=["captive-portal"])
@@ -45,6 +54,15 @@ def _default_portal_throttler() -> PortalRedeemThrottler:
 
 def get_portal_throttler() -> PortalRedeemThrottler:
     return _default_portal_throttler()
+
+
+@lru_cache
+def _default_portal_payment_throttler() -> PortalPaymentThrottler:
+    return PortalPaymentThrottler(get_settings())
+
+
+def get_portal_payment_throttler() -> PortalPaymentThrottler:
+    return _default_portal_payment_throttler()
 
 
 def _raise_http(exc: AuthError) -> None:
@@ -266,4 +284,94 @@ def portal_redeem_voucher_endpoint(
         session_timeout_seconds=timeout_sec,
         expires_at=expires_at,
         message="Voucher redeemed. Completing Wi-Fi hotspot login...",
+    )
+
+
+@portal_router.post(
+    "/{tenant_slug}/payments/stk-push",
+    response_model=PortalStkPushResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def portal_initiate_stk_push_endpoint(
+    tenant_slug: str,
+    payload: PortalStkPushRequest,
+    request: Request,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PaymentProviderAdapter, Depends(get_payment_adapter)],
+    throttler: Annotated[PortalPaymentThrottler, Depends(get_portal_payment_throttler)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> PortalStkPushResponse:
+    if not idempotency_key or not idempotency_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "MISSING_IDEMPOTENCY_KEY",
+                "message": "Idempotency-Key header is required.",
+            },
+        )
+
+    throttle_ip = _client_ip(request) or (request.client.host if request.client else "unknown")
+    try:
+        throttled = throttler.is_throttled(
+            client_ip=throttle_ip,
+            tenant_slug=tenant_slug,
+            normalized_phone_e164=payload.payer_phone_e164.strip(),
+        )
+    except PortalRateLimiterUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "PORTAL_RATE_LIMITER_UNAVAILABLE",
+                "message": str(exc),
+            },
+        ) from exc
+
+    if throttled:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "PORTAL_RATE_LIMITED",
+                "message": "Too many payment initiation attempts. Please wait and try again.",
+            },
+        )
+
+    try:
+        intent, package_name = initiate_portal_stk_push_payment(
+            session_factory,
+            settings=settings,
+            adapter=adapter,
+            tenant_slug=tenant_slug,
+            idempotency_key=idempotency_key,
+            internet_package_id=payload.internet_package_id,
+            payer_phone_e164=payload.payer_phone_e164,
+            mac_address=payload.mac_address,
+            request_id=request.headers.get("X-Request-ID"),
+            client_ip=_client_ip(request),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    if intent.status == "PENDING_CONFIRMATION":
+        msg = "M-Pesa payment prompt sent. Please enter your M-Pesa PIN to complete payment."
+    elif intent.status == "RECONCILIATION_REQUIRED":
+        msg = (
+            "We could not confirm whether the M-Pesa prompt was sent. Check your phone before "
+            "starting a new purchase."
+        )
+    elif intent.status == "INITIATING":
+        msg = "Payment initiation is in progress. Please wait before retrying."
+    else:
+        msg = intent.failure_reason or "Unable to initiate M-Pesa payment."
+
+    return PortalStkPushResponse(
+        payment_intent_id=intent.id,
+        internal_reference=intent.internal_reference,
+        status=intent.status,
+        package_name=package_name,
+        expected_amount=intent.expected_amount,
+        currency_code=intent.currency_code,
+        expires_at=intent.expires_at,
+        message=msg,
     )
