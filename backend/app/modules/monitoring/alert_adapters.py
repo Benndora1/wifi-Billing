@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from email.message import EmailMessage
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlparse
 
 import httpcore
@@ -604,3 +604,81 @@ def deliver_email_notification(
             permanent_failure=False,
             error=f"SMTP transient transport error: {type(exc).__name__}",
         )
+
+
+# ---------------------------------------------------------------------------
+# SMS Adapter Protocol & Unconfigured Stub (Never Reports SENT)
+# ---------------------------------------------------------------------------
+class SmsAlertAdapter(Protocol):
+    """Interface for pluggable SMS alert providers."""
+
+    def send_sms(
+        self,
+        *,
+        recipients: list[str],
+        message: str,
+        delivery_id: str,
+        idempotency_key: str,
+    ) -> "DeliveryOutcome": ...
+
+
+class StubSmsAlertAdapter:
+    """Default unconfigured SMS stub; always returns a permanent failure (never SENT)."""
+
+    def send_sms(
+        self,
+        *,
+        recipients: list[str],
+        message: str,
+        delivery_id: str,
+        idempotency_key: str,
+    ) -> "DeliveryOutcome":
+        from app.modules.monitoring.alerting_service import DeliveryOutcome
+
+        _ = (recipients, message, delivery_id, idempotency_key)
+        return DeliveryOutcome(
+            succeeded=False,
+            permanent_failure=True,
+            error="SMS alert adapter is not configured in this deployment.",
+        )
+
+
+def deliver_sms_notification(
+    claimed: "ClaimedNotification",
+    settings: "Settings",
+    *,
+    sms_adapter: SmsAlertAdapter | None = None,
+) -> "DeliveryOutcome":
+    """Deliver one claimed SMS notification through the configured SmsAlertAdapter.
+
+    With the default `StubSmsAlertAdapter`, always returns a permanent failure so the
+    notification finalizes to DEAD_LETTER and is never falsely reported as SENT.
+    """
+    from app.modules.monitoring.alerting_service import DeliveryOutcome
+
+    _ = settings
+    recipients = claimed.config_json.get("recipients")
+    if not isinstance(recipients, list) or not recipients:
+        return DeliveryOutcome(
+            succeeded=False,
+            permanent_failure=True,
+            error="SMS channel has no configured recipients.",
+        )
+    clean_recipients = [str(r).strip() for r in recipients if str(r).strip()]
+    if not clean_recipients:
+        return DeliveryOutcome(
+            succeeded=False,
+            permanent_failure=True,
+            error="SMS channel has no valid recipients.",
+        )
+
+    severity = str(claimed.payload_json.get("severity", "MEDIUM"))
+    title = str(claimed.payload_json.get("title", "WiFiFlow Alert"))
+    message = f"[WiFiFlow][{severity}] {title}"[:160]
+    adapter: SmsAlertAdapter = sms_adapter or StubSmsAlertAdapter()
+    return adapter.send_sms(
+        recipients=clean_recipients,
+        message=message,
+        delivery_id=str(claimed.notification_id),
+        idempotency_key=claimed.idempotency_key,
+    )

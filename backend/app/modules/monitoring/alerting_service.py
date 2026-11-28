@@ -899,11 +899,9 @@ def _default_notification_dispatcher(
 
         return deliver_email_notification(claimed, settings)
     if claimed.channel_type == "SMS":
-        return DeliveryOutcome(
-            succeeded=False,
-            permanent_failure=True,
-            error="SMS alert adapter is not configured in this deployment.",
-        )
+        from app.modules.monitoring.alert_adapters import deliver_sms_notification
+
+        return deliver_sms_notification(claimed, settings)
     return DeliveryOutcome(
         succeeded=False,
         permanent_failure=True,
@@ -1240,3 +1238,237 @@ def deliver_platform_notifications(
             counts["lease_lost"] += 1
 
     return counts
+
+
+# ---------------------------------------------------------------------------
+# Milestone 11.7.4.5: In-App Notification Inbox & Delivery Audit Queries
+# ---------------------------------------------------------------------------
+def list_tenant_in_app_notifications(
+    session_factory: sessionmaker[Session],
+    *,
+    tenant_ctx: VerifiedTenantContext,
+    unread_only: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[IncidentNotification]:
+    """List published (SENT) IN_APP notifications for the tenant's shared operational inbox."""
+    eff_limit = max(1, min(limit, 200))
+    eff_offset = max(0, offset)
+    with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        stmt = (
+            select(IncidentNotification)
+            .join(
+                AlertChannel,
+                and_(
+                    AlertChannel.id == IncidentNotification.channel_id,
+                    AlertChannel.scope == IncidentNotification.scope,
+                    AlertChannel.owner_scope_key == IncidentNotification.owner_scope_key,
+                ),
+            )
+            .where(
+                IncidentNotification.scope == "TENANT",
+                IncidentNotification.tenant_id == tenant_ctx.tenant_id,
+                IncidentNotification.status == "SENT",
+                AlertChannel.channel_type == "IN_APP",
+            )
+        )
+        if unread_only:
+            stmt = stmt.where(IncidentNotification.read_at.is_(None))
+        stmt = (
+            stmt.order_by(
+                IncidentNotification.created_at.desc(),
+                IncidentNotification.id.desc(),
+            )
+            .limit(eff_limit)
+            .offset(eff_offset)
+        )
+        return list(session.scalars(stmt).all())
+
+
+def mark_tenant_in_app_notification_read(
+    session_factory: sessionmaker[Session],
+    *,
+    tenant_ctx: VerifiedTenantContext,
+    notification_id: UUID,
+) -> IncidentNotification:
+    """Idempotently mark a published tenant IN_APP notification read (shared NOC inbox model).
+
+    Once one authorized tenant operator marks the notification read, `read_at` and
+    `read_by_user_id` are preserved for the team and subsequent calls do not overwrite them.
+    """
+    with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        notif = session.scalar(
+            select(IncidentNotification)
+            .join(
+                AlertChannel,
+                and_(
+                    AlertChannel.id == IncidentNotification.channel_id,
+                    AlertChannel.scope == IncidentNotification.scope,
+                    AlertChannel.owner_scope_key == IncidentNotification.owner_scope_key,
+                ),
+            )
+            .where(
+                IncidentNotification.id == notification_id,
+                IncidentNotification.scope == "TENANT",
+                IncidentNotification.tenant_id == tenant_ctx.tenant_id,
+                IncidentNotification.status == "SENT",
+                AlertChannel.channel_type == "IN_APP",
+            )
+            .with_for_update()
+        )
+        if notif is None:
+            raise AuthError("In-app notification not found.", status_code=404)
+        if notif.read_at is None:
+            db_now = _db_clock_now(session)
+            notif.read_at = db_now
+            notif.read_by_user_id = tenant_ctx.user_id if tenant_ctx.user_id.int != 0 else None
+            notif.updated_at = db_now
+            session.flush()
+            session.refresh(notif)
+        return notif
+
+
+def list_platform_in_app_notifications(
+    session_factory: sessionmaker[Session],
+    *,
+    unread_only: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[IncidentNotification]:
+    """List published (SENT) PLATFORM IN_APP notifications (never returns tenant rows)."""
+    eff_limit = max(1, min(limit, 200))
+    eff_offset = max(0, offset)
+    with session_factory() as session, session.begin():
+        session.execute(text("SELECT set_config('app.platform_admin_mode', 'true', true)"))
+        stmt = (
+            select(IncidentNotification)
+            .join(
+                AlertChannel,
+                and_(
+                    AlertChannel.id == IncidentNotification.channel_id,
+                    AlertChannel.scope == IncidentNotification.scope,
+                    AlertChannel.owner_scope_key == IncidentNotification.owner_scope_key,
+                ),
+            )
+            .where(
+                IncidentNotification.scope == "PLATFORM",
+                IncidentNotification.tenant_id.is_(None),
+                IncidentNotification.status == "SENT",
+                AlertChannel.channel_type == "IN_APP",
+            )
+        )
+        if unread_only:
+            stmt = stmt.where(IncidentNotification.read_at.is_(None))
+        stmt = (
+            stmt.order_by(
+                IncidentNotification.created_at.desc(),
+                IncidentNotification.id.desc(),
+            )
+            .limit(eff_limit)
+            .offset(eff_offset)
+        )
+        return list(session.scalars(stmt).all())
+
+
+def mark_platform_in_app_notification_read(
+    session_factory: sessionmaker[Session],
+    *,
+    notification_id: UUID,
+    actor_user_id: UUID | None = None,
+) -> IncidentNotification:
+    """Idempotently mark a published PLATFORM IN_APP notification read (shared NOC inbox)."""
+    with session_factory() as session, session.begin():
+        session.execute(text("SELECT set_config('app.platform_admin_mode', 'true', true)"))
+        notif = session.scalar(
+            select(IncidentNotification)
+            .join(
+                AlertChannel,
+                and_(
+                    AlertChannel.id == IncidentNotification.channel_id,
+                    AlertChannel.scope == IncidentNotification.scope,
+                    AlertChannel.owner_scope_key == IncidentNotification.owner_scope_key,
+                ),
+            )
+            .where(
+                IncidentNotification.id == notification_id,
+                IncidentNotification.scope == "PLATFORM",
+                IncidentNotification.tenant_id.is_(None),
+                IncidentNotification.status == "SENT",
+                AlertChannel.channel_type == "IN_APP",
+            )
+            .with_for_update()
+        )
+        if notif is None:
+            raise AuthError("Platform in-app notification not found.", status_code=404)
+        if notif.read_at is None:
+            db_now = _db_clock_now(session)
+            notif.read_at = db_now
+            notif.read_by_user_id = actor_user_id
+            notif.updated_at = db_now
+            session.flush()
+            session.refresh(notif)
+        return notif
+
+
+def list_tenant_incident_notifications(
+    session_factory: sessionmaker[Session],
+    *,
+    tenant_ctx: VerifiedTenantContext,
+    incident_id: UUID | None = None,
+    status: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[IncidentNotification]:
+    """List durable delivery audit history for a tenant's incident notifications."""
+    eff_limit = max(1, min(limit, 200))
+    eff_offset = max(0, offset)
+    with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        stmt = select(IncidentNotification).where(
+            IncidentNotification.scope == "TENANT",
+            IncidentNotification.tenant_id == tenant_ctx.tenant_id,
+        )
+        if incident_id is not None:
+            stmt = stmt.where(IncidentNotification.incident_id == incident_id)
+        if status is not None:
+            stmt = stmt.where(IncidentNotification.status == status)
+        stmt = (
+            stmt.order_by(
+                IncidentNotification.created_at.desc(),
+                IncidentNotification.id.desc(),
+            )
+            .limit(eff_limit)
+            .offset(eff_offset)
+        )
+        return list(session.scalars(stmt).all())
+
+
+def list_platform_incident_notifications(
+    session_factory: sessionmaker[Session],
+    *,
+    incident_id: UUID | None = None,
+    status: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[IncidentNotification]:
+    """List durable delivery audit history for PLATFORM incident notifications only."""
+    eff_limit = max(1, min(limit, 200))
+    eff_offset = max(0, offset)
+    with session_factory() as session, session.begin():
+        session.execute(text("SELECT set_config('app.platform_admin_mode', 'true', true)"))
+        stmt = select(IncidentNotification).where(
+            IncidentNotification.scope == "PLATFORM",
+            IncidentNotification.tenant_id.is_(None),
+        )
+        if incident_id is not None:
+            stmt = stmt.where(IncidentNotification.incident_id == incident_id)
+        if status is not None:
+            stmt = stmt.where(IncidentNotification.status == status)
+        stmt = (
+            stmt.order_by(
+                IncidentNotification.created_at.desc(),
+                IncidentNotification.id.desc(),
+            )
+            .limit(eff_limit)
+            .offset(eff_offset)
+        )
+        return list(session.scalars(stmt).all())
