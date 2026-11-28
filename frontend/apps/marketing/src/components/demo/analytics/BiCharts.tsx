@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { ChevronDown } from "lucide-react";
+import { useId, useState } from "react";
 
 import type { RevenueTrendPoint } from "@/lib/demo-analytics";
 import type { DemoRouter } from "@/lib/demo-store";
@@ -16,6 +17,8 @@ interface RevenueTrendChartProps {
  */
 export function RevenueTrendChart({ points, timeframeLabel }: RevenueTrendChartProps) {
   const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [legendOpen, setLegendOpen] = useState(false);
+  const legendId = useId();
 
   if (points.length === 0) {
     return (
@@ -40,23 +43,43 @@ export function RevenueTrendChart({ points, timeframeLabel }: RevenueTrendChartP
   return (
     <div className="space-y-3">
       {/* Legend & Active Readout */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-        <div className="flex flex-wrap items-center gap-3 text-slate-600">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-xs bg-slate-400" aria-hidden="true" />
-            Illustrative Historical Baseline
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-xs bg-sky-600" aria-hidden="true" />
-            Current Period Baseline
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-xs bg-emerald-500" aria-hidden="true" />
-            Live Session Delta
-          </span>
+      <div className="flex flex-col gap-2 text-[11px] min-[401px]:flex-row min-[401px]:flex-wrap min-[401px]:items-center min-[401px]:justify-between">
+        <div className="flex flex-col gap-2 min-[401px]:flex-row min-[401px]:flex-wrap min-[401px]:items-center">
+          <button
+            type="button"
+            aria-expanded={legendOpen}
+            aria-controls={legendId}
+            onClick={() => setLegendOpen((prev) => !prev)}
+            className="inline-flex w-fit items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-1 min-[401px]:hidden"
+          >
+            <span>{legendOpen ? "Hide legend" : "Show legend"}</span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform ${legendOpen ? "rotate-180" : ""}`}
+              aria-hidden="true"
+            />
+          </button>
+          <div
+            id={legendId}
+            className={`${
+              legendOpen ? "flex flex-col gap-1.5" : "hidden"
+            } text-slate-600 min-[401px]:flex min-[401px]:flex-row min-[401px]:flex-wrap min-[401px]:items-center min-[401px]:gap-3`}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 shrink-0 rounded-xs bg-slate-400" aria-hidden="true" />
+              Illustrative Historical Baseline
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 shrink-0 rounded-xs bg-sky-600" aria-hidden="true" />
+              Current Period Baseline
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 shrink-0 rounded-xs bg-emerald-500" aria-hidden="true" />
+              Live Session Delta
+            </span>
+          </div>
         </div>
         {activePoint && (
-          <span className="font-mono text-[11px] font-semibold text-slate-800">
+          <span className="break-words font-mono text-[11px] font-semibold text-slate-800">
             {activePoint.label}: KES {activePoint.totalKes.toLocaleString()}
             {activePoint.liveDeltaKes > 0
               ? ` (+KES ${activePoint.liveDeltaKes.toLocaleString()} live)`
@@ -110,16 +133,7 @@ export function RevenueTrendChart({ points, timeframeLabel }: RevenueTrendChartP
             return (
               <g
                 key={pt.id}
-                tabIndex={0}
-                role="button"
-                aria-label={`${pt.label}: KES ${pt.totalKes.toLocaleString()} total (${
-                  pt.isCurrentPeriod
-                    ? `KES ${pt.baselineKes.toLocaleString()} baseline plus KES ${pt.liveDeltaKes.toLocaleString()} live session delta`
-                    : "illustrative historical baseline"
-                })`}
                 onMouseEnter={() => setFocusedId(pt.id)}
-                onFocus={() => setFocusedId(pt.id)}
-                className="cursor-pointer focus:outline-none"
               >
                 <rect
                   x={x}

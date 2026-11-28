@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -346,5 +346,73 @@ describe("GuidedDemoWorkspace & hydration-safe demo store (M12.11.4 / P2)", () =
 
     createObjectUrlSpy.mockRestore();
     revokeObjectUrlSpy.mockRestore();
+  });
+
+  it("satisfies M12.11.6-C1 UX & accessibility: mode-toggle tooltip (pointer + keyboard), responsive KPI cards, collapsible legend, zero SVG tab stops, and preserved tour state", async () => {
+    const user = userEvent.setup();
+    render(<GuidedDemoWorkspace />);
+
+    // C1-UX-002: Mode toggle accessible name & tooltip on pointer + keyboard focus
+    const modeTablist = screen.getByRole("tablist", {
+      name: /Switch between Guided Demo and Business Intelligence views/i,
+    });
+    expect(modeTablist).toHaveAttribute("aria-describedby", "workspace-mode-tooltip");
+
+    const tooltip = screen.getByRole("tooltip", { hidden: true });
+    expect(tooltip).not.toBeVisible();
+
+    await user.hover(modeTablist);
+    expect(tooltip).toBeVisible();
+    await user.unhover(modeTablist);
+    expect(tooltip).not.toBeVisible();
+
+    const biTab = screen.getByRole("tab", { name: /Business Intelligence/i });
+    expect(biTab).toHaveClass("focus-visible:ring-2");
+    fireEvent.focus(biTab);
+    expect(tooltip).toBeVisible();
+    fireEvent.keyDown(biTab, { key: "Escape" });
+    expect(tooltip).not.toBeVisible();
+
+    // Advance guided tour to Step 2 before switching to BI mode
+    await user.click(screen.getByRole("button", { name: /2\. Customers & Plans/i }));
+    expect(screen.getByRole("heading", { name: /Customers & Wi-Fi Packages/i })).toBeInTheDocument();
+
+    await user.click(biTab);
+
+    // C1-UX-001: KPI cards wrap cleanly without forced single-line overflow and are non-interactive
+    const kpiRegion = screen.getByRole("region", { name: /Executive KPIs/i });
+    const revenueValue = within(kpiRegion).getByText("KES 750");
+    expect(revenueValue).toHaveClass("break-words", "text-xl", "sm:text-2xl");
+    expect(revenueValue.closest("div")).toHaveClass("min-w-0");
+    expect(revenueValue.closest("div")).not.toHaveAttribute("tabindex");
+
+    // C1-RESP-003: Collapsible legend toggle for narrow viewports with aria-expanded & focus ring
+    const legendToggle = screen.getByRole("button", { name: /Show legend/i });
+    expect(legendToggle).toHaveAttribute("aria-expanded", "false");
+    expect(legendToggle).toHaveClass("focus-visible:ring-2", "min-[401px]:hidden");
+    const legendId = legendToggle.getAttribute("aria-controls");
+    expect(legendId).toBeTruthy();
+    const legendList = document.getElementById(legendId!);
+    expect(legendList).toHaveClass("hidden", "min-[401px]:flex");
+
+    await user.click(legendToggle);
+    expect(screen.getByRole("button", { name: /Hide legend/i })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(legendList).toHaveClass("flex", "flex-col");
+
+    // C1-ACC-004: Static SVG chart exposes title/desc and creates zero unnecessary tab stops
+    const chartSvg = screen.getByRole("img", {
+      name: /Illustrative 7D synthetic revenue trend chart/i,
+    });
+    expect(chartSvg.querySelector("title")).toHaveTextContent(/Illustrative 7D Synthetic Revenue Trend/i);
+    expect(chartSvg.querySelector("desc")).toBeTruthy();
+    expect(chartSvg.querySelectorAll("[tabindex], [role='button']").length).toBe(0);
+
+    // Switching back to Guided Operations preserves Step 2 active
+    await user.click(screen.getByRole("tab", { name: /Guided Operations \(6 Steps\)/i }));
+    expect(screen.getByRole("heading", { name: /Customers & Wi-Fi Packages/i })).toBeInTheDocument();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

@@ -43,6 +43,7 @@ export function GuidedDemoWorkspace() {
   );
   const [announcement, setAnnouncement] = useState<string | null>(null);
   const [workspaceMode, setWorkspaceMode] = useState<"guided" | "bi">("guided");
+  const [showModeTooltip, setShowModeTooltip] = useState(false);
 
   // Step 2: New package form
   const [newPkgName, setNewPkgName] = useState("");
@@ -246,14 +247,14 @@ export function GuidedDemoWorkspace() {
             <button
               type="button"
               onClick={handleReset}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/40 bg-indigo-900/70 px-3 py-1.5 text-xs font-semibold text-indigo-100 transition hover:bg-indigo-800"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/40 bg-indigo-900/70 px-3 py-1.5 text-xs font-semibold text-indigo-100 transition hover:bg-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-indigo-950"
             >
               <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
               Reset Demo
             </button>
             <Link
               href="/contact"
-              className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-400"
+              className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 focus-visible:ring-offset-2 focus-visible:ring-offset-indigo-950"
             >
               Request Live Walkthrough
             </Link>
@@ -286,38 +287,65 @@ export function GuidedDemoWorkspace() {
         {/* Workspace Mode Toggle: Guided Operations (6 Steps) | Business Intelligence */}
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <div
-            role="tablist"
-            aria-label="Workspace view mode"
-            className="inline-flex w-full rounded-xl border border-slate-200 bg-white p-1 shadow-2xs sm:w-auto"
+            className="relative w-full sm:w-auto"
+            onMouseEnter={() => setShowModeTooltip(true)}
+            onMouseLeave={() => setShowModeTooltip(false)}
+            onFocus={() => setShowModeTooltip(true)}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget)) {
+                setShowModeTooltip(false);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                setShowModeTooltip(false);
+              }
+            }}
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={workspaceMode === "guided"}
-              onClick={() => setWorkspaceMode("guided")}
-              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition sm:flex-initial ${
-                workspaceMode === "guided"
-                  ? "bg-sky-600 text-white shadow-2xs"
-                  : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
-              }`}
+            <div
+              role="tablist"
+              aria-label="Switch between Guided Demo and Business Intelligence views"
+              aria-describedby="workspace-mode-tooltip"
+              className="inline-flex w-full rounded-xl border border-slate-200 bg-white p-1 shadow-2xs sm:w-auto"
             >
-              <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
-              Guided Operations (6 Steps)
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={workspaceMode === "bi"}
-              onClick={() => setWorkspaceMode("bi")}
-              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition sm:flex-initial ${
-                workspaceMode === "bi"
-                  ? "bg-sky-600 text-white shadow-2xs"
-                  : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
-              }`}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={workspaceMode === "guided"}
+                onClick={() => setWorkspaceMode("guided")}
+                className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-1 sm:flex-initial sm:px-3.5 ${
+                  workspaceMode === "guided"
+                    ? "bg-sky-700 text-white shadow-2xs"
+                    : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Guided Operations (6 Steps)</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={workspaceMode === "bi"}
+                onClick={() => setWorkspaceMode("bi")}
+                className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-1 sm:flex-initial sm:px-3.5 ${
+                  workspaceMode === "bi"
+                    ? "bg-sky-700 text-white shadow-2xs"
+                    : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+                }`}
+              >
+                <BarChart3 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Business Intelligence</span>
+              </button>
+            </div>
+            <div
+              id="workspace-mode-tooltip"
+              role="tooltip"
+              hidden={!showModeTooltip}
+              className="absolute left-0 top-full z-20 mt-2 max-w-[calc(100vw-2rem)] rounded-lg bg-slate-900 px-3 py-2 text-[11px] leading-snug text-white shadow-lg sm:w-72"
             >
-              <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
-              Business Intelligence
-            </button>
+              Switch between the 6-step Guided Demo and Business Intelligence analytics without
+              resetting your active sandbox session.
+            </div>
           </div>
           <p className="text-xs text-slate-500">
             Switching modes preserves your live synthetic sandbox session.

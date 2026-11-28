@@ -82,14 +82,16 @@ export function BusinessIntelligenceView({
   return (
     <div className="mt-6 space-y-6">
       {/* Persistent Illustrative Disclosure & Filter Controls */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1.5">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-100 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-800">
-              <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
-              Illustrative Synthetic Analytics — Derived from Your Current Sandbox Session
+          <div className="min-w-0 space-y-1.5">
+            <span className="inline-flex max-w-full items-center gap-1.5 rounded-xl bg-indigo-100 px-2.5 py-1 text-[11px] font-semibold leading-snug text-indigo-800 sm:rounded-full sm:py-0.5">
+              <BarChart3 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                Illustrative Synthetic Analytics — Derived from Your Current Sandbox Session
+              </span>
             </span>
-            <h1 className="text-xl font-bold text-slate-900">
+            <h1 className="text-lg font-bold text-slate-900 sm:text-xl">
               ISP Business Intelligence &amp; Operations Summary
             </h1>
             <p className="text-xs text-slate-600">
@@ -102,7 +104,7 @@ export function BusinessIntelligenceView({
           <button
             type="button"
             onClick={handleExportCsv}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 shadow-2xs transition hover:bg-slate-50"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 shadow-2xs transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2"
           >
             <Download className="h-3.5 w-3.5 text-sky-600" aria-hidden="true" />
             Export Illustrative CSV
@@ -128,7 +130,7 @@ export function BusinessIntelligenceView({
                     type="button"
                     aria-pressed={active}
                     onClick={() => setTimeframe(tf.value)}
-                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
                       active
                         ? "bg-white text-sky-700 shadow-2xs"
                         : "text-slate-600 hover:text-slate-900"
@@ -141,7 +143,7 @@ export function BusinessIntelligenceView({
             </div>
           </div>
 
-          <div className="min-w-[200px] flex-1 sm:max-w-xs">
+          <div className="w-full min-w-0 flex-1 sm:min-w-[200px] sm:max-w-xs">
             <label
               htmlFor="biPackageFilter"
               className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500"
@@ -170,15 +172,15 @@ export function BusinessIntelligenceView({
         aria-label="Executive KPIs"
         className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4"
       >
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Confirmed Revenue (KES)</span>
-            <CreditCard className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs sm:p-5">
+          <div className="flex items-start justify-between gap-2 text-xs text-slate-500">
+            <span className="min-w-0 break-words">Confirmed Revenue (KES)</span>
+            <CreditCard className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
           </div>
-          <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
+          <p className="mt-2 break-words text-xl font-bold tabular-nums text-slate-900 sm:text-2xl">
             KES {revenue.confirmedKes.toLocaleString()}
           </p>
-          <p className="mt-1 text-xs text-slate-500">
+          <p className="mt-1 break-words text-xs text-slate-500">
             {revenue.confirmedCount} confirmed settlement(s)
             {revenue.liveDeltaKes > 0 && !revenue.isPackageFiltered
               ? ` · +KES ${revenue.liveDeltaKes.toLocaleString()} live`
@@ -186,41 +188,41 @@ export function BusinessIntelligenceView({
           </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Reconciliation Exposure</span>
-            <AlertTriangle className="h-4 w-4 text-amber-600" aria-hidden="true" />
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs sm:p-5">
+          <div className="flex items-start justify-between gap-2 text-xs text-slate-500">
+            <span className="min-w-0 break-words">Reconciliation Exposure</span>
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
           </div>
-          <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
+          <p className="mt-2 break-words text-xl font-bold tabular-nums text-slate-900 sm:text-2xl">
             KES {revenue.reconciliationExposureKes.toLocaleString()}
           </p>
-          <p className="mt-1 text-xs text-slate-500">
+          <p className="mt-1 break-words text-xs text-slate-500">
             {ops.findings.open} open finding(s) · excluded from revenue
           </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Active Customers</span>
-            <Users className="h-4 w-4 text-sky-600" aria-hidden="true" />
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs sm:p-5">
+          <div className="flex items-start justify-between gap-2 text-xs text-slate-500">
+            <span className="min-w-0 break-words">Active Customers</span>
+            <Users className="h-4 w-4 shrink-0 text-sky-600" aria-hidden="true" />
           </div>
-          <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
+          <p className="mt-2 break-words text-xl font-bold tabular-nums text-slate-900 sm:text-2xl">
             {customers.activeCustomers}
           </p>
-          <p className="mt-1 text-xs text-slate-500">
+          <p className="mt-1 break-words text-xs text-slate-500">
             {customers.totalCustomers} total · {customers.suspendedCustomers} suspended
           </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Fleet &amp; NOC Status</span>
-            <Radio className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs sm:p-5">
+          <div className="flex items-start justify-between gap-2 text-xs text-slate-500">
+            <span className="min-w-0 break-words">Fleet &amp; NOC Status</span>
+            <Radio className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
           </div>
-          <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
+          <p className="mt-2 break-words text-xl font-bold tabular-nums text-slate-900 sm:text-2xl">
             {network.onlineRouters}/{network.totalRouters} Online
           </p>
-          <p className="mt-1 text-xs text-slate-500">
+          <p className="mt-1 break-words text-xs text-slate-500">
             {network.totalActiveSessions} sessions · {ops.incidents.activeCount} active incident(s)
           </p>
         </div>
