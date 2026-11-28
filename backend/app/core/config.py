@@ -24,7 +24,10 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
     log_level: str = "INFO"
 
-    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    cors_origins: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "http://localhost:3001,http://127.0.0.1:3001"
+    )
 
     database_url: str = "postgresql+psycopg://wiflow:change_me_in_local_env@localhost:5432/wiflow"
     redis_url: str = "redis://localhost:6379/0"

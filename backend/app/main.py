@@ -48,6 +48,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "X-Request-ID",
             "Idempotency-Key",
             "X-CSRF-Token",
+            "X-Portal-Status-Token",
+            "X-Portal-Claim-Token",
+            "X-Claim-Idempotency-Key",
         ],
     )
 
