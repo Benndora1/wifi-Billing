@@ -449,3 +449,177 @@ class RecoveryApprovalRequest(BaseModel):
 
 class RecoveryCancelRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=500)
+
+
+# ---------------------------------------------------------------------------
+# Milestone 11.7.6: Incident Management, Alerting & NOC Inbox Schemas
+# ---------------------------------------------------------------------------
+IncidentSeverity = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+IncidentStatus = Literal[
+    "OPEN", "ACKNOWLEDGED", "INVESTIGATING", "SUPPRESSED", "RESOLVED", "CLOSED"
+]
+IncidentSubsystem = Literal[
+    "HEALTH", "WORKER", "QUEUE", "NETWORK", "RADIUS", "RECONCILIATION", "RECOVERY"
+]
+AlertChannelType = Literal["IN_APP", "WEBHOOK", "EMAIL", "SMS"]
+
+
+class IncidentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    scope: Literal["TENANT", "PLATFORM"]
+    tenant_id: UUID | None = None
+    dedup_key: str
+    source_subsystem: str
+    category: str
+    resource_type: str
+    resource_id: str
+    severity: IncidentSeverity
+    status: IncidentStatus
+    title: str
+    summary: str
+    evidence_json: dict[str, Any]
+    occurrence_count: int
+    first_detected_at: datetime
+    last_seen_at: datetime
+    clear_observation_count: int
+    last_clear_observed_at: datetime | None = None
+    ack_sla_due_at: datetime | None = None
+    resolve_sla_due_at: datetime | None = None
+    escalation_level: int
+    acknowledged_at: datetime | None = None
+    acknowledged_by_user_id: UUID | None = None
+    assigned_to_user_id: UUID | None = None
+    resolved_at: datetime | None = None
+    resolved_by_user_id: UUID | None = None
+    resolution_notes: str | None = None
+    closed_at: datetime | None = None
+    closed_by_user_id: UUID | None = None
+    suppressed_until: datetime | None = None
+    parent_incident_id: UUID | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class IncidentEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    scope: Literal["TENANT", "PLATFORM"]
+    tenant_id: UUID | None = None
+    incident_id: UUID
+    event_type: str
+    status_before: str | None = None
+    status_after: str | None = None
+    actor_type: str
+    actor_user_id: UUID | None = None
+    reason: str | None = None
+    details_json: dict[str, Any]
+    request_id: str | None = None
+    created_at: datetime
+
+
+class IncidentAcknowledgeRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class IncidentInvestigateRequest(BaseModel):
+    assigned_to_user_id: UUID | None = None
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class IncidentSuppressRequest(BaseModel):
+    suppressed_until: datetime
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class IncidentReasonRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class IncidentCommentRequest(BaseModel):
+    comment: str = Field(min_length=1, max_length=500)
+
+
+class ScopedIncidentSuppressRequest(BaseModel):
+    source_subsystem: IncidentSubsystem
+    suppressed_until: datetime
+    reason: str = Field(min_length=3, max_length=500)
+    resource_type: str | None = Field(default=None, max_length=64)
+    resource_id: str | None = Field(default=None, max_length=120)
+    max_items: int = Field(default=100, ge=1, le=200)
+
+
+class ScopedIncidentSuppressResponse(BaseModel):
+    tenant_id: UUID
+    source_subsystem: str
+    resource_type: str | None = None
+    resource_id: str | None = None
+    suppressed_count: int
+    incident_ids: list[UUID]
+    truncated: bool
+
+
+class AlertChannelResponse(BaseModel):
+    """Alert channel representation; NEVER exposes plaintext or encrypted secret material."""
+
+    id: UUID
+    scope: Literal["TENANT", "PLATFORM"]
+    tenant_id: UUID | None = None
+    name: str
+    channel_type: AlertChannelType
+    is_enabled: bool
+    min_severity: IncidentSeverity
+    subsystems_json: list[str]
+    config_json: dict[str, Any]
+    has_secret: bool
+    secret_key_version: int | None = None
+    secret_purpose: str | None = None
+    created_by_user_id: UUID | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class AlertChannelCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    channel_type: AlertChannelType
+    min_severity: IncidentSeverity = "MEDIUM"
+    subsystems: list[IncidentSubsystem] | None = None
+    config_json: dict[str, Any] | None = None
+    secret: str | None = Field(default=None, max_length=512)
+    is_enabled: bool = True
+
+
+class AlertChannelUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    min_severity: IncidentSeverity | None = None
+    subsystems: list[IncidentSubsystem] | None = None
+    config_json: dict[str, Any] | None = None
+    secret: str | None = Field(default=None, max_length=512)
+    is_enabled: bool | None = None
+
+
+class IncidentNotificationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    scope: Literal["TENANT", "PLATFORM"]
+    tenant_id: UUID | None = None
+    incident_id: UUID
+    channel_id: UUID
+    event_type: str
+    idempotency_key: str
+    status: str
+    payload_json: dict[str, Any]
+    attempts: int
+    max_attempts: int
+    next_attempt_at: datetime
+    delivery_epoch: int
+    last_http_status: int | None = None
+    last_error: str | None = None
+    sent_at: datetime | None = None
+    read_at: datetime | None = None
+    read_by_user_id: UUID | None = None
+    created_at: datetime
+    updated_at: datetime

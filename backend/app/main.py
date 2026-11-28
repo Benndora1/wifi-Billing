@@ -13,6 +13,7 @@ from app.api.v1.catalog import (
     network_sites_router,
 )
 from app.api.v1.health import router as health_router
+from app.api.v1.incidents import incidents_router
 from app.api.v1.ops import ops_router
 from app.api.v1.payments import payments_router
 from app.api.v1.radius import network_sessions_router, radius_router
@@ -78,6 +79,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(payments_router, prefix=app_settings.api_v1_prefix)
     app.include_router(subscriptions_router, prefix=app_settings.api_v1_prefix)
     app.include_router(ops_router, prefix=app_settings.api_v1_prefix)
+    app.include_router(incidents_router, prefix=app_settings.api_v1_prefix)
 
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: app_settings
