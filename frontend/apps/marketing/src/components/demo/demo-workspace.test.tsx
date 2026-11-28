@@ -214,4 +214,27 @@ describe("GuidedDemoWorkspace & hydration-safe demo store (M12.11.4 / P2)", () =
     expect(screen.getByRole("heading", { name: /Executive Overview & KPIs/i })).toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it("enforces mobile-safe presentation for scenario select (L1), M-Pesa badge (L2), and viewport-neutral Flow Inspector copy (L3)", async () => {
+    const user = userEvent.setup();
+    render(<GuidedDemoWorkspace />);
+
+    await user.click(screen.getByRole("button", { name: /4\. Captive Portal/i }));
+
+    // L1: Native select preserved without display:block so native arrow stays inline on mobile
+    const scenarioSelect = screen.getByLabelText(/Demonstration Scenario/i);
+    expect(scenarioSelect.tagName).toBe("SELECT");
+    expect(scenarioSelect).toHaveClass("h-9", "w-full");
+    expect(scenarioSelect).not.toHaveClass("block");
+
+    // L2: Full simulation disclaimer badge preserved on one line
+    const mpesaBadge = screen.getByText("Simulated · Not Real M-Pesa");
+    expect(mpesaBadge).toHaveClass("whitespace-nowrap", "shrink-0");
+
+    // L3: Viewport-neutral Flow Inspector copy (no directional "on the left" wording)
+    expect(
+      screen.getByText(/Start any simulated M-Pesa scenario in the Captive Portal Simulator/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/on the left/i)).not.toBeInTheDocument();
+  });
 });

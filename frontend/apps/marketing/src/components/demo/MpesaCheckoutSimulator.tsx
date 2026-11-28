@@ -129,9 +129,9 @@ export function MpesaCheckoutSimulator({
     <section className="mt-6 grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
       {/* Left: Branded Captive Portal Phone Frame */}
       <div className="mx-auto w-full max-w-sm rounded-[2rem] border-4 border-slate-900 bg-white p-4 shadow-xl lg:col-span-5">
-        <div className="mb-2.5 flex items-center justify-between px-1 text-[11px]">
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-1.5 px-1 text-[11px]">
           <span className="font-semibold text-slate-600">Captive Portal Simulator</span>
-          <span className="rounded-full bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-800">
+          <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-800 sm:text-[11px]">
             Simulated · Not Real M-Pesa
           </span>
         </div>
@@ -259,7 +259,7 @@ export function MpesaCheckoutSimulator({
                     id="simScenario"
                     value={scenario}
                     onChange={(e) => setScenario(e.target.value as DemoPaymentScenario)}
-                    className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                    className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs leading-tight text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
                   >
                     {SCENARIO_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -550,8 +550,8 @@ export function MpesaCheckoutSimulator({
         ) : (
           <div className="mt-4 space-y-3">
             <p className="text-sm text-slate-600">
-              Start any simulated M-Pesa scenario on the left to watch WiFlow&apos;s payment and
-              provisioning safeguards unfold step by step:
+              Start any simulated M-Pesa scenario in the Captive Portal Simulator to watch
+              WiFlow&apos;s payment and provisioning safeguards unfold step by step:
             </p>
             <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               {[
