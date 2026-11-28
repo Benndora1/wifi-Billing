@@ -6,8 +6,11 @@ import {
   initiatePortalStkPush,
   isSafeHotspotLoginUrl,
   isSafeImageUrl,
+  isSafeRedirectUrl,
   normalizePhoneToE164,
   PortalApiError,
+  sanitizeHexColor,
+  sanitizeMacAddress,
 } from "@/lib/portal-api";
 
 describe("portal-api helpers", () => {
@@ -22,21 +25,56 @@ describe("portal-api helpers", () => {
     expect(normalizePhoneToE164("")).toBeNull();
   });
 
-  it("allows only http/https URLs for hotspot login and logo images", () => {
+  it("restricts hotspot login URLs to local/private router hosts or explicit allowlist (H1)", () => {
+    // Private / RFC 1918 / RFC 6598 / link-local router IPs
     expect(isSafeHotspotLoginUrl("http://192.168.88.1/login")).toBe(true);
-    expect(isSafeHotspotLoginUrl("https://hotspot.example.com/login")).toBe(true);
+    expect(isSafeHotspotLoginUrl("http://10.5.50.1/login")).toBe(true);
+    expect(isSafeHotspotLoginUrl("http://172.16.0.1/login")).toBe(true);
+    expect(isSafeHotspotLoginUrl("http://100.64.0.1/login")).toBe(true);
+    expect(isSafeHotspotLoginUrl("http://169.254.1.1/login")).toBe(true);
+
+    // Explicit allowlist
+    expect(
+      isSafeHotspotLoginUrl("https://hotspot.acme.example/login", ["hotspot.acme.example"]),
+    ).toBe(true);
+
+    // Arbitrary external hosts MUST be rejected to prevent credential exfiltration
+    expect(isSafeHotspotLoginUrl("https://attacker.evil/steal")).toBe(false);
+    expect(isSafeHotspotLoginUrl("http://8.8.8.8/login")).toBe(false);
+    expect(isSafeHotspotLoginUrl("http://172.32.0.1/login")).toBe(false);
+
+    // Embedded credentials and non-http(s) schemes MUST be rejected
+    expect(isSafeHotspotLoginUrl("http://user:pass@192.168.88.1/login")).toBe(false);
     expect(isSafeHotspotLoginUrl("javascript:alert(1)")).toBe(false);
     expect(isSafeHotspotLoginUrl("data:text/html,hi")).toBe(false);
     expect(isSafeHotspotLoginUrl(null)).toBe(false);
+  });
+
+  it("validates redirect (dst), image URLs, hex colors, and MAC addresses (M1, L1)", () => {
+    expect(isSafeRedirectUrl("https://example.com/welcome")).toBe(true);
+    expect(isSafeRedirectUrl("http://captive.apple.com")).toBe(true);
+    expect(isSafeRedirectUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafeRedirectUrl("data:text/html,xss")).toBe(false);
+    expect(isSafeRedirectUrl("https://user:pass@example.com")).toBe(false);
+    expect(isSafeRedirectUrl(null)).toBe(false);
 
     expect(isSafeImageUrl("https://cdn.example.com/logo.png")).toBe(true);
     expect(isSafeImageUrl("javascript:alert(1)")).toBe(false);
-    expect(isSafeImageUrl(null)).toBe(false);
+
+    expect(sanitizeHexColor("#0284C7")).toBe("#0284C7");
+    expect(sanitizeHexColor("red; background-image: url(x)")).toBe("#0284C7");
+    expect(sanitizeHexColor(null)).toBe("#0284C7");
+
+    expect(sanitizeMacAddress("aa:bb:cc:dd:ee:ff")).toBe("AA:BB:CC:DD:EE:FF");
+    expect(sanitizeMacAddress("AA-BB-CC-DD-EE-FF")).toBe("AA-BB-CC-DD-EE-FF");
+    expect(sanitizeMacAddress("not-a-mac")).toBeNull();
+    expect(sanitizeMacAddress(null)).toBeNull();
   });
 
-  it("sends required headers and strict payload fields for STK, status, and claim endpoints", async () => {
+  it("sends required headers, AbortSignal, and strict payload fields for STK, status, and claim endpoints", async () => {
     const fetchMock = vi.fn<typeof fetch>();
     globalThis.fetch = fetchMock;
+    const ac = new AbortController();
 
     fetchMock.mockResolvedValueOnce(
       new Response(
@@ -64,11 +102,13 @@ describe("portal-api helpers", () => {
         mac_address: "AA:BB:CC:DD:EE:FF",
       },
       "stk-idem-1",
+      ac.signal,
     );
 
     const [stkUrl, stkInit] = fetchMock.mock.calls[0];
     expect(stkUrl).toContain("/api/v1/portal/acme-wifi/payments/stk-push");
     expect((stkInit?.headers as Record<string, string>)["Idempotency-Key"]).toBe("stk-idem-1");
+    expect(stkInit?.signal).toBe(ac.signal);
     expect(JSON.parse(String(stkInit?.body))).toEqual({
       internet_package_id: "pkg-1",
       payer_phone_e164: "+254712345678",
@@ -85,7 +125,7 @@ describe("portal-api helpers", () => {
     );
 
     await expect(
-      fetchPortalPaymentStatus("acme-wifi", "intent-1", "st_abc"),
+      fetchPortalPaymentStatus("acme-wifi", "intent-1", "st_abc", ac.signal),
     ).rejects.toMatchObject({
       status: 401,
       code: "PORTAL_STATUS_TOKEN_INVALID",
@@ -96,6 +136,7 @@ describe("portal-api helpers", () => {
     expect((statusInit?.headers as Record<string, string>)["X-Portal-Status-Token"]).toBe(
       "st_abc",
     );
+    expect(statusInit?.signal).toBe(ac.signal);
 
     fetchMock.mockResolvedValueOnce(
       new Response(
@@ -112,7 +153,7 @@ describe("portal-api helpers", () => {
       ),
     );
 
-    await claimPortalCredentials("acme-wifi", "intent-1", "ct_xyz", "claim-idem-1");
+    await claimPortalCredentials("acme-wifi", "intent-1", "ct_xyz", "claim-idem-1", ac.signal);
     const [claimUrl, claimInit] = fetchMock.mock.calls[2];
     expect(claimUrl).toContain(
       "/api/v1/portal/acme-wifi/payments/intents/intent-1/claim-credentials",
@@ -121,5 +162,6 @@ describe("portal-api helpers", () => {
     expect((claimInit?.headers as Record<string, string>)["X-Claim-Idempotency-Key"]).toBe(
       "claim-idem-1",
     );
+    expect(claimInit?.signal).toBe(ac.signal);
   });
 });

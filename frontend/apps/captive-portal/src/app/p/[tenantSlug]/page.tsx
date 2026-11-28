@@ -54,6 +54,7 @@ export default async function TenantCaptivePortalPage({
 
   return (
     <CaptivePortalClient
+      key={config.tenant_slug}
       config={config}
       linkLoginOnly={pick("link-login-only")}
       macAddress={pick("mac")}

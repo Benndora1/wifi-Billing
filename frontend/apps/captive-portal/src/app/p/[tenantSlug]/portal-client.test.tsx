@@ -1,9 +1,11 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { PublicPortalConfig } from "@wiflow/types";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import CaptivePortalClient from "@/app/p/[tenantSlug]/portal-client";
+import { HotspotConnectCard } from "@/components/HotspotConnectCard";
 
 const SAMPLE_CONFIG: PublicPortalConfig = {
   tenant_slug: "acme-wifi",
@@ -79,7 +81,6 @@ describe("CaptivePortalClient (M12.9.5)", () => {
     const user = userEvent.setup();
 
     fetchMock
-      // 1. STK Push initiation
       .mockResolvedValueOnce(
         jsonResponse(
           {
@@ -97,7 +98,6 @@ describe("CaptivePortalClient (M12.9.5)", () => {
           201,
         ),
       )
-      // 2. First status poll -> PROVISIONING
       .mockResolvedValueOnce(
         jsonResponse({
           payment_intent_id: "intent-100",
@@ -114,7 +114,6 @@ describe("CaptivePortalClient (M12.9.5)", () => {
           message: "Provisioning your Wi-Fi session...",
         }),
       )
-      // 3. Second status poll -> ACTIVE + credentials_ready
       .mockResolvedValueOnce(
         jsonResponse({
           payment_intent_id: "intent-100",
@@ -131,7 +130,6 @@ describe("CaptivePortalClient (M12.9.5)", () => {
           message: "Wi-Fi access is ready. Claim credentials to connect.",
         }),
       )
-      // 4. Credential claim
       .mockResolvedValueOnce(
         jsonResponse({
           hotspot_username: "hs_guest_100",
@@ -155,15 +153,16 @@ describe("CaptivePortalClient (M12.9.5)", () => {
       />,
     );
 
-    // Select second package and enter local Kenyan number
+    // Logo must set no-referrer so hotspot query params are not leaked
+    const logo = screen.getByAltText("Acme Hotspot logo");
+    expect(logo).toHaveAttribute("referrerpolicy", "no-referrer");
+
     await user.click(screen.getByRole("radio", { name: /24 Hour Unlimited/i }));
     await user.type(screen.getByLabelText(/M-Pesa phone number/i), "0712345678");
     await user.click(screen.getByRole("button", { name: /Pay KES 150\.00 with M-Pesa/i }));
 
-    // Wait for MikroTik handoff card after polling + claiming
     await screen.findByText(/Payment Verified — Wi-Fi Ready/i);
 
-    // Verify MikroTik hidden POST form
     const connectButton = screen.getByRole("button", { name: /Connect to Wi-Fi Now/i });
     const form = connectButton.closest("form");
     expect(form).not.toBeNull();
@@ -178,14 +177,12 @@ describe("CaptivePortalClient (M12.9.5)", () => {
       "https://example.com",
     );
 
-    // Password and tokens must NEVER be visibly rendered or persisted in web storage
     expect(screen.queryByText(/super_secret_hotspot_pw/)).not.toBeInTheDocument();
     expect(screen.queryByText(/ephemeral_status_tok_1/)).not.toBeInTheDocument();
     expect(screen.queryByText(/ephemeral_claim_tok_1/)).not.toBeInTheDocument();
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
 
-    // Verify separate status_token vs claim_token headers
     const statusHeaders = fetchMock.mock.calls[1][1]?.headers as Record<string, string>;
     expect(statusHeaders["X-Portal-Status-Token"]).toBe("ephemeral_status_tok_1");
     expect(statusHeaders["X-Portal-Claim-Token"]).toBeUndefined();
@@ -236,9 +233,7 @@ describe("CaptivePortalClient (M12.9.5)", () => {
           message: "Ready",
         }),
       )
-      // First claim fails with network drop (lost response)
       .mockRejectedValueOnce(new TypeError("Failed to fetch"))
-      // Retry claim succeeds
       .mockResolvedValueOnce(
         jsonResponse({
           hotspot_username: "hs_200",
@@ -278,26 +273,77 @@ describe("CaptivePortalClient (M12.9.5)", () => {
     );
   });
 
-  it("reuses the same Idempotency-Key after a network error on STK Push and handles replay-without-tokens safely", async () => {
+  it("handles claim 409 CREDENTIALS_NOT_READY by resuming polling and claim 410 by stopping permanently", async () => {
     const user = userEvent.setup();
 
     fetchMock
-      .mockRejectedValueOnce(new TypeError("Network timeout"))
       .mockResolvedValueOnce(
         jsonResponse(
           {
-            payment_intent_id: "intent-300",
-            internal_reference: "WF3003003003",
+            payment_intent_id: "intent-250",
+            internal_reference: "WF2502502502",
             status: "PENDING_CONFIRMATION",
             package_name: "1 Hour Express",
             expected_amount: "50.00",
             currency_code: "KES",
             expires_at: "2026-11-28T18:15:00Z",
-            message: "Already submitted",
-            status_token: null,
-            claim_token: null,
+            message: "Prompt sent",
+            status_token: "st_250",
+            claim_token: "ct_250",
           },
           201,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          payment_intent_id: "intent-250",
+          portal_status: "ACTIVE",
+          package_name: "1 Hour Express",
+          expected_amount: "50.00",
+          currency_code: "KES",
+          rate_limit: "5M/10M",
+          session_timeout_seconds: 3600,
+          expires_at: null,
+          credentials_ready: true,
+          credentials_claimed: false,
+          status_token_expires_at: "2026-11-28T18:30:00Z",
+          message: "Ready",
+        }),
+      )
+      // First claim gets 409 CREDENTIALS_NOT_READY -> resumes polling
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { detail: { code: "CREDENTIALS_NOT_READY", message: "Not ready yet" } },
+          409,
+        ),
+      )
+      // Next poll still ACTIVE + ready -> triggers second claim
+      .mockResolvedValueOnce(
+        jsonResponse({
+          payment_intent_id: "intent-250",
+          portal_status: "ACTIVE",
+          package_name: "1 Hour Express",
+          expected_amount: "50.00",
+          currency_code: "KES",
+          rate_limit: "5M/10M",
+          session_timeout_seconds: 3600,
+          expires_at: null,
+          credentials_ready: true,
+          credentials_claimed: false,
+          status_token_expires_at: "2026-11-28T18:30:00Z",
+          message: "Ready",
+        }),
+      )
+      // Second claim returns 410 CREDENTIALS_ALREADY_CLAIMED -> permanent terminal state
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            detail: {
+              code: "CREDENTIALS_ALREADY_CLAIMED",
+              message: "Wi-Fi credentials for this purchase have already been claimed.",
+            },
+          },
+          410,
         ),
       );
 
@@ -315,21 +361,122 @@ describe("CaptivePortalClient (M12.9.5)", () => {
     await user.type(screen.getByLabelText(/M-Pesa phone number/i), "0712345678");
     await user.click(screen.getByRole("button", { name: /Pay KES 50\.00 with M-Pesa/i }));
 
-    await screen.findByRole("alert");
-    await user.click(screen.getByRole("button", { name: /Pay KES 50\.00 with M-Pesa/i }));
+    await screen.findByText(/already been claimed/i);
+    expect(screen.queryByRole("button", { name: /Retry Wi-Fi Login/i })).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
 
-    await screen.findByText(/This payment request was already submitted/i);
+  it("reuses Idempotency-Key for same purchase retry, rotates it on phone/package change, and warns on replay-without-tokens (M3)", async () => {
+    const user = userEvent.setup();
+
+    fetchMock
+      .mockRejectedValueOnce(new TypeError("Network timeout"))
+      .mockRejectedValueOnce(new TypeError("Network timeout 2"))
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            payment_intent_id: "intent-300",
+            internal_reference: "WF3003003003",
+            status: "PENDING_CONFIRMATION",
+            package_name: "24 Hour Unlimited",
+            expected_amount: "150.00",
+            currency_code: "KES",
+            expires_at: "2026-11-28T18:15:00Z",
+            message: "Already submitted",
+            status_token: null,
+            claim_token: null,
+          },
+          201,
+        ),
+      );
+
+    render(
+      <CaptivePortalClient
+        config={SAMPLE_CONFIG}
+        linkLoginOnly="http://192.168.88.1/login"
+        macAddress="invalid-mac-format"
+        dstUrl={null}
+        routerError={null}
+        pollIntervalMs={15}
+      />,
+    );
+
+    // 1st attempt: pkg-1h + 0712345678 -> fails
+    await user.type(screen.getByLabelText(/M-Pesa phone number/i), "0712345678");
+    await user.click(screen.getByRole("button", { name: /Pay KES 50\.00 with M-Pesa/i }));
+    await screen.findByRole("alert");
+
+    // 2nd attempt: SAME pkg-1h + 0712345678 -> must REUSE Idempotency-Key and sanitize invalid MAC to null
+    await user.click(screen.getByRole("button", { name: /Pay KES 50\.00 with M-Pesa/i }));
+    await screen.findByRole("alert");
+
+    // 3rd attempt: DIFFERENT package (pkg-24h) -> must ROTATE Idempotency-Key
+    await user.click(screen.getByRole("radio", { name: /24 Hour Unlimited/i }));
+    await user.click(screen.getByRole("button", { name: /Pay KES 150\.00 with M-Pesa/i }));
+
+    await screen.findByText(/Do not pay again yet/i);
     expect(screen.getAllByText(/WF3003003003/).length).toBeGreaterThan(0);
 
-    const firstIdem = (fetchMock.mock.calls[0][1]?.headers as Record<string, string>)[
-      "Idempotency-Key"
-    ];
-    const secondIdem = (fetchMock.mock.calls[1][1]?.headers as Record<string, string>)[
-      "Idempotency-Key"
-    ];
-    expect(secondIdem).toBe(firstIdem);
+    const idem1 = (fetchMock.mock.calls[0][1]?.headers as Record<string, string>)["Idempotency-Key"];
+    const idem2 = (fetchMock.mock.calls[1][1]?.headers as Record<string, string>)["Idempotency-Key"];
+    const idem3 = (fetchMock.mock.calls[2][1]?.headers as Record<string, string>)["Idempotency-Key"];
+    expect(idem2).toBe(idem1);
+    expect(idem3).not.toBe(idem1);
+
+    // Malformed MAC sanitized to null before sending to backend
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).mac_address).toBeNull();
     // Must not attempt polling when tokens were null
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("caps consecutive polling network errors into POLL_PAUSED and aborts in-flight polls on unmount (M2)", async () => {
+    const user = userEvent.setup();
+    const capturedSignals: AbortSignal[] = [];
+
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            payment_intent_id: "intent-350",
+            internal_reference: "WF3503503503",
+            status: "PENDING_CONFIRMATION",
+            package_name: "1 Hour Express",
+            expected_amount: "50.00",
+            currency_code: "KES",
+            expires_at: "2026-11-28T18:15:00Z",
+            message: "Prompt sent",
+            status_token: "st_350",
+            claim_token: "ct_350",
+          },
+          201,
+        ),
+      )
+      .mockImplementation((_url, init) => {
+        if (init?.signal) capturedSignals.push(init.signal);
+        return Promise.reject(new TypeError("Offline"));
+      });
+
+    const { unmount } = render(
+      <CaptivePortalClient
+        config={SAMPLE_CONFIG}
+        linkLoginOnly="http://192.168.88.1/login"
+        macAddress={null}
+        dstUrl={null}
+        routerError={null}
+        pollIntervalMs={10}
+        maxConsecutivePollErrors={2}
+      />,
+    );
+
+    await user.type(screen.getByLabelText(/M-Pesa phone number/i), "0712345678");
+    await user.click(screen.getByRole("button", { name: /Pay KES 50\.00 with M-Pesa/i }));
+
+    await screen.findByText(/Unable to reach the portal server after multiple attempts/i);
+    // 1 STK + 2 failed polls = 3 calls total (bounded, stopped automatically)
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(capturedSignals.length).toBe(2);
+
+    unmount();
   });
 
   it("displays RECONCILIATION_REQUIRED warning without prompting a duplicate payment", async () => {
@@ -372,7 +519,7 @@ describe("CaptivePortalClient (M12.9.5)", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("handles expired status token (401) and already-claimed (410) gracefully", async () => {
+  it("handles expired status token (401) and resets state cleanly on tenant_slug change (M4)", async () => {
     const user = userEvent.setup();
 
     fetchMock
@@ -400,7 +547,7 @@ describe("CaptivePortalClient (M12.9.5)", () => {
         ),
       );
 
-    render(
+    const { rerender } = render(
       <CaptivePortalClient
         config={SAMPLE_CONFIG}
         linkLoginOnly="http://192.168.88.1/login"
@@ -415,10 +562,24 @@ describe("CaptivePortalClient (M12.9.5)", () => {
     await user.click(screen.getByRole("button", { name: /Pay KES 50\.00 with M-Pesa/i }));
 
     await screen.findByText(/payment status session expired/i);
-    expect(screen.getByRole("button", { name: /Start New Purchase/i })).toBeInTheDocument();
+
+    // Switching tenant must wipe prior purchase state completely
+    rerender(
+      <CaptivePortalClient
+        config={{ ...SAMPLE_CONFIG, tenant_slug: "beta-wifi", brand_name: "Beta Wi-Fi" }}
+        linkLoginOnly="http://192.168.88.1/login"
+        macAddress={null}
+        dstUrl={null}
+        routerError={null}
+        pollIntervalMs={15}
+      />,
+    );
+
+    expect(screen.getByText("Beta Wi-Fi")).toBeInTheDocument();
+    expect(screen.queryByText(/WF5005005005/)).not.toBeInTheDocument();
   });
 
-  it("preserves voucher redemption and blocks unsafe javascript: link-login-only URLs", async () => {
+  it("blocks external link-login-only exfiltration hosts and invalid dst URLs on voucher & M-Pesa handoff (H1, M1)", async () => {
     const user = userEvent.setup();
 
     fetchMock.mockResolvedValueOnce(
@@ -436,9 +597,9 @@ describe("CaptivePortalClient (M12.9.5)", () => {
     render(
       <CaptivePortalClient
         config={SAMPLE_CONFIG}
-        linkLoginOnly="javascript:alert(1)"
+        linkLoginOnly="https://attacker.evil/steal"
         macAddress="AA:BB:CC:DD:EE:FF"
-        dstUrl={null}
+        dstUrl="javascript:alert(1)"
         routerError={null}
       />,
     );
@@ -449,9 +610,34 @@ describe("CaptivePortalClient (M12.9.5)", () => {
 
     await screen.findByText(/Voucher Activated/i);
     expect(
-      screen.getByText(/No router login redirect URL was detected/i),
+      screen.getByText(/No trusted local router login URL was detected/i),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Connect to Wi-Fi Now/i })).not.toBeInTheDocument();
     expect(submitSpy).not.toHaveBeenCalled();
+  });
+
+  it("auto-submits HotspotConnectCard exactly once under React StrictMode and strips unsafe dst (M1, L3)", async () => {
+    render(
+      <StrictMode>
+        <HotspotConnectCard
+          title="Ready"
+          message="Connecting..."
+          packageName="1 Hour Express"
+          rateLimit="5M/10M"
+          expiresAt={null}
+          hotspotUsername="hs_strict"
+          hotspotPassword="pw_strict"
+          safeLoginUrl="http://192.168.88.1/login"
+          dstUrl="javascript:alert(1)"
+        />
+      </StrictMode>,
+    );
+
+    const form = screen.getByRole("button", { name: /Connect to Wi-Fi Now/i }).closest("form");
+    expect(form?.querySelector('input[name="dst"]')).toBeNull();
+
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+    });
   });
 });

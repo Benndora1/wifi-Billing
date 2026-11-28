@@ -9,6 +9,10 @@ import type {
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
 
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+const MAC_ADDRESS_RE = /^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
 export class PortalApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -21,24 +25,97 @@ export class PortalApiError extends Error {
   }
 }
 
-export function isSafeHotspotLoginUrl(rawUrl: string | null): boolean {
+function isPrivateOrLinkLocalIpv4(host: string): boolean {
+  const match = IPV4_RE.exec(host);
+  if (!match) return false;
+  const octets = match.slice(1).map((part) => Number(part));
+  if (octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return false;
+
+  const [a, b] = octets;
+  // RFC 1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  // RFC 6598 (CGNAT): 100.64.0.0/10
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  // Link-local: 169.254.0.0/16
+  if (a === 169 && b === 254) return true;
+
+  return false;
+}
+
+function getConfiguredAllowedHotspotHosts(): string[] {
+  const raw = process.env.NEXT_PUBLIC_ALLOWED_HOTSPOT_HOSTS || "";
+  return raw
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/**
+ * Validate MikroTik `link-login-only` target to prevent credential exfiltration to arbitrary
+ * external hosts. Permits ONLY http/https URLs without embedded credentials targeting:
+ *  - Private/local router IPv4 ranges (RFC 1918, RFC 6598, link-local 169.254/16),
+ *  - Explicitly configured `NEXT_PUBLIC_ALLOWED_HOTSPOT_HOSTS` (or `allowedHosts`), or
+ *  - Loopback (`localhost` / `127.0.0.1`) outside production.
+ */
+export function isSafeHotspotLoginUrl(
+  rawUrl: string | null,
+  allowedHosts?: string[],
+): boolean {
   if (!rawUrl) return false;
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+
+    const host = parsed.hostname.toLowerCase();
+    if (!host) return false;
+
+    if (isPrivateOrLinkLocalIpv4(host)) return true;
+
+    const allowlist = (allowedHosts ?? getConfiguredAllowedHotspotHosts()).map((h) =>
+      h.trim().toLowerCase(),
+    );
+    if (allowlist.includes(host)) return true;
+
+    if (process.env.NODE_ENV !== "production" && (host === "localhost" || host === "127.0.0.1")) {
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** Validate post-login redirect (`dst`) URL: strictly http/https without embedded credentials. */
+export function isSafeRedirectUrl(rawUrl: string | null): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    return true;
   } catch {
     return false;
   }
 }
 
 export function isSafeImageUrl(rawUrl: string | null): boolean {
-  if (!rawUrl) return false;
-  try {
-    const parsed = new URL(rawUrl);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
+  return isSafeRedirectUrl(rawUrl);
+}
+
+export function sanitizeHexColor(rawColor: string | null | undefined, fallback = "#0284C7"): string {
+  if (!rawColor) return fallback;
+  const trimmed = rawColor.trim();
+  return HEX_COLOR_RE.test(trimmed) ? trimmed : fallback;
+}
+
+export function sanitizeMacAddress(rawMac: string | null | undefined): string | null {
+  if (!rawMac) return null;
+  const trimmed = rawMac.trim().toUpperCase();
+  return MAC_ADDRESS_RE.test(trimmed) ? trimmed : null;
 }
 
 /**
@@ -95,12 +172,14 @@ async function parseErrorResponse(res: Response, fallbackMessage: string): Promi
 export async function redeemPortalVoucher(
   tenantSlug: string,
   payload: { code: string; phone_e164: string | null; mac_address: string | null },
+  signal?: AbortSignal,
 ): Promise<VoucherRedeemResponse> {
   const res = await fetch(
     `${API_BASE}/api/v1/portal/${encodeURIComponent(tenantSlug)}/vouchers/redeem`,
     {
       method: "POST",
       cache: "no-store",
+      signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     },
@@ -115,12 +194,14 @@ export async function initiatePortalStkPush(
   tenantSlug: string,
   payload: PortalStkPushRequest,
   idempotencyKey: string,
+  signal?: AbortSignal,
 ): Promise<PortalStkPushResponse> {
   const res = await fetch(
     `${API_BASE}/api/v1/portal/${encodeURIComponent(tenantSlug)}/payments/stk-push`,
     {
       method: "POST",
       cache: "no-store",
+      signal,
       headers: {
         "Content-Type": "application/json",
         "Idempotency-Key": idempotencyKey,
@@ -142,12 +223,14 @@ export async function fetchPortalPaymentStatus(
   tenantSlug: string,
   paymentIntentId: string,
   statusToken: string,
+  signal?: AbortSignal,
 ): Promise<PortalPaymentStatusResponse> {
   const res = await fetch(
     `${API_BASE}/api/v1/portal/${encodeURIComponent(tenantSlug)}/payments/intents/${encodeURIComponent(paymentIntentId)}/status`,
     {
       method: "GET",
       cache: "no-store",
+      signal,
       headers: {
         "X-Portal-Status-Token": statusToken,
       },
@@ -164,12 +247,14 @@ export async function claimPortalCredentials(
   paymentIntentId: string,
   claimToken: string,
   claimIdempotencyKey: string,
+  signal?: AbortSignal,
 ): Promise<PortalCredentialClaimResponse> {
   const res = await fetch(
     `${API_BASE}/api/v1/portal/${encodeURIComponent(tenantSlug)}/payments/intents/${encodeURIComponent(paymentIntentId)}/claim-credentials`,
     {
       method: "POST",
       cache: "no-store",
+      signal,
       headers: {
         "X-Portal-Claim-Token": claimToken,
         "X-Claim-Idempotency-Key": claimIdempotencyKey,

@@ -20,6 +20,8 @@ import {
   normalizePhoneToE164,
   PortalApiError,
   redeemPortalVoucher,
+  sanitizeHexColor,
+  sanitizeMacAddress,
 } from "@/lib/portal-api";
 
 type PortalTab = "mpesa" | "voucher";
@@ -27,6 +29,7 @@ type PortalTab = "mpesa" | "voucher";
 type PurchasePhase =
   | "IDLE"
   | "POLLING"
+  | "POLL_PAUSED"
   | "CLAIMING"
   | "CLAIM_RETRYABLE"
   | "CLAIMED_HANDOFF"
@@ -113,6 +116,8 @@ export default function CaptivePortalClient({
   dstUrl,
   routerError,
   pollIntervalMs = 2500,
+  maxPollAttempts = 360,
+  maxConsecutivePollErrors = 5,
 }: {
   config: PublicPortalConfig;
   linkLoginOnly: string | null;
@@ -120,6 +125,8 @@ export default function CaptivePortalClient({
   dstUrl: string | null;
   routerError: string | null;
   pollIntervalMs?: number;
+  maxPollAttempts?: number;
+  maxConsecutivePollErrors?: number;
 }) {
   const hasPackages = config.packages.length > 0;
   const [activeTab, setActiveTab] = useState<PortalTab>(hasPackages ? "mpesa" : "voucher");
@@ -142,44 +149,92 @@ export default function CaptivePortalClient({
   // Shared error banner
   const [error, setError] = useState<string | null>(routerError);
 
-  // Stable STK Idempotency-Key per (packageId, normalizedPhone) attempt
+  // Stable STK Idempotency-Key per (packageId, normalizedPhone, mac) attempt
   const stkIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
   const mountedRef = useRef(true);
+  const sessionGenRef = useRef(0);
   const pollTimerRef = useRef<number | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const claimAbortRef = useRef<AbortController | null>(null);
+  const pollInFlightRef = useRef(false);
   const claimInFlightRef = useRef(false);
+  const pollAttemptsRef = useRef(0);
+  const consecutivePollErrorsRef = useRef(0);
+  const prevTenantSlugRef = useRef(config.tenant_slug);
 
   const safeLoginUrl = isSafeHotspotLoginUrl(linkLoginOnly) ? linkLoginOnly : null;
   const safeLogoUrl = isSafeImageUrl(config.logo_url) ? config.logo_url : null;
-  const brandColor = config.primary_color || "#0284C7";
+  const safeMacAddress = sanitizeMacAddress(macAddress);
+  const brandColor = sanitizeHexColor(config.primary_color, "#0284C7");
   const selectedPackage =
     config.packages.find((pkg) => pkg.id === selectedPackageId) ?? config.packages[0] ?? null;
+
+  const abortActiveRequests = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (pollAbortRef.current) {
+      pollAbortRef.current.abort();
+      pollAbortRef.current = null;
+    }
+    if (claimAbortRef.current) {
+      claimAbortRef.current.abort();
+      claimAbortRef.current = null;
+    }
+    pollInFlightRef.current = false;
+    claimInFlightRef.current = false;
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (pollTimerRef.current !== null) {
-        window.clearTimeout(pollTimerRef.current);
-      }
+      sessionGenRef.current += 1;
+      abortActiveRequests();
     };
-  }, []);
+  }, [abortActiveRequests]);
 
-  const clearPollTimer = useCallback(() => {
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
+  // Defense-in-depth reset if tenant_slug changes without remounting.
+  useEffect(() => {
+    if (prevTenantSlugRef.current !== config.tenant_slug) {
+      prevTenantSlugRef.current = config.tenant_slug;
+      sessionGenRef.current += 1;
+      abortActiveRequests();
+      stkIdempotencyRef.current = null;
+      pollAttemptsRef.current = 0;
+      consecutivePollErrorsRef.current = 0;
+      setPurchase(null);
+      setRedeemed(null);
+      setSelectedPackageId(config.packages[0]?.id ?? "");
+      setActiveTab(config.packages.length > 0 ? "mpesa" : "voucher");
+      setError(routerError);
     }
-  }, []);
+  }, [abortActiveRequests, config.packages, config.tenant_slug, routerError]);
 
   const executeClaim = useCallback(
-    async (sessionSnapshot: {
-      paymentIntentId: string;
-      claimToken: string;
-      claimIdempotencyKey: string;
-    }) => {
-      if (claimInFlightRef.current) return;
+    async (
+      sessionSnapshot: {
+        paymentIntentId: string;
+        claimToken: string;
+        claimIdempotencyKey: string;
+      },
+      expectedGen: number,
+    ) => {
+      if (claimInFlightRef.current || expectedGen !== sessionGenRef.current) return;
       claimInFlightRef.current = true;
-      clearPollTimer();
+
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      if (pollAbortRef.current) {
+        pollAbortRef.current.abort();
+        pollAbortRef.current = null;
+      }
+
+      const controller = new AbortController();
+      claimAbortRef.current = controller;
 
       setPurchase((prev) =>
         prev
@@ -198,8 +253,14 @@ export default function CaptivePortalClient({
           sessionSnapshot.paymentIntentId,
           sessionSnapshot.claimToken,
           sessionSnapshot.claimIdempotencyKey,
+          controller.signal,
         );
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || expectedGen !== sessionGenRef.current) return;
+
+        // Avoid retaining plaintext hotspot_password in state if no trusted router URL exists.
+        const sanitizedClaimed: PortalCredentialClaimResponse = safeLoginUrl
+          ? claimed
+          : { ...claimed, hotspot_password: "" };
 
         // Clear ephemeral bearer tokens once credentials have been claimed.
         setPurchase((prev) =>
@@ -211,17 +272,23 @@ export default function CaptivePortalClient({
                 statusToken: null,
                 claimToken: null,
                 pollWarning: null,
-                statusMessage: claimed.message,
-                claimedCredentials: claimed,
+                statusMessage: sanitizedClaimed.message,
+                claimedCredentials: sanitizedClaimed,
               }
             : prev,
         );
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          expectedGen !== sessionGenRef.current ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
 
         if (err instanceof PortalApiError) {
           if (err.status === 409 && err.code === "CREDENTIALS_NOT_READY") {
-            // Backend reports provisioning is not ready yet; resume polling.
+            // Backend reports provisioning is not ready yet; resume polling cleanly.
             setPurchase((prev) =>
               prev
                 ? {
@@ -231,6 +298,7 @@ export default function CaptivePortalClient({
                   }
                 : prev,
             );
+            setPollRestartNonce((n) => n + 1);
             return;
           }
 
@@ -279,10 +347,13 @@ export default function CaptivePortalClient({
             : prev,
         );
       } finally {
+        if (claimAbortRef.current === controller) {
+          claimAbortRef.current = null;
+        }
         claimInFlightRef.current = false;
       }
     },
-    [clearPollTimer, config.tenant_slug],
+    [config.tenant_slug, safeLoginUrl],
   );
 
   const pollOnce = useCallback(
@@ -291,14 +362,44 @@ export default function CaptivePortalClient({
       statusToken: string,
       claimToken: string | null,
       claimIdempotencyKey: string,
-    ): Promise<boolean> => {
+      expectedGen: number,
+    ): Promise<{ continuePolling: boolean; nextDelayMs: number }> => {
+      if (pollInFlightRef.current || expectedGen !== sessionGenRef.current) {
+        return { continuePolling: false, nextDelayMs: pollIntervalMs };
+      }
+
+      if (pollAttemptsRef.current >= maxPollAttempts) {
+        setPurchase((prev) =>
+          prev
+            ? {
+                ...prev,
+                phase: "POLL_PAUSED",
+                pollWarning: null,
+                statusMessage:
+                  "Automatic status checks paused after waiting. Tap Check Status Now if you completed M-Pesa payment.",
+              }
+            : prev,
+        );
+        return { continuePolling: false, nextDelayMs: pollIntervalMs };
+      }
+
+      pollInFlightRef.current = true;
+      pollAttemptsRef.current += 1;
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
+
       try {
         const res: PortalPaymentStatusResponse = await fetchPortalPaymentStatus(
           config.tenant_slug,
           paymentIntentId,
           statusToken,
+          controller.signal,
         );
-        if (!mountedRef.current) return false;
+        if (!mountedRef.current || expectedGen !== sessionGenRef.current) {
+          return { continuePolling: false, nextDelayMs: pollIntervalMs };
+        }
+
+        consecutivePollErrorsRef.current = 0;
 
         if (res.portal_status === "FAILED") {
           setPurchase((prev) =>
@@ -314,7 +415,7 @@ export default function CaptivePortalClient({
                 }
               : prev,
           );
-          return false;
+          return { continuePolling: false, nextDelayMs: pollIntervalMs };
         }
 
         if (res.portal_status === "RECONCILIATION_REQUIRED") {
@@ -331,7 +432,7 @@ export default function CaptivePortalClient({
                 }
               : prev,
           );
-          return false;
+          return { continuePolling: false, nextDelayMs: pollIntervalMs };
         }
 
         if (res.portal_status === "ACTIVE") {
@@ -350,7 +451,7 @@ export default function CaptivePortalClient({
                   }
                 : prev,
             );
-            return false;
+            return { continuePolling: false, nextDelayMs: pollIntervalMs };
           }
 
           if (res.credentials_ready && claimToken) {
@@ -364,12 +465,15 @@ export default function CaptivePortalClient({
                   }
                 : prev,
             );
-            void executeClaim({
-              paymentIntentId,
-              claimToken,
-              claimIdempotencyKey,
-            });
-            return false;
+            void executeClaim(
+              {
+                paymentIntentId,
+                claimToken,
+                claimIdempotencyKey,
+              },
+              expectedGen,
+            );
+            return { continuePolling: false, nextDelayMs: pollIntervalMs };
           }
         }
 
@@ -383,9 +487,15 @@ export default function CaptivePortalClient({
               }
             : prev,
         );
-        return true;
+        return { continuePolling: true, nextDelayMs: pollIntervalMs };
       } catch (err) {
-        if (!mountedRef.current) return false;
+        if (
+          !mountedRef.current ||
+          expectedGen !== sessionGenRef.current ||
+          controller.signal.aborted
+        ) {
+          return { continuePolling: false, nextDelayMs: pollIntervalMs };
+        }
 
         if (err instanceof PortalApiError && err.status === 401) {
           setPurchase((prev) =>
@@ -401,9 +511,29 @@ export default function CaptivePortalClient({
                 }
               : prev,
           );
-          return false;
+          return { continuePolling: false, nextDelayMs: pollIntervalMs };
         }
 
+        consecutivePollErrorsRef.current += 1;
+        if (consecutivePollErrorsRef.current >= maxConsecutivePollErrors) {
+          setPurchase((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  phase: "POLL_PAUSED",
+                  pollWarning: null,
+                  statusMessage:
+                    "Unable to reach the portal server after multiple attempts. Tap Check Status Now when your connection stabilizes.",
+                }
+              : prev,
+          );
+          return { continuePolling: false, nextDelayMs: pollIntervalMs };
+        }
+
+        const backoffDelay = Math.min(
+          pollIntervalMs * 2 ** (consecutivePollErrorsRef.current - 1),
+          15000,
+        );
         setPurchase((prev) =>
           prev
             ? {
@@ -412,10 +542,21 @@ export default function CaptivePortalClient({
               }
             : prev,
         );
-        return true;
+        return { continuePolling: true, nextDelayMs: backoffDelay };
+      } finally {
+        if (pollAbortRef.current === controller) {
+          pollAbortRef.current = null;
+        }
+        pollInFlightRef.current = false;
       }
     },
-    [config.tenant_slug, executeClaim],
+    [
+      config.tenant_slug,
+      executeClaim,
+      maxConsecutivePollErrors,
+      maxPollAttempts,
+      pollIntervalMs,
+    ],
   );
 
   const pollingPhase = purchase?.phase ?? null;
@@ -424,7 +565,7 @@ export default function CaptivePortalClient({
   const pollingClaimToken = purchase?.claimToken ?? null;
   const pollingClaimKey = purchase?.claimIdempotencyKey ?? null;
 
-  // Sequential polling loop while purchase.phase === "POLLING"
+  // Bounded sequential polling loop while purchase.phase === "POLLING"
   useEffect(() => {
     if (
       pollingPhase !== "POLLING" ||
@@ -432,36 +573,48 @@ export default function CaptivePortalClient({
       !pollingStatusToken ||
       !pollingClaimKey
     ) {
-      clearPollTimer();
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
       return;
     }
 
     let cancelled = false;
+    const expectedGen = sessionGenRef.current;
 
-    const scheduleNext = () => {
-      if (cancelled || !mountedRef.current) return;
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled || !mountedRef.current || expectedGen !== sessionGenRef.current) return;
       pollTimerRef.current = window.setTimeout(async () => {
-        if (cancelled || !mountedRef.current) return;
-        const shouldContinue = await pollOnce(
+        if (cancelled || !mountedRef.current || expectedGen !== sessionGenRef.current) return;
+        const { continuePolling, nextDelayMs } = await pollOnce(
           pollingIntentId,
           pollingStatusToken,
           pollingClaimToken,
           pollingClaimKey,
+          expectedGen,
         );
-        if (shouldContinue && !cancelled && mountedRef.current) {
-          scheduleNext();
+        if (
+          continuePolling &&
+          !cancelled &&
+          mountedRef.current &&
+          expectedGen === sessionGenRef.current
+        ) {
+          scheduleNext(nextDelayMs);
         }
-      }, pollIntervalMs);
+      }, delayMs);
     };
 
-    scheduleNext();
+    scheduleNext(pollIntervalMs);
 
     return () => {
       cancelled = true;
-      clearPollTimer();
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
     };
   }, [
-    clearPollTimer,
     pollIntervalMs,
     pollOnce,
     pollRestartNonce,
@@ -473,8 +626,11 @@ export default function CaptivePortalClient({
   ]);
 
   function handleResetPurchase() {
-    clearPollTimer();
+    sessionGenRef.current += 1;
+    abortActiveRequests();
     stkIdempotencyRef.current = null;
+    pollAttemptsRef.current = 0;
+    consecutivePollErrorsRef.current = 0;
     setPurchase(null);
     setError(null);
   }
@@ -495,7 +651,7 @@ export default function CaptivePortalClient({
       return;
     }
 
-    const signature = `${selectedPackage.id}|${normalizedPhone}|${macAddress || ""}`;
+    const signature = `${selectedPackage.id}|${normalizedPhone}|${safeMacAddress || ""}`;
     if (!stkIdempotencyRef.current || stkIdempotencyRef.current.signature !== signature) {
       stkIdempotencyRef.current = {
         signature,
@@ -504,6 +660,11 @@ export default function CaptivePortalClient({
     }
     const idempotencyKey = stkIdempotencyRef.current.key;
 
+    sessionGenRef.current += 1;
+    const expectedGen = sessionGenRef.current;
+    pollAttemptsRef.current = 0;
+    consecutivePollErrorsRef.current = 0;
+
     setStkSubmitting(true);
     try {
       const res = await initiatePortalStkPush(
@@ -511,11 +672,11 @@ export default function CaptivePortalClient({
         {
           internet_package_id: selectedPackage.id,
           payer_phone_e164: normalizedPhone,
-          mac_address: macAddress || null,
+          mac_address: safeMacAddress,
         },
         idempotencyKey,
       );
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || expectedGen !== sessionGenRef.current) return;
 
       const claimIdempotencyKey = generateOpaqueIdempotencyKey("claim");
 
@@ -573,7 +734,7 @@ export default function CaptivePortalClient({
           claimIdempotencyKey,
           portalStatus: "PENDING",
           statusMessage:
-            "This payment request was already submitted. Check your phone for the M-Pesa prompt or contact support with your reference.",
+            "This payment request was already submitted, so automatic status tracking cannot be resumed in this browser session.",
           pollWarning: null,
           claimedCredentials: null,
         });
@@ -596,7 +757,7 @@ export default function CaptivePortalClient({
         claimedCredentials: null,
       });
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || expectedGen !== sessionGenRef.current) return;
       if (err instanceof PortalApiError) {
         setError(err.message);
       } else {
@@ -612,26 +773,62 @@ export default function CaptivePortalClient({
   }
 
   async function handleManualStatusCheck() {
-    if (!purchase || purchase.phase !== "POLLING" || !purchase.statusToken) return;
-    clearPollTimer();
-    const shouldContinue = await pollOnce(
+    if (
+      !purchase ||
+      (purchase.phase !== "POLLING" && purchase.phase !== "POLL_PAUSED") ||
+      !purchase.statusToken ||
+      pollInFlightRef.current
+    ) {
+      return;
+    }
+
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+
+    // Reset consecutive error count & grant additional poll budget on explicit user check
+    consecutivePollErrorsRef.current = 0;
+    if (pollAttemptsRef.current >= maxPollAttempts) {
+      pollAttemptsRef.current = Math.max(0, maxPollAttempts - 20);
+    }
+
+    const expectedGen = sessionGenRef.current;
+    if (purchase.phase === "POLL_PAUSED") {
+      setPurchase((prev) =>
+        prev
+          ? {
+              ...prev,
+              phase: "POLLING",
+              pollWarning: null,
+              statusMessage: "Checking payment status...",
+            }
+          : prev,
+      );
+    }
+
+    const { continuePolling } = await pollOnce(
       purchase.paymentIntentId,
       purchase.statusToken,
       purchase.claimToken,
       purchase.claimIdempotencyKey,
+      expectedGen,
     );
-    if (shouldContinue && mountedRef.current) {
+    if (continuePolling && mountedRef.current && expectedGen === sessionGenRef.current) {
       setPollRestartNonce((n) => n + 1);
     }
   }
 
   async function handleRetryClaim() {
     if (!purchase || purchase.phase !== "CLAIM_RETRYABLE" || !purchase.claimToken) return;
-    await executeClaim({
-      paymentIntentId: purchase.paymentIntentId,
-      claimToken: purchase.claimToken,
-      claimIdempotencyKey: purchase.claimIdempotencyKey,
-    });
+    await executeClaim(
+      {
+        paymentIntentId: purchase.paymentIntentId,
+        claimToken: purchase.claimToken,
+        claimIdempotencyKey: purchase.claimIdempotencyKey,
+      },
+      sessionGenRef.current,
+    );
   }
 
   async function handleRedeem(event: React.FormEvent) {
@@ -653,10 +850,10 @@ export default function CaptivePortalClient({
       const data = await redeemPortalVoucher(config.tenant_slug, {
         code: code.trim(),
         phone_e164: normalizedOptionalPhone,
-        mac_address: macAddress || null,
+        mac_address: safeMacAddress,
       });
       if (!mountedRef.current) return;
-      setRedeemed(data);
+      setRedeemed(safeLoginUrl ? data : { ...data, hotspot_password: "" });
     } catch (err) {
       if (!mountedRef.current) return;
       if (err instanceof PortalApiError) {
@@ -685,6 +882,7 @@ export default function CaptivePortalClient({
             <img
               src={safeLogoUrl}
               alt={`${config.brand_name} logo`}
+              referrerPolicy="no-referrer"
               className="h-10 w-10 rounded-lg bg-white/95 object-contain p-1"
             />
           )}
@@ -801,7 +999,8 @@ export default function CaptivePortalClient({
                   ? "bg-rose-100 text-rose-700"
                   : purchase.phase === "RECONCILIATION_REQUIRED" ||
                       purchase.phase === "TOKEN_EXPIRED" ||
-                      purchase.phase === "REPLAY_WITHOUT_TOKENS"
+                      purchase.phase === "REPLAY_WITHOUT_TOKENS" ||
+                      purchase.phase === "POLL_PAUSED"
                     ? "bg-amber-100 text-amber-800"
                     : purchase.phase === "ALREADY_CLAIMED"
                       ? "bg-slate-100 text-slate-700"
@@ -814,6 +1013,7 @@ export default function CaptivePortalClient({
 
           {/* Step progress bar for active payment/provisioning */}
           {(purchase.phase === "POLLING" ||
+            purchase.phase === "POLL_PAUSED" ||
             purchase.phase === "CLAIMING" ||
             purchase.phase === "CLAIM_RETRYABLE") && (
             <ol aria-label="Payment progress" className="mt-4 grid grid-cols-4 gap-1.5">
@@ -828,7 +1028,9 @@ export default function CaptivePortalClient({
                         done
                           ? "bg-emerald-500"
                           : active
-                            ? "animate-pulse bg-sky-500"
+                            ? purchase.phase === "POLL_PAUSED"
+                              ? "bg-amber-500"
+                              : "animate-pulse bg-sky-500"
                             : "bg-slate-200"
                       }`}
                     />
@@ -853,20 +1055,20 @@ export default function CaptivePortalClient({
             </p>
           )}
 
-          {purchase.phase === "RECONCILIATION_REQUIRED" && (
+          {(purchase.phase === "RECONCILIATION_REQUIRED" ||
+            purchase.phase === "REPLAY_WITHOUT_TOKENS") && (
             <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
               <p className="font-semibold">Do not pay again yet.</p>
               <p className="mt-1">
-                Check your phone for an M-Pesa confirmation SMS. If money was deducted, share
-                reference <span className="font-mono font-semibold">{purchase.internalReference}</span>{" "}
-                with hotspot support{supportLine ? ` (${supportLine})` : ""}.
+                Check your phone for an M-Pesa prompt or confirmation SMS. If money was deducted,
+                share reference{" "}
+                <span className="font-mono font-semibold">{purchase.internalReference}</span> with
+                hotspot support{supportLine ? ` (${supportLine})` : ""}.
               </p>
             </div>
           )}
 
-          {(purchase.phase === "TOKEN_EXPIRED" ||
-            purchase.phase === "REPLAY_WITHOUT_TOKENS" ||
-            purchase.phase === "ALREADY_CLAIMED") &&
+          {(purchase.phase === "TOKEN_EXPIRED" || purchase.phase === "ALREADY_CLAIMED") &&
             supportLine && (
               <p className="mt-3 text-xs text-slate-600">
                 Need help? Contact support at <span className="font-medium">{supportLine}</span>{" "}
@@ -876,11 +1078,18 @@ export default function CaptivePortalClient({
             )}
 
           <div className="mt-4 flex flex-col gap-2">
-            {purchase.phase === "POLLING" && (
+            {(purchase.phase === "POLLING" || purchase.phase === "POLL_PAUSED") && (
               <button
                 type="button"
                 onClick={handleManualStatusCheck}
-                className="w-full rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                className={`w-full rounded-lg px-4 py-2 text-xs font-medium ${
+                  purchase.phase === "POLL_PAUSED"
+                    ? "text-white"
+                    : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                }`}
+                style={
+                  purchase.phase === "POLL_PAUSED" ? { backgroundColor: brandColor } : undefined
+                }
               >
                 Check Status Now
               </button>
@@ -898,9 +1107,7 @@ export default function CaptivePortalClient({
             )}
 
             {(purchase.phase === "FAILED" ||
-              purchase.phase === "RECONCILIATION_REQUIRED" ||
               purchase.phase === "TOKEN_EXPIRED" ||
-              purchase.phase === "REPLAY_WITHOUT_TOKENS" ||
               purchase.phase === "ALREADY_CLAIMED") && (
               <button
                 type="button"
@@ -909,6 +1116,17 @@ export default function CaptivePortalClient({
                 className="w-full rounded-lg px-4 py-2.5 text-sm font-medium text-white"
               >
                 Start New Purchase
+              </button>
+            )}
+
+            {(purchase.phase === "RECONCILIATION_REQUIRED" ||
+              purchase.phase === "REPLAY_WITHOUT_TOKENS") && (
+              <button
+                type="button"
+                onClick={handleResetPurchase}
+                className="w-full rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Start New Purchase (Only if No M-Pesa Payment Was Made)
               </button>
             )}
           </div>
@@ -926,7 +1144,11 @@ export default function CaptivePortalClient({
                 if you have a voucher code.
               </p>
             ) : (
-              <div role="radiogroup" aria-label="Wi-Fi packages" className="mt-3 grid grid-cols-1 gap-2.5">
+              <div
+                role="radiogroup"
+                aria-label="Wi-Fi packages"
+                className="mt-3 grid grid-cols-1 gap-2.5"
+              >
                 {config.packages.map((pkg) => {
                   const isSelected = selectedPackage?.id === pkg.id;
                   return (

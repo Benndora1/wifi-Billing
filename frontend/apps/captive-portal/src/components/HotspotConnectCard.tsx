@@ -2,6 +2,8 @@
 
 import { useEffect, useRef } from "react";
 
+import { isSafeRedirectUrl } from "@/lib/portal-api";
+
 export interface HotspotConnectCardProps {
   title: string;
   message: string;
@@ -29,11 +31,13 @@ export function HotspotConnectCard({
 }: HotspotConnectCardProps) {
   const loginFormRef = useRef<HTMLFormElement | null>(null);
   const autoSubmittedRef = useRef(false);
+  const safeDstUrl = isSafeRedirectUrl(dstUrl) ? dstUrl : null;
 
   useEffect(() => {
     if (!safeLoginUrl || autoSubmittedRef.current) return;
-    autoSubmittedRef.current = true;
     const timer = window.setTimeout(() => {
+      if (autoSubmittedRef.current) return;
+      autoSubmittedRef.current = true;
       loginFormRef.current?.submit();
     }, 200);
     return () => window.clearTimeout(timer);
@@ -76,7 +80,7 @@ export function HotspotConnectCard({
         <form ref={loginFormRef} method="post" action={safeLoginUrl} className="mt-4">
           <input type="hidden" name="username" value={hotspotUsername} />
           <input type="hidden" name="password" value={hotspotPassword} />
-          {dstUrl && <input type="hidden" name="dst" value={dstUrl} />}
+          {safeDstUrl && <input type="hidden" name="dst" value={safeDstUrl} />}
           <button
             type="submit"
             style={{ backgroundColor: primaryColor }}
@@ -91,8 +95,8 @@ export function HotspotConnectCard({
         </form>
       ) : (
         <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-          No router login redirect URL was detected. Re-open this portal from your Wi-Fi hotspot
-          sign-in prompt to complete router authentication.
+          No trusted local router login URL was detected. Re-open this portal from your Wi-Fi
+          hotspot sign-in prompt to complete router authentication.
         </div>
       )}
     </section>
