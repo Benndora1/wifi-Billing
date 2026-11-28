@@ -64,9 +64,9 @@ const CAPABILITY_ROWS: AnalyticsCapabilityRow[] = [
   {
     id: "incidents",
     metric: "Active Operational Incidents & NOC Alerts",
-    source: "Reserved for M11.7.6 HTTP APIs",
-    status: "DEFERRED_M11_7_6",
-    notes: "Backend M11.7.2–M11.7.5 services complete; HTTP endpoints deferred to M11.7.6/M12.8.",
+    source: "GET /api/v1/ops/incidents, /ops/alerts/inbox",
+    status: "LIVE",
+    notes: "Live on Executive Overview and Incidents & NOC page.",
   },
 ];
 

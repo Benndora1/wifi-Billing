@@ -2,6 +2,7 @@
 
 import type {
   MonitoredRouterItem,
+  OperationalIncident,
   ReconciliationFinding,
   SiteHealthSummaryItem,
 } from "@wiflow/types";
@@ -46,21 +47,27 @@ export default function DashboardOverviewPage() {
   const canReadOps = hasPermission("ops.read");
   const activeTenantId = auth?.active_tenant_id ?? null;
 
-  const [snapshot, setSnapshot] = useState<ExecutiveDashboardSnapshot | null>(null);
+  const [snapshotState, setSnapshotState] = useState<{
+    tenantId: string | null;
+    data: ExecutiveDashboardSnapshot;
+  } | null>(null);
   const [loading, setLoading] = useState(Boolean(canReadOps && activeTenantId));
   const [refreshing, setRefreshing] = useState(false);
 
-  const loadSnapshot = useCallback(async (isManualRefresh = false) => {
-    if (isManualRefresh) {
-      setRefreshing(true);
-    } else {
-      setLoading(true);
-    }
-    const data = await fetchExecutiveDashboardData();
-    setSnapshot(data);
-    setLoading(false);
-    setRefreshing(false);
-  }, []);
+  const loadSnapshot = useCallback(
+    async (isManualRefresh = false) => {
+      if (isManualRefresh) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      const data = await fetchExecutiveDashboardData();
+      setSnapshotState({ tenantId: activeTenantId, data });
+      setLoading(false);
+      setRefreshing(false);
+    },
+    [activeTenantId],
+  );
 
   useEffect(() => {
     if (!canReadOps || !activeTenantId) return;
@@ -68,7 +75,7 @@ export default function DashboardOverviewPage() {
     async function fetchInitial() {
       const data = await fetchExecutiveDashboardData();
       if (!active) return;
-      setSnapshot(data);
+      setSnapshotState({ tenantId: activeTenantId, data });
       setLoading(false);
     }
     void fetchInitial();
@@ -79,6 +86,9 @@ export default function DashboardOverviewPage() {
 
   if (!auth) return null;
 
+  const snapshot =
+    snapshotState && snapshotState.tenantId === activeTenantId ? snapshotState.data : null;
+
   const network = snapshot?.network.ok ? snapshot.network.data : null;
   const reconciliation = snapshot?.reconciliation.ok ? snapshot.reconciliation.data : null;
   const jobs = snapshot?.jobs.ok ? snapshot.jobs.data : null;
@@ -87,6 +97,7 @@ export default function DashboardOverviewPage() {
     ? snapshot.unhealthyRouters.data?.items || []
     : [];
   const openFindings = snapshot?.openFindings.ok ? snapshot.openFindings.data || [] : [];
+  const activeIncidents = snapshot?.activeIncidents?.ok ? snapshot.activeIncidents.data || [] : [];
 
   const failedEndpoints = snapshot
     ? [
@@ -94,6 +105,9 @@ export default function DashboardOverviewPage() {
         !snapshot.reconciliation.ok ? `Reconciliation (${snapshot.reconciliation.error})` : null,
         !snapshot.jobs.ok ? `Jobs (${snapshot.jobs.error})` : null,
         !snapshot.recovery.ok ? `Recovery (${snapshot.recovery.error})` : null,
+        snapshot.activeIncidents && !snapshot.activeIncidents.ok
+          ? `Incidents (${snapshot.activeIncidents.error})`
+          : null,
       ].filter((msg): msg is string => Boolean(msg))
     : [];
 
@@ -189,6 +203,29 @@ export default function DashboardOverviewPage() {
       key: "classification",
       header: "Classification",
       render: (f) => <span className="text-xs text-slate-600">{f.classification}</span>,
+    },
+  ];
+
+  const incidentColumns: DataTableColumn<OperationalIncident>[] = [
+    {
+      key: "incident",
+      header: "Incident",
+      render: (inc) => (
+        <div className="max-w-xs">
+          <p className="truncate font-medium text-slate-900">{inc.title}</p>
+          <p className="font-mono text-xs text-slate-500">{inc.source_subsystem}</p>
+        </div>
+      ),
+    },
+    {
+      key: "severity",
+      header: "Severity",
+      render: (inc) => <StatusBadge label={inc.severity} tone={toneForStatus(inc.severity)} />,
+    },
+    {
+      key: "status",
+      header: "Status",
+      render: (inc) => <StatusBadge label={inc.status} tone={toneForStatus(inc.status)} dot />,
     },
   ];
 
@@ -560,6 +597,41 @@ export default function DashboardOverviewPage() {
             </div>
           </section>
 
+          {/* Open Operational Incidents */}
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  Open Operational Incidents
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Live tenant-scoped NOC incidents currently in OPEN state.
+                </p>
+              </div>
+              <Link
+                href="/dashboard/incidents"
+                className="text-xs font-medium text-sky-600 hover:underline"
+              >
+                View incidents
+              </Link>
+            </div>
+            <DataTable
+              columns={incidentColumns}
+              rows={activeIncidents}
+              rowKey={(inc) => inc.id}
+              loading={loading}
+              error={
+                snapshot?.activeIncidents && !snapshot.activeIncidents.ok
+                  ? snapshot.activeIncidents.error
+                  : null
+              }
+              onRetry={() => void loadSnapshot(true)}
+              emptyTitle="No open incidents"
+              emptyDescription="There are zero active OPEN NOC incidents for this tenant."
+              caption="Open operational incidents"
+            />
+          </section>
+
           {/* Per-Site Fleet Breakdown */}
           {network && network.sites.length > 0 && (
             <section className="space-y-3">
@@ -587,9 +659,8 @@ export default function DashboardOverviewPage() {
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-600">
                   Authoritative subscriber totals (active/suspended/expired), M-Pesa revenue
-                  summaries, 30-day revenue/growth time-series, and active operational incidents
-                  require dedicated backend aggregation APIs and M11.7.6 endpoints rather than
-                  client-side counting of unpaginated lists.
+                  summaries, and 30-day revenue/growth time-series require dedicated backend SQL
+                  aggregation APIs rather than client-side counting of unpaginated lists.
                 </p>
               </div>
               <Link

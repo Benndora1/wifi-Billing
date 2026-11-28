@@ -3,6 +3,7 @@ import type {
   JobsSummary,
   MonitoredRoutersPage,
   NetworkFleetSummary,
+  OperationalIncident,
   ReconciliationFinding,
   ReconciliationSummary,
   RecoverySummary,
@@ -15,6 +16,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DashboardShell } from "@/components/layout/dashboard-shell";
 
 import DashboardOverviewPage from "./page";
+import ReportsPage from "./reports/page";
 
 const mockUseAuth = vi.fn();
 const mockFetchDashboard = vi.fn();
@@ -114,6 +116,13 @@ function makeHealthySnapshot(activeSessions = 142): {
     ok: true;
     status: number;
     data: ReconciliationFinding[];
+    error: null;
+    errorCode: null;
+  };
+  activeIncidents: {
+    ok: true;
+    status: number;
+    data: OperationalIncident[];
     error: null;
     errorCode: null;
   };
@@ -294,6 +303,49 @@ function makeHealthySnapshot(activeSessions = 142): {
         },
       ],
     },
+    activeIncidents: {
+      ok: true,
+      status: 200,
+      error: null,
+      errorCode: null,
+      data: [
+        {
+          id: "inc-1",
+          scope: "TENANT",
+          tenant_id: "t-1",
+          dedup_key: "router_offline:r-1",
+          source_subsystem: "NETWORK_MONITORING",
+          category: "ROUTER_OFFLINE",
+          resource_type: "router",
+          resource_id: "r-1",
+          severity: "HIGH",
+          status: "OPEN",
+          title: "Kilimani-Edge-01 unreachable on health poll",
+          summary: "Router failed 3 consecutive synthetic health checks",
+          evidence_json: {},
+          occurrence_count: 3,
+          first_detected_at: "2026-11-28T11:50:00Z",
+          last_seen_at: "2026-11-28T12:00:00Z",
+          clear_observation_count: 0,
+          last_clear_observed_at: null,
+          ack_sla_due_at: null,
+          resolve_sla_due_at: null,
+          escalation_level: 0,
+          acknowledged_at: null,
+          acknowledged_by_user_id: null,
+          assigned_to_user_id: null,
+          resolved_at: null,
+          resolved_by_user_id: null,
+          resolution_notes: null,
+          closed_at: null,
+          closed_by_user_id: null,
+          suppressed_until: null,
+          parent_incident_id: null,
+          created_at: "2026-11-28T11:50:00Z",
+          updated_at: "2026-11-28T12:00:00Z",
+        },
+      ],
+    },
   };
 }
 
@@ -328,6 +380,9 @@ describe("Executive Dashboard (M12.3)", () => {
     expect(screen.getByText("Kilimani-Edge-01")).toBeInTheDocument();
     expect(
       screen.getByText("M-Pesa payment settled without subscription allocation")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Kilimani-Edge-01 unreachable on health poll")
     ).toBeInTheDocument();
     expect(screen.getByText("Router Fleet Distribution")).toBeInTheDocument();
     expect(screen.getByText("Open Findings by Severity")).toBeInTheDocument();
@@ -456,5 +511,45 @@ describe("Executive Dashboard (M12.3)", () => {
     });
     expect(screen.queryByText("111")).not.toBeInTheDocument();
     expect(mockFetchDashboard).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders empty open incidents state and marks Incidents & NOC Alerts as Live on ReportsPage (M12.12-B)", async () => {
+    const auth = makeAuth();
+    mockUseAuth.mockReturnValue({
+      auth,
+      workspace: makeWorkspace(),
+      loading: false,
+      switchingTenant: false,
+      error: null,
+      hasPermission: (p: string) => auth.permissions.includes(p),
+      hasAnyPermission: (ps: string[]) => ps.some((p) => auth.permissions.includes(p)),
+      switchTenant: vi.fn(),
+      refreshAuth: vi.fn(),
+      refreshWorkspace: vi.fn(),
+      logout: vi.fn(),
+    });
+
+    const healthy = makeHealthySnapshot(50);
+    mockFetchDashboard.mockResolvedValueOnce({
+      ...healthy,
+      activeIncidents: {
+        ok: true,
+        status: 200,
+        data: [],
+        error: null,
+        errorCode: null,
+      },
+    });
+
+    const { unmount } = render(<DashboardOverviewPage />);
+    await waitFor(() => {
+      expect(screen.getByText("No open incidents")).toBeInTheDocument();
+    });
+    unmount();
+
+    render(<ReportsPage />);
+    expect(screen.getByText("Active Operational Incidents & NOC Alerts")).toBeInTheDocument();
+    expect(screen.getByText(/GET \/api\/v1\/ops\/incidents/i)).toBeInTheDocument();
+    expect(screen.getAllByText("Needs Backend Aggregation").length).toBe(2);
   });
 });
