@@ -6,23 +6,34 @@ Start beat scheduler:
     celery -A workers.celery_app beat --loglevel=info
 """
 
+import logging
 import os
 from typing import Any
 from uuid import UUID
 
 from celery import Celery, signals  # type: ignore[import-untyped]
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.db.session import create_db_engine, create_session_factory
-from app.db.tenant_context import VerifiedPlatformWorkerContext, VerifiedTenantContext
+from app.db.tenant_context import (
+    VerifiedPlatformWorkerContext,
+    VerifiedTenantContext,
+    tenant_scoped_transaction,
+)
 from app.integrations.radius.coa import RadclientCoaAdapter, SessionControlAdapter
 from app.integrations.routers.base import RouterAdapter
 from app.integrations.routers.mikrotik.adapter import MikroTikRouterAdapter
 from app.modules.monitoring.alerting_service import (
     deliver_platform_notifications,
     deliver_tenant_notifications,
+)
+from app.modules.monitoring.incident_service import (
+    evaluate_platform_sla_escalations,
+    evaluate_tenant_sla_escalations,
+    expire_platform_suppressed_incidents,
+    expire_tenant_suppressed_incidents,
 )
 from app.modules.monitoring.network_monitoring_service import poll_tenant_routers_health
 from app.modules.monitoring.reconciliation_service import run_tenant_reconciliation
@@ -31,10 +42,14 @@ from app.modules.monitoring.worker_lifecycle import (
     WorkerLifecycleManager,
     attach_celery_lifecycle_hooks,
 )
+from app.modules.tenants.models import Tenant
 from workers.subscription_tasks import (
     run_outbox_dispatch_cycle,
     run_subscription_sweep_cycle,
 )
+
+logger = logging.getLogger(__name__)
+MAX_INCIDENT_SWEEP_ITEMS = 200
 
 DEFAULT_WORKER_NAME = os.environ.get("WIFLOW_WORKER_NAME", "wiflow-celery-worker")
 DEFAULT_WORKER_TYPE = os.environ.get("WIFLOW_WORKER_TYPE", "GENERAL")
@@ -321,3 +336,143 @@ def _deliver_platform_notifications_task(
 deliver_platform_notifications_task = celery_app.task(
     name="workers.celery_app.deliver_platform_notifications_task",
 )(_deliver_platform_notifications_task)
+
+
+def _validate_and_bound_max_items(max_items: int) -> int:
+    """Validate max_items is a positive integer (rejecting booleans) and clamp to [1, 200]."""
+    if isinstance(max_items, bool) or not isinstance(max_items, int) or max_items < 1:
+        raise ValueError("max_items must be a positive integer.")
+    return min(max_items, MAX_INCIDENT_SWEEP_ITEMS)
+
+
+def _resolve_verified_tenant_worker_context(tenant_id: str) -> VerifiedTenantContext | None:
+    """Parse tenant_id and verify ACTIVE tenant existence under tenant-scoped FORCE RLS."""
+    try:
+        parsed_tid = UUID(str(tenant_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("Invalid tenant_id format.") from exc
+
+    candidate_ctx = VerifiedTenantContext(
+        tenant_id=parsed_tid,
+        user_id=UUID(int=0),
+        membership_id=UUID(int=0),
+    )
+    with tenant_scoped_transaction(_worker_session_factory, candidate_ctx) as session:
+        status = session.scalar(select(Tenant.status).where(Tenant.id == parsed_tid))
+        if status != "ACTIVE":
+            return None
+    return candidate_ctx
+
+
+def _evaluate_tenant_incident_sla_and_suppressions_task(
+    tenant_id: str,
+    max_items: int = 100,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Bounded on-demand tenant SLA escalation & suppression-expiry task (no Beat schedule)."""
+    safe_tid = "invalid"
+    try:
+        bounded_max = _validate_and_bound_max_items(max_items)
+        ctx = _resolve_verified_tenant_worker_context(tenant_id)
+        if ctx is None:
+            parsed_tid = UUID(str(tenant_id))
+            safe_tid = str(parsed_tid)
+            return {
+                "scope": "TENANT",
+                "tenant_id": safe_tid,
+                "tenant_active": False,
+                "max_items": bounded_max,
+                "suppressions_evaluated": 0,
+                "suppressions_expired_reopened": 0,
+                "escalations_evaluated": 0,
+                "escalated_level_1": 0,
+                "escalated_level_2": 0,
+            }
+
+        safe_tid = str(ctx.tenant_id)
+        exp_report = expire_tenant_suppressed_incidents(
+            _worker_session_factory,
+            settings=_settings,
+            tenant_ctx=ctx,
+            max_items=bounded_max,
+            request_id=request_id,
+        )
+        esc_report = evaluate_tenant_sla_escalations(
+            _worker_session_factory,
+            settings=_settings,
+            tenant_ctx=ctx,
+            max_items=bounded_max,
+            request_id=request_id,
+        )
+        return {
+            "scope": "TENANT",
+            "tenant_id": safe_tid,
+            "tenant_active": True,
+            "max_items": bounded_max,
+            "suppressions_evaluated": exp_report["evaluated"],
+            "suppressions_expired_reopened": exp_report["expired_reopened"],
+            "escalations_evaluated": esc_report["evaluated"],
+            "escalated_level_1": esc_report["escalated_level_1"],
+            "escalated_level_2": esc_report["escalated_level_2"],
+        }
+    except Exception as exc:
+        # Log only safe structural metadata — never raw exception payloads or tenant secrets.
+        logger.error(
+            "Tenant incident SLA/suppression task failed: tenant_id=%s request_id=%s error_type=%s",
+            safe_tid,
+            request_id,
+            type(exc).__name__,
+        )
+        raise
+
+
+evaluate_tenant_incident_sla_and_suppressions_task = celery_app.task(
+    name="workers.celery_app.evaluate_tenant_incident_sla_and_suppressions_task",
+)(_evaluate_tenant_incident_sla_and_suppressions_task)
+
+
+def _evaluate_platform_incident_sla_and_suppressions_task(
+    max_items: int = 100,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Bounded on-demand platform SLA escalation & suppression-expiry task (no Beat schedule)."""
+    try:
+        bounded_max = _validate_and_bound_max_items(max_items)
+        wctx = VerifiedPlatformWorkerContext(
+            worker_name=DEFAULT_WORKER_NAME,
+            task_name="workers.celery_app.evaluate_platform_incident_sla_and_suppressions_task",
+            request_id=request_id,
+        )
+        exp_report = expire_platform_suppressed_incidents(
+            _worker_session_factory,
+            settings=_settings,
+            worker_ctx=wctx,
+            max_items=bounded_max,
+        )
+        esc_report = evaluate_platform_sla_escalations(
+            _worker_session_factory,
+            settings=_settings,
+            worker_ctx=wctx,
+            max_items=bounded_max,
+        )
+        return {
+            "scope": "PLATFORM",
+            "max_items": bounded_max,
+            "suppressions_evaluated": exp_report["evaluated"],
+            "suppressions_expired_reopened": exp_report["expired_reopened"],
+            "escalations_evaluated": esc_report["evaluated"],
+            "escalated_level_1": esc_report["escalated_level_1"],
+            "escalated_level_2": esc_report["escalated_level_2"],
+        }
+    except Exception as exc:
+        logger.error(
+            "Platform incident SLA/suppression task failed: request_id=%s error_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        raise
+
+
+evaluate_platform_incident_sla_and_suppressions_task = celery_app.task(
+    name="workers.celery_app.evaluate_platform_incident_sla_and_suppressions_task",
+)(_evaluate_platform_incident_sla_and_suppressions_task)
