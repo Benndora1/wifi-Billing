@@ -5,11 +5,15 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
+import redis
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -31,6 +35,7 @@ from app.integrations.payments.base import (
     ProviderStatusResult,
     StkPushRequest,
 )
+from app.integrations.payments.mpesa.daraja import DarajaMpesaAdapter
 from app.main import create_app
 from app.modules.audit.models import AuditLog
 from app.modules.customers.models import Customer
@@ -47,7 +52,10 @@ from app.modules.payments.service import (
     register_gateway_account,
 )
 from app.modules.tenants.models import Tenant
-from app.modules.vouchers.throttling import PortalPaymentThrottler
+from app.modules.vouchers.throttling import (
+    PortalPaymentThrottler,
+    PortalRateLimiterUnavailableError,
+)
 
 
 class _RecordingStkAdapter:
@@ -582,3 +590,266 @@ def test_m12_9_2_redis_fail_closed_in_production_and_dev_fallback(
     )
     assert r_429.status_code == 429
     assert r_429.json()["detail"]["code"] == "PORTAL_RATE_LIMITED"
+
+
+def test_m12_9_2_m1_hashed_phone_keys_and_l2_atomic_redis_fixed_window() -> None:
+    base = get_settings()
+    settings = _make_settings(base, app_env="production")
+    throttler = PortalPaymentThrottler(
+        settings, ip_max_attempts=5, phone_max_attempts=3, window_seconds=300
+    )
+
+    phone = "+254712345678"
+    ip_a, phone_a = throttler.build_rate_limit_keys(
+        client_ip="198.51.100.10", tenant_slug="tenant-a", normalized_phone_e164=phone
+    )
+    _, phone_b = throttler.build_rate_limit_keys(
+        client_ip="198.51.100.10", tenant_slug="tenant-b", normalized_phone_e164=phone
+    )
+
+    # M1: Raw phone number or local digits must NEVER appear in Redis keys; tenant-scoped hash.
+    assert "254712345678" not in phone_a
+    assert "712345678" not in phone_a
+    assert phone_a != phone_b
+    assert ip_a.startswith("wiflow:portal:stk:ip:tenant-a:")
+
+    # L2: Atomic Redis Lua fixed-window behavior (if local Redis is reachable) + fail-closed check.
+    try:
+        r_client = redis.Redis.from_url(base.redis_url, socket_connect_timeout=1.0)
+        r_client.ping()
+        redis_up = True
+    except redis.RedisError:
+        redis_up = False
+        r_client = None
+
+    if redis_up and r_client is not None:
+        slug = f"lua-{uuid4().hex[:8]}"
+        ip = "198.51.100.42"
+        k_ip, k_phone = throttler.build_rate_limit_keys(
+            client_ip=ip, tenant_slug=slug, normalized_phone_e164=phone
+        )
+        try:
+            assert not throttler.is_throttled(
+                client_ip=ip, tenant_slug=slug, normalized_phone_e164=phone
+            )
+            ttl_first = int(r_client.ttl(k_phone))  # type: ignore[arg-type]
+            assert 1 <= ttl_first <= 300
+            assert not throttler.is_throttled(
+                client_ip=ip, tenant_slug=slug, normalized_phone_e164=phone
+            )
+            assert not throttler.is_throttled(
+                client_ip=ip, tenant_slug=slug, normalized_phone_e164=phone
+            )
+            assert throttler.is_throttled(
+                client_ip=ip, tenant_slug=slug, normalized_phone_e164=phone
+            )
+            ttl_after = int(r_client.ttl(k_phone))  # type: ignore[arg-type]
+            assert ttl_after <= ttl_first
+        finally:
+            r_client.delete(k_ip, k_phone)
+            r_client.close()  # type: ignore[no-untyped-call]
+
+    # Production malformed Redis response fails closed
+    class _BrokenEvalRedis:
+        def eval(self, *_args: Any, **_kwargs: Any) -> Any:
+            return "unexpected"
+
+        def close(self) -> None:
+            return None
+
+    with (
+        patch.object(throttler, "_redis_client", return_value=_BrokenEvalRedis()),
+        pytest.raises(PortalRateLimiterUnavailableError),
+    ):
+        throttler.is_throttled(
+            client_ip="198.51.100.10", tenant_slug="tenant-a", normalized_phone_e164=phone
+        )
+
+
+def test_m12_9_2_m2_daraja_all_nine_response_classifications() -> None:
+    adapter = DarajaMpesaAdapter()
+    cfg = GatewayCredentialsConfig(
+        environment="SANDBOX",
+        shortcode="174379",
+        shortcode_type="PAYBILL",
+        consumer_key="ck",
+        consumer_secret="cs",
+        passkey="pk",
+        callback_url="https://api.example.com/cb",
+        timeout_seconds=2.0,
+    )
+    req = StkPushRequest(
+        amount=Decimal("100.00"),
+        currency_code="KES",
+        payer_phone_e164="+254712345678",
+        account_reference="WF12345",
+        transaction_desc="WiFi Daily",
+    )
+
+    def _run_with_response(response_or_exc: httpx.Response | Exception) -> ProviderInitiationResult:
+        class _FakeClient:
+            def __init__(self, **_kwargs: Any) -> None:
+                pass
+
+            def __enter__(self) -> "_FakeClient":
+                return self
+
+            def __exit__(self, *_args: Any) -> None:
+                return None
+
+            def post(self, *_args: Any, **_kwargs: Any) -> httpx.Response:
+                if isinstance(response_or_exc, Exception):
+                    raise response_or_exc
+                return response_or_exc
+
+        with (
+            patch.object(adapter, "_fetch_oauth_token", return_value="tok-123"),
+            patch("app.integrations.payments.mpesa.daraja.httpx.Client", _FakeClient),
+        ):
+            return adapter.initiate_stk_push(cfg, req)
+
+    # 1. HTTP 200 valid acceptance
+    r1 = _run_with_response(
+        httpx.Response(
+            200,
+            json={
+                "ResponseCode": "0",
+                "CheckoutRequestID": "ws_CO_12345",
+                "MerchantRequestID": "mr_123",
+                "ResponseDescription": "Success",
+            },
+        )
+    )
+    assert r1.accepted is True and r1.ambiguous is False and r1.checkout_request_id == "ws_CO_12345"
+
+    # 2. HTTP 200 explicit provider rejection
+    r2 = _run_with_response(
+        httpx.Response(200, json={"ResponseCode": "500.001.1001", "errorMessage": "Invalid phone"})
+    )
+    assert r2.accepted is False and r2.ambiguous is False
+
+    # 3. HTTP 200 invalid JSON
+    r3 = _run_with_response(httpx.Response(200, content=b"<html>gateway glitch</html>"))
+    assert r3.accepted is False and r3.ambiguous is True
+
+    # 4. HTTP 200 non-dictionary JSON body
+    r4 = _run_with_response(httpx.Response(200, json=["unexpected", "list"]))
+    assert r4.accepted is False and r4.ambiguous is True
+
+    # 5. HTTP 200 missing/blank ResponseCode
+    r5 = _run_with_response(httpx.Response(200, json={"ResponseDescription": "Incomplete"}))
+    assert r5.accepted is False and r5.ambiguous is True
+
+    # 6. HTTP 200 ResponseCode == "0" without CheckoutRequestID
+    r6 = _run_with_response(httpx.Response(200, json={"ResponseCode": "0"}))
+    assert r6.accepted is False and r6.ambiguous is True
+
+    # 7. HTTP 4xx explicit rejection
+    r7 = _run_with_response(
+        httpx.Response(400, json={"errorCode": "400.002.02", "errorMessage": "Bad Request"})
+    )
+    assert r7.accepted is False and r7.ambiguous is False
+
+    # 8. HTTP 5xx server error -> ambiguous
+    r8 = _run_with_response(httpx.Response(503, text="Service Unavailable"))
+    assert r8.accepted is False and r8.ambiguous is True
+
+    # 9. Transport errors (timeout, connect/DNS/TLS, connection reset) -> ambiguous
+    for exc in (
+        httpx.ReadTimeout("read timed out"),
+        httpx.ConnectTimeout("connect timed out"),
+        httpx.ConnectError("DNS/TLS handshake failed"),
+        httpx.RemoteProtocolError("connection reset by peer"),
+    ):
+        r9 = _run_with_response(exc)
+        assert r9.accepted is False and r9.ambiguous is True
+
+
+def test_m12_9_2_l1_stale_initiating_reconciliation_on_replay_without_retry(
+    m12_9_2_session_factory: sessionmaker[Session],
+) -> None:
+    base = get_settings()
+    settings = _make_settings(base, app_env="test")
+    suffix = uuid4().hex[:8]
+
+    ta_id, slug, pkg_id, user_id = _seed_tenant_with_package_and_gateway(
+        m12_9_2_session_factory, settings=settings, suffix=f"stale-{suffix}"
+    )
+    adapter = _RecordingStkAdapter(mode="accept")
+    stale_idem = f"stale-idem-{suffix}"
+    phone = "+254755000111"
+
+    # Simulate crash after TX1 commit -> intent stuck in INITIATING with no CheckoutRequestID
+    with pytest.raises(RuntimeError, match="Simulated crash"):
+        initiate_portal_stk_push_payment(
+            m12_9_2_session_factory,
+            settings=settings,
+            adapter=adapter,
+            tenant_slug=slug,
+            idempotency_key=stale_idem,
+            internet_package_id=pkg_id,
+            payer_phone_e164=phone,
+            _crash_after_tx1=True,
+        )
+    assert len(adapter.calls) == 0
+
+    # Backdate created_at beyond grace window (5 minutes ago)
+    ctx = VerifiedTenantContext(tenant_id=ta_id, user_id=user_id, membership_id=UUID(int=0))
+    with tenant_scoped_transaction(m12_9_2_session_factory, ctx) as session:
+        intent = session.scalar(
+            select(PaymentIntent).where(
+                PaymentIntent.tenant_id == ta_id,
+                PaymentIntent.idempotency_key == stale_idem,
+            )
+        )
+        assert intent is not None and intent.status == "INITIATING"
+        intent.created_at = datetime.now(UTC) - timedelta(minutes=5)
+        intent_id = intent.id
+        session.flush()
+
+    # Replay 1: transitions stale INITIATING -> RECONCILIATION_REQUIRED without calling Daraja
+    replayed1, _ = initiate_portal_stk_push_payment(
+        m12_9_2_session_factory,
+        settings=settings,
+        adapter=adapter,
+        tenant_slug=slug,
+        idempotency_key=stale_idem,
+        internet_package_id=pkg_id,
+        payer_phone_e164=phone,
+    )
+    assert replayed1.id == intent_id
+    assert replayed1.status == "RECONCILIATION_REQUIRED"
+    assert len(adapter.calls) == 0
+
+    # Replay 2: idempotent, still 1 OPEN reconciliation row and 0 Daraja calls
+    replayed2, _ = initiate_portal_stk_push_payment(
+        m12_9_2_session_factory,
+        settings=settings,
+        adapter=adapter,
+        tenant_slug=slug,
+        idempotency_key=stale_idem,
+        internet_package_id=pkg_id,
+        payer_phone_e164=phone,
+    )
+    assert replayed2.status == "RECONCILIATION_REQUIRED"
+    assert len(adapter.calls) == 0
+
+    with tenant_scoped_transaction(m12_9_2_session_factory, ctx) as session:
+        recons = list(
+            session.scalars(
+                select(PaymentReconciliation).where(
+                    PaymentReconciliation.payment_intent_id == intent_id
+                )
+            ).all()
+        )
+        assert len(recons) == 1
+        assert recons[0].reconciliation_type == "MANUAL_MATCH"
+        assert recons[0].status == "OPEN"
+        audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "portal.stk_push_stale_reconciliation",
+                AuditLog.resource_id == str(intent_id),
+            )
+        )
+        assert audit is not None and audit.actor_user_id is None
+

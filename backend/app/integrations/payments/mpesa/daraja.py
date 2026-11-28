@@ -97,24 +97,89 @@ class DarajaMpesaAdapter:
                     json=payload,
                     headers={"Authorization": f"Bearer {token}"},
                 )
-                if res.status_code >= 500:
+                if res.status_code >= 500 or res.status_code < 200 or (
+                    300 <= res.status_code < 400
+                ):
                     return ProviderInitiationResult(
                         accepted=False,
                         response_code=str(res.status_code),
                         error_message=f"Daraja STK initiation HTTP {res.status_code}",
                         ambiguous=True,
                     )
+
                 body = res.json()
-                response_code = str(body.get("ResponseCode", ""))
-                accepted = res.status_code == 200 and response_code == "0"
+                if not isinstance(body, dict):
+                    return ProviderInitiationResult(
+                        accepted=False,
+                        response_code=str(res.status_code),
+                        error_message="Daraja STK initiation returned non-object JSON.",
+                        ambiguous=True,
+                    )
+
+                # Explicit HTTP 4xx from Daraja is a definitive provider rejection.
+                if 400 <= res.status_code < 500:
+                    err_msg = str(
+                        body.get("errorMessage")
+                        or body.get("ResponseDescription")
+                        or f"HTTP {res.status_code} Rejected"
+                    )
+                    return ProviderInitiationResult(
+                        accepted=False,
+                        response_code=str(body.get("errorCode") or res.status_code),
+                        response_description=body.get("ResponseDescription")
+                        or body.get("errorMessage"),
+                        error_message=err_msg,
+                        ambiguous=False,
+                    )
+
+                # HTTP 2xx: require an explicit non-blank ResponseCode.
+                raw_code = body.get("ResponseCode")
+                response_code = str(raw_code).strip() if raw_code is not None else ""
+                if not response_code:
+                    return ProviderInitiationResult(
+                        accepted=False,
+                        response_code=str(res.status_code),
+                        error_message="Daraja HTTP 2xx response missing ResponseCode.",
+                        ambiguous=True,
+                    )
+
+                if response_code == "0":
+                    raw_checkout = body.get("CheckoutRequestID")
+                    checkout_id = (
+                        raw_checkout.strip()
+                        if isinstance(raw_checkout, str) and raw_checkout.strip()
+                        else None
+                    )
+                    if checkout_id is None:
+                        return ProviderInitiationResult(
+                            accepted=False,
+                            response_code=response_code,
+                            response_description=body.get("ResponseDescription"),
+                            error_message="Daraja accepted response missing CheckoutRequestID.",
+                            ambiguous=True,
+                        )
+                    return ProviderInitiationResult(
+                        accepted=True,
+                        checkout_request_id=checkout_id,
+                        merchant_request_id=body.get("MerchantRequestID"),
+                        response_code=response_code,
+                        response_description=body.get("ResponseDescription"),
+                        error_message=None,
+                        ambiguous=False,
+                    )
+
                 return ProviderInitiationResult(
-                    accepted=accepted,
+                    accepted=False,
                     checkout_request_id=body.get("CheckoutRequestID"),
                     merchant_request_id=body.get("MerchantRequestID"),
-                    response_code=response_code or str(res.status_code),
+                    response_code=response_code,
                     response_description=body.get("ResponseDescription")
                     or body.get("errorMessage"),
-                    error_message=None if accepted else str(body.get("errorMessage") or "Rejected"),
+                    error_message=str(
+                        body.get("errorMessage")
+                        or body.get("ResponseDescription")
+                        or "Rejected"
+                    ),
                     ambiguous=False,
                 )
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:

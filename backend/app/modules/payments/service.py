@@ -396,6 +396,9 @@ def _acquire_stk_idempotency_lock(
     session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock_key})
 
 
+STALE_INITIATING_GRACE_SECONDS = 120
+
+
 def initiate_portal_stk_push_payment(
     session_factory: sessionmaker[Session],
     *,
@@ -408,6 +411,7 @@ def initiate_portal_stk_push_payment(
     mac_address: str | None = None,
     request_id: str | None = None,
     client_ip: str | None = None,
+    stale_initiating_grace_seconds: int = STALE_INITIATING_GRACE_SECONDS,
     _crash_after_tx1: bool = False,
 ) -> tuple[PaymentIntent, str]:
     """Initiate an unauthenticated captive-portal M-Pesa STK Push strictly server-authoritatively.
@@ -503,16 +507,65 @@ def initiate_portal_stk_push_payment(
         )
 
         existing = session.scalar(
-            select(PaymentIntent).where(
+            select(PaymentIntent)
+            .where(
                 PaymentIntent.tenant_id == portal_ctx.tenant_id,
                 PaymentIntent.idempotency_key == clean_idem,
             )
+            .with_for_update()
         )
         if existing is not None:
             if existing.request_fingerprint != fingerprint:
                 raise ConflictError(
                     "Idempotency-Key already used with different payment parameters."
                 )
+            # L1: Detect stale INITIATING intents using DB clock_timestamp() and transition
+            # idempotently to RECONCILIATION_REQUIRED without ever retrying Daraja.
+            if (
+                existing.status == "INITIATING"
+                and existing.provider_checkout_request_id is None
+            ):
+                db_now = session.execute(text("SELECT clock_timestamp()")).scalar_one()
+                grace_cutoff = existing.created_at + timedelta(
+                    seconds=max(1, stale_initiating_grace_seconds)
+                )
+                if db_now >= existing.expires_at or db_now >= grace_cutoff:
+                    existing.status = "RECONCILIATION_REQUIRED"
+                    existing.failure_reason = (
+                        "STK Push initiation stalled past grace window without confirmed "
+                        "CheckoutRequestID; manual reconciliation required."
+                    )
+                    _ensure_reconciliation_and_outbox(
+                        session,
+                        tenant_id=portal_ctx.tenant_id,
+                        intent=existing,
+                        reconciliation_type="MANUAL_MATCH",
+                        reason=(
+                            "Stale INITIATING payment intent detected past grace window "
+                            "without CheckoutRequestID."
+                        ),
+                        outbox_reason="stale_stk_initiation",
+                        checkout_request_id="UNAVAILABLE",
+                    )
+                    session.add(
+                        AuditLog(
+                            tenant_id=portal_ctx.tenant_id,
+                            actor_user_id=None,
+                            action="portal.stk_push_stale_reconciliation",
+                            resource_type="payment_intent",
+                            resource_id=str(existing.id),
+                            request_id=request_id,
+                            ip_address=client_ip,
+                            metadata_json={
+                                "actor_type": "CAPTIVE_PORTAL_GUEST",
+                                "tenant_slug": portal_ctx.tenant_slug,
+                                "internal_reference": existing.internal_reference,
+                                "grace_seconds": max(1, stale_initiating_grace_seconds),
+                            },
+                        )
+                    )
+                    session.flush()
+                    session.refresh(existing)
             return existing, pkg_name
 
         # Create isolated GUEST customer per logical purchase (never link to REGISTERED customer).

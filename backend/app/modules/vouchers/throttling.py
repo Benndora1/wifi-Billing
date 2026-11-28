@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import time
 from collections import defaultdict
@@ -7,6 +8,18 @@ import redis
 from app.core.config import Settings
 
 logger = logging.getLogger(__name__)
+
+_ATOMIC_FIXED_WINDOW_LUA = """
+local ip_count = redis.call('INCR', KEYS[1])
+if ip_count == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+local phone_count = redis.call('INCR', KEYS[2])
+if phone_count == 1 then
+    redis.call('EXPIRE', KEYS[2], ARGV[1])
+end
+return {ip_count, phone_count}
+"""
 
 
 class PortalRedeemThrottler:
@@ -118,6 +131,22 @@ class PortalPaymentThrottler:
         self._memory_windows[key] = entries
         return False
 
+    def build_rate_limit_keys(
+        self,
+        *,
+        client_ip: str,
+        tenant_slug: str,
+        normalized_phone_e164: str,
+    ) -> tuple[str, str]:
+        """Build tenant-scoped rate-limit keys without exposing raw phone PII in Redis."""
+        slug = tenant_slug.strip().lower()
+        ip_key = f"wiflow:portal:stk:ip:{slug}:{client_ip}"
+        phone_digest = hashlib.sha256(
+            f"{slug}:{normalized_phone_e164.strip()}".encode()
+        ).hexdigest()[:32]
+        phone_key = f"wiflow:portal:stk:phone:{slug}:{phone_digest}"
+        return ip_key, phone_key
+
     def is_throttled(
         self,
         *,
@@ -125,9 +154,11 @@ class PortalPaymentThrottler:
         tenant_slug: str,
         normalized_phone_e164: str,
     ) -> bool:
-        slug = tenant_slug.strip().lower()
-        ip_key = f"wiflow:portal:stk:ip:{slug}:{client_ip}"
-        phone_key = f"wiflow:portal:stk:phone:{slug}:{normalized_phone_e164}"
+        ip_key, phone_key = self.build_rate_limit_keys(
+            client_ip=client_ip,
+            tenant_slug=tenant_slug,
+            normalized_phone_e164=normalized_phone_e164,
+        )
 
         client = self._redis_client()
         if client is None:
@@ -146,18 +177,19 @@ class PortalPaymentThrottler:
             return ip_limited or phone_limited
 
         try:
-            pipe = client.pipeline(transaction=True)
-            pipe.incr(ip_key)
-            pipe.incr(phone_key)
-            ip_count_raw, phone_count_raw = pipe.execute()  # type: ignore[no-untyped-call]
-            ip_count = int(ip_count_raw)
-            phone_count = int(phone_count_raw)
-            if ip_count == 1:
-                client.expire(ip_key, self._window_seconds)
-            if phone_count == 1:
-                client.expire(phone_key, self._window_seconds)
+            counts = client.eval(
+                _ATOMIC_FIXED_WINDOW_LUA,
+                2,
+                ip_key,
+                phone_key,
+                str(self._window_seconds),
+            )
+            if not isinstance(counts, list | tuple) or len(counts) != 2:
+                raise redis.ResponseError("Unexpected Redis Lua rate-limit response.")
+            ip_count = int(counts[0])
+            phone_count = int(counts[1])
             return ip_count > self._ip_max_attempts or phone_count > self._phone_max_attempts
-        except redis.RedisError as exc:
+        except (redis.RedisError, TypeError, ValueError) as exc:
             if self._is_production():
                 logger.error(
                     "Redis error during production portal STK rate limiting; failing closed."
