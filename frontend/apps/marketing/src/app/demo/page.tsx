@@ -38,6 +38,21 @@ export default function DemoPage() {
               Preview the ISP Operations Console your team runs every day alongside the mobile-first
               Captive Portal your subscribers use to pay and connect.
             </p>
+            <div className="mt-7 flex flex-wrap gap-3">
+              <Link
+                href="/demo/workspace"
+                className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-6 py-3 text-sm font-semibold text-white shadow-lg shadow-sky-500/20 transition hover:bg-sky-400"
+              >
+                Launch Interactive 6-Step Demo
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </Link>
+              <Link
+                href="/contact"
+                className="inline-flex items-center rounded-xl border border-slate-600 bg-slate-900/70 px-5 py-3 text-sm font-semibold text-slate-100 transition hover:border-slate-400 hover:bg-slate-800"
+              >
+                Book Guided Walkthrough
+              </Link>
+            </div>
           </div>
         </div>
       </section>
