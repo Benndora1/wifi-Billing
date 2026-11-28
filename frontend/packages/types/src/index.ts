@@ -1091,3 +1091,161 @@ export interface StuckJobsReport {
   outbox_delay_threshold_seconds: number;
   items: StuckJobItem[];
 }
+
+// ---------------------------------------------------------------------------
+// Incident Management, Alerting & Shared NOC Inbox (M11.7.6 / M12.8)
+// ---------------------------------------------------------------------------
+
+export type IncidentSeverity = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+
+export type IncidentStatus =
+  | "OPEN"
+  | "ACKNOWLEDGED"
+  | "INVESTIGATING"
+  | "SUPPRESSED"
+  | "RESOLVED"
+  | "CLOSED";
+
+export type IncidentSubsystem =
+  | "HEALTH"
+  | "WORKER"
+  | "QUEUE"
+  | "NETWORK"
+  | "RADIUS"
+  | "RECONCILIATION"
+  | "RECOVERY";
+
+export type AlertChannelType = "IN_APP" | "WEBHOOK" | "EMAIL" | "SMS";
+
+export interface OperationalIncident {
+  id: string;
+  scope: "TENANT" | "PLATFORM";
+  tenant_id: string | null;
+  dedup_key: string;
+  source_subsystem: string;
+  category: string;
+  resource_type: string;
+  resource_id: string;
+  severity: IncidentSeverity;
+  status: IncidentStatus;
+  title: string;
+  summary: string;
+  evidence_json: Record<string, unknown>;
+  occurrence_count: number;
+  first_detected_at: string;
+  last_seen_at: string;
+  clear_observation_count: number;
+  last_clear_observed_at: string | null;
+  ack_sla_due_at: string | null;
+  resolve_sla_due_at: string | null;
+  escalation_level: number;
+  acknowledged_at: string | null;
+  acknowledged_by_user_id: string | null;
+  assigned_to_user_id: string | null;
+  resolved_at: string | null;
+  resolved_by_user_id: string | null;
+  resolution_notes: string | null;
+  closed_at: string | null;
+  closed_by_user_id: string | null;
+  suppressed_until: string | null;
+  parent_incident_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IncidentEvent {
+  id: string;
+  scope: "TENANT" | "PLATFORM";
+  tenant_id: string | null;
+  incident_id: string;
+  event_type: string;
+  status_before: string | null;
+  status_after: string | null;
+  actor_type: string;
+  actor_user_id: string | null;
+  reason: string | null;
+  details_json: Record<string, unknown>;
+  request_id: string | null;
+  created_at: string;
+}
+
+export interface ScopedIncidentSuppressPayload {
+  source_subsystem: IncidentSubsystem;
+  suppressed_until: string;
+  reason: string;
+  resource_type?: string | null;
+  resource_id?: string | null;
+  max_items?: number;
+}
+
+export interface ScopedIncidentSuppressResult {
+  tenant_id: string;
+  source_subsystem: string;
+  resource_type: string | null;
+  resource_id: string | null;
+  suppressed_count: number;
+  incident_ids: string[];
+  truncated: boolean;
+}
+
+export interface AlertChannel {
+  id: string;
+  scope: "TENANT" | "PLATFORM";
+  tenant_id: string | null;
+  name: string;
+  channel_type: AlertChannelType;
+  is_enabled: boolean;
+  min_severity: IncidentSeverity;
+  subsystems_json: string[];
+  config_json: Record<string, unknown>;
+  has_secret: boolean;
+  secret_key_version: number | null;
+  secret_purpose: string | null;
+  created_by_user_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertChannelCreatePayload {
+  name: string;
+  channel_type: AlertChannelType;
+  min_severity?: IncidentSeverity;
+  subsystems?: IncidentSubsystem[] | null;
+  config_json?: Record<string, unknown> | null;
+  /** Write-only secret; never persisted to browser storage and wiped from memory after submit. */
+  secret?: string | null;
+  is_enabled?: boolean;
+}
+
+export interface AlertChannelUpdatePayload {
+  name?: string | null;
+  min_severity?: IncidentSeverity | null;
+  subsystems?: IncidentSubsystem[] | null;
+  config_json?: Record<string, unknown> | null;
+  /** Write-only secret rotation value; cleared from memory after submit. */
+  secret?: string | null;
+  is_enabled?: boolean | null;
+}
+
+export interface IncidentNotification {
+  id: string;
+  scope: "TENANT" | "PLATFORM";
+  tenant_id: string | null;
+  incident_id: string;
+  channel_id: string;
+  event_type: string;
+  idempotency_key: string;
+  status: string;
+  payload_json: Record<string, unknown>;
+  attempts: number;
+  max_attempts: number;
+  next_attempt_at: string;
+  delivery_epoch: number;
+  last_http_status: number | null;
+  last_error: string | null;
+  sent_at: string | null;
+  read_at: string | null;
+  read_by_user_id: string | null;
+  created_at: string;
+  updated_at: string;
+}

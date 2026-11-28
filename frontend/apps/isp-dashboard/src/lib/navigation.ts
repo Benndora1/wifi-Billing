@@ -8,6 +8,7 @@ export type NavIconKey =
   | "payments"
   | "network"
   | "operations"
+  | "incidents"
   | "reports"
   | "settings"
   | "platform";
@@ -77,7 +78,17 @@ export const PRIMARY_NAV_ITEMS: NavItem[] = [
       "ops.read",
       "ops.reconcile",
       "ops.recover",
+      "ops.recover.approve",
+    ],
+  },
+  {
+    id: "incidents",
+    label: "Incidents & NOC",
+    href: "/dashboard/incidents",
+    requiredAnyPermissions: [
+      "ops.read",
       "ops.incidents.manage",
+      "ops.alerts.manage",
     ],
   },
   {

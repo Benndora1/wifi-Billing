@@ -1,7 +1,9 @@
 "use client";
 
+import type { IncidentNotification } from "@wiflow/types";
 import {
   Activity,
+  AlertOctagon,
   BarChart3,
   Bell,
   Building2,
@@ -27,6 +29,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 
 import { ErrorBanner, Skeleton, StatusBadge, toneForStatus } from "@/components/ui";
 import { useAuth } from "@/context/auth-context";
+import { listInAppInbox } from "@/lib/api/incidents";
 import { useFocusTrap } from "@/lib/focus-trap";
 import {
   filterNavItemsForAuth,
@@ -43,6 +46,7 @@ const NAV_ICONS: Record<NavIconKey, typeof LayoutDashboard> = {
   payments: CreditCard,
   network: Radio,
   operations: Activity,
+  incidents: AlertOctagon,
   reports: BarChart3,
   settings: Settings,
   platform: Building2,
@@ -114,9 +118,36 @@ export function DashboardShell({ children }: { children: ReactNode }) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [unreadAlerts, setUnreadAlerts] = useState<IncidentNotification[]>([]);
+  const [unreadAlertsTenant, setUnreadAlertsTenant] = useState<string | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
   const mobileCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const canReadNocInbox = Boolean(
+    auth?.active_tenant_id && auth.permissions.includes("ops.read")
+  );
+  const activeTenantId = auth?.active_tenant_id ?? null;
+
+  useEffect(() => {
+    if (!canReadNocInbox || !activeTenantId) return;
+    let active = true;
+    async function loadUnread() {
+      const res = await listInAppInbox({ unread_only: true, limit: 10, offset: 0 });
+      if (!active) return;
+      if (res.ok && res.data) {
+        setUnreadAlerts(res.data);
+        setUnreadAlertsTenant(activeTenantId);
+      }
+    }
+    void loadUnread();
+    return () => {
+      active = false;
+    };
+  }, [canReadNocInbox, activeTenantId]);
+
+  const visibleUnreadAlerts =
+    canReadNocInbox && unreadAlertsTenant === activeTenantId ? unreadAlerts : [];
 
   const closeMobileMenu = useCallback(() => setMobileMenuOpen(false), []);
 
@@ -388,6 +419,14 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                 className="relative rounded-lg p-2 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
               >
                 <Bell className="h-5 w-5" aria-hidden="true" />
+                {visibleUnreadAlerts.length > 0 && (
+                  <span
+                    aria-label={`${visibleUnreadAlerts.length} unread NOC alerts`}
+                    className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-600 px-1 text-[10px] font-bold text-white"
+                  >
+                    {visibleUnreadAlerts.length > 9 ? "9+" : visibleUnreadAlerts.length}
+                  </span>
+                )}
               </button>
 
               {notificationsOpen && (
@@ -398,15 +437,54 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                 >
                   <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
                     <p className="text-sm font-semibold text-slate-900">
-                      Notifications
+                      NOC Inbox
                     </p>
-                    <StatusBadge label="NOC Inbox Pending" tone="info" />
+                    <StatusBadge
+                      label={
+                        canReadNocInbox
+                          ? `${visibleUnreadAlerts.length} Unread`
+                          : "Restricted"
+                      }
+                      tone={visibleUnreadAlerts.length > 0 ? "danger" : "info"}
+                    />
                   </div>
-                  <p className="mt-3 text-xs leading-relaxed text-slate-600">
-                    Real-time incident alerts and shared NOC notifications will
-                    connect here once the M11.7.6 alerting HTTP APIs are enabled
-                    in M12.8.
-                  </p>
+                  {!canReadNocInbox ? (
+                    <p className="mt-3 text-xs leading-relaxed text-slate-600">
+                      Requires the <code className="font-mono">ops.read</code>{" "}
+                      permission to inspect shared NOC incident alerts.
+                    </p>
+                  ) : visibleUnreadAlerts.length === 0 ? (
+                    <p className="mt-3 text-xs leading-relaxed text-slate-600">
+                      No unread in-app NOC incident notifications for this tenant.
+                    </p>
+                  ) : (
+                    <ul className="mt-2.5 max-h-60 divide-y divide-slate-100 overflow-y-auto text-xs">
+                      {visibleUnreadAlerts.slice(0, 5).map((n) => (
+                        <li key={n.id} className="py-2">
+                          <p className="font-medium text-slate-900">
+                            {n.event_type}
+                          </p>
+                          <p className="mt-0.5 truncate text-slate-600">
+                            {String(n.payload_json?.title || `Incident ${n.incident_id.slice(0, 8)}`)}
+                          </p>
+                          <p className="mt-0.5 text-[11px] text-slate-400">
+                            {new Date(n.created_at).toLocaleString()}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {canReadNocInbox && (
+                    <div className="mt-3 border-t border-slate-100 pt-2.5 text-right">
+                      <Link
+                        href="/dashboard/incidents"
+                        onClick={() => setNotificationsOpen(false)}
+                        className="text-xs font-medium text-sky-700 hover:underline"
+                      >
+                        Open Incidents &amp; NOC →
+                      </Link>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
