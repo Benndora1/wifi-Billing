@@ -1,17 +1,25 @@
-"""Milestone 12.10.2: Celery application entrypoint, beat schedule, and worker lifecycle wiring.
+"""Milestone 12.10.2: Celery application entrypoint, opt-in Beat schedule, and worker lifecycle.
 
 Thin task wrappers that delegate strictly to existing tenant-scoped / platform-worker services
 (zero duplicated business logic, zero BYPASSRLS).
+
+Reliability & prefork safety (M12.10.2-R2):
+- Bounded execution via `task_soft_time_limit`, `task_time_limit`, and `task_reject_on_worker_lost`.
+- Per-tenant sweep tasks isolate individual tenant errors while raising `TenantSweepFailureError`
+  if 100% of discovered tenants fail (never falsely reporting SUCCESS on total failure).
+- No SQLAlchemy engine or session factory is constructed at module import time; prefork child
+  processes dispose any inherited engine on `worker_process_init`, and worker lifecycle hooks are
+  attached lazily on `worker_ready`.
 """
 
 import logging
 from typing import Any
 from uuid import uuid4
 
-from celery import Celery  # type: ignore[import-untyped]
+from celery import Celery, signals  # type: ignore[import-untyped]
 
 from app.core.config import Settings, get_settings
-from app.db.session import get_session_factory
+from app.db.session import get_engine, get_session_factory
 from app.db.tenant_context import VerifiedPlatformWorkerContext
 from app.integrations.radius.coa import RadclientCoaAdapter
 from app.modules.monitoring.alerting_service import deliver_platform_notifications
@@ -28,6 +36,13 @@ from app.modules.subscriptions.service import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_TASK_SOFT_TIME_LIMIT_SECONDS = 120
+DEFAULT_TASK_TIME_LIMIT_SECONDS = 180
+
+
+class TenantSweepFailureError(RuntimeError):
+    """Raised when every discovered tenant fails during a multi-tenant sweep task."""
 
 
 def create_celery_app(settings: Settings | None = None) -> Celery:
@@ -61,20 +76,49 @@ def create_celery_app(settings: Settings | None = None) -> Celery:
         timezone="UTC",
         enable_utc=True,
         task_acks_late=True,
+        task_reject_on_worker_lost=True,
         worker_prefetch_multiplier=1,
+        task_soft_time_limit=DEFAULT_TASK_SOFT_TIME_LIMIT_SECONDS,
+        task_time_limit=DEFAULT_TASK_TIME_LIMIT_SECONDS,
         beat_schedule=beat_schedule,
     )
     return app
 
 
-celery_app = create_celery_app()
+def _on_worker_process_init(**_kwargs: Any) -> None:
+    """Dispose any inherited SQLAlchemy engine after prefork child initialization (M3)."""
+    if get_engine.cache_info().currsize > 0:
+        get_engine().dispose()
+        get_engine.cache_clear()
 
-# Register worker_ready / worker_shutdown heartbeat hooks (inactive until a Celery worker boots).
-attach_celery_lifecycle_hooks(
-    get_session_factory(),
-    worker_name="wiflow-celery-worker",
-    worker_type="GENERAL",
-)
+
+def _on_worker_ready(**_kwargs: Any) -> None:
+    """Lazily initialize session factory and start worker heartbeat lifecycle on boot (M3)."""
+    manager = attach_celery_lifecycle_hooks(
+        get_session_factory(),
+        worker_name="wiflow-celery-worker",
+        worker_type="GENERAL",
+        dispatch_uid="wiflow.celery_app.worker_lifecycle",
+    )
+    manager.start()
+
+
+def register_celery_worker_signals() -> None:
+    """Connect prefork engine disposal and lazy lifecycle startup signals idempotently."""
+    signals.worker_process_init.connect(
+        _on_worker_process_init,
+        dispatch_uid="wiflow.celery_app.worker_process_init",
+        weak=False,
+    )
+    signals.worker_ready.connect(
+        _on_worker_ready,
+        dispatch_uid="wiflow.celery_app.worker_ready",
+        weak=False,
+    )
+
+
+celery_app = create_celery_app()
+register_celery_worker_signals()
 
 
 @celery_app.task(name="wiflow.sweep_payment_outbox")  # type: ignore[misc]
@@ -104,11 +148,17 @@ def sweep_payment_outbox_task(limit: int = 100, max_events_per_tenant: int = 50)
             errors += 1
             logger.exception("Outbox processing failed for tenant_id=%s", tenant_id)
 
+    if tenant_ids and errors == len(tenant_ids):
+        raise TenantSweepFailureError(
+            f"All {errors} discovered tenant(s) failed during payment outbox sweep."
+        )
+
     return {
         "tenants_discovered": len(tenant_ids),
         "tenants_processed": tenants_processed,
         "events_processed": total_events,
         "errors": errors,
+        "partial_failure": errors > 0,
     }
 
 
@@ -140,12 +190,18 @@ def sweep_due_subscriptions_task(limit: int = 100) -> dict[str, Any]:
             errors += 1
             logger.exception("Due subscription sweep failed for tenant_id=%s", tenant_id)
 
+    if tenant_ids and errors == len(tenant_ids):
+        raise TenantSweepFailureError(
+            f"All {errors} discovered tenant(s) failed during due subscription sweep."
+        )
+
     return {
         "tenants_discovered": len(tenant_ids),
         "tenants_processed": tenants_processed,
         "activated": activated,
         "expired": expired,
         "errors": errors,
+        "partial_failure": errors > 0,
     }
 
 

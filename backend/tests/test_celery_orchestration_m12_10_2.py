@@ -1,19 +1,27 @@
-"""Milestone 12.10.2 / R1: Non-mutating unit tests for Celery scheduler governance & Compose."""
+"""Milestone 12.10.2 / R1 & R2: Non-mutating tests for scheduler governance & worker reliability."""
 
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import pytest
+
 from app.celery_app import (
+    DEFAULT_TASK_SOFT_TIME_LIMIT_SECONDS,
+    DEFAULT_TASK_TIME_LIMIT_SECONDS,
+    TenantSweepFailureError,
+    _on_worker_process_init,
+    _on_worker_ready,
     celery_app,
     create_celery_app,
     sweep_due_subscriptions_task,
     sweep_payment_outbox_task,
 )
 from app.core.config import Settings
+from app.db.session import get_engine
 
 
-def test_celery_app_beat_schedule_is_empty_by_default() -> None:
+def test_celery_app_beat_schedule_is_empty_and_time_limits_are_bounded() -> None:
     default_settings = Settings(_env_file=None)  # type: ignore[call-arg]
     app = create_celery_app(default_settings)
 
@@ -22,7 +30,10 @@ def test_celery_app_beat_schedule_is_empty_by_default() -> None:
     assert app.conf.timezone == "UTC"
     assert app.conf.enable_utc is True
     assert app.conf.task_acks_late is True
+    assert app.conf.task_reject_on_worker_lost is True
     assert app.conf.worker_prefetch_multiplier == 1
+    assert app.conf.task_soft_time_limit == DEFAULT_TASK_SOFT_TIME_LIMIT_SECONDS
+    assert app.conf.task_time_limit == DEFAULT_TASK_TIME_LIMIT_SECONDS
     assert app.conf.beat_schedule == {}
     assert celery_app.conf.beat_schedule == {}
 
@@ -52,7 +63,47 @@ def test_celery_beat_only_enables_explicitly_opted_in_m10_tasks() -> None:
     assert "wiflow.sweep_platform_sla_and_suppressions" not in scheduled_tasks
 
 
-def test_sweep_payment_outbox_task_delegates_to_tenant_service() -> None:
+def test_import_and_create_celery_app_do_not_initialize_db_engine_pre_fork() -> None:
+    # M3: Importing celery_app and constructing the Celery instance must not touch DB engine cache.
+    get_engine.cache_clear()
+    _ = create_celery_app(Settings(_env_file=None))  # type: ignore[call-arg]
+    assert get_engine.cache_info().currsize == 0
+
+    # Calling _on_worker_process_init with no cached engine is a safe no-op.
+    _on_worker_process_init()
+    assert get_engine.cache_info().currsize == 0
+
+    # When an engine WAS cached pre-fork, _on_worker_process_init disposes and clears it.
+    fake_engine = MagicMock()
+    with patch("app.celery_app.get_engine") as mock_get_engine:
+        mock_get_engine.cache_info.return_value = MagicMock(currsize=1)
+        mock_get_engine.return_value = fake_engine
+        _on_worker_process_init()
+        fake_engine.dispose.assert_called_once()
+        mock_get_engine.cache_clear.assert_called_once()
+
+
+def test_worker_ready_lazily_attaches_and_starts_lifecycle_manager() -> None:
+    fake_sf = MagicMock()
+    fake_manager = MagicMock()
+    with (
+        patch("app.celery_app.get_session_factory", return_value=fake_sf),
+        patch(
+            "app.celery_app.attach_celery_lifecycle_hooks", return_value=fake_manager
+        ) as mock_attach,
+    ):
+        _on_worker_ready()
+
+    mock_attach.assert_called_once_with(
+        fake_sf,
+        worker_name="wiflow-celery-worker",
+        worker_type="GENERAL",
+        dispatch_uid="wiflow.celery_app.worker_lifecycle",
+    )
+    fake_manager.start.assert_called_once()
+
+
+def test_sweep_payment_outbox_task_delegates_and_raises_on_total_failure() -> None:
     tenant_a, tenant_b = uuid4(), uuid4()
     fake_sf = MagicMock()
 
@@ -74,12 +125,28 @@ def test_sweep_payment_outbox_task_delegates_to_tenant_service() -> None:
         "tenants_processed": 2,
         "events_processed": 3,
         "errors": 0,
+        "partial_failure": False,
     }
     mock_discover.assert_called_once_with(fake_sf, limit=50)
     assert mock_process.call_count == 2
 
+    # M1: Total failure across all discovered tenants must raise TenantSweepFailureError.
+    with (
+        patch("app.celery_app.get_session_factory", return_value=fake_sf),
+        patch(
+            "app.celery_app.discover_tenants_with_pending_outbox",
+            return_value=[tenant_a, tenant_b],
+        ),
+        patch(
+            "app.celery_app.process_tenant_outbox_events",
+            side_effect=RuntimeError("db error"),
+        ),
+        pytest.raises(TenantSweepFailureError, match="All 2 discovered tenant"),
+    ):
+        sweep_payment_outbox_task(limit=50, max_events_per_tenant=25)
 
-def test_sweep_due_subscriptions_task_isolates_per_tenant_errors() -> None:
+
+def test_sweep_due_subscriptions_task_isolates_partial_errors_and_raises_on_total_failure() -> None:
     tenant_a, tenant_b = uuid4(), uuid4()
     fake_sf = MagicMock()
 
@@ -102,7 +169,22 @@ def test_sweep_due_subscriptions_task_isolates_per_tenant_errors() -> None:
         "activated": 1,
         "expired": 2,
         "errors": 1,
+        "partial_failure": True,
     }
+
+    with (
+        patch("app.celery_app.get_session_factory", return_value=fake_sf),
+        patch(
+            "app.celery_app.discover_tenants_with_due_subscriptions",
+            return_value=[tenant_a],
+        ),
+        patch(
+            "app.celery_app.sweep_due_subscriptions_for_tenant",
+            side_effect=RuntimeError("total failure"),
+        ),
+        pytest.raises(TenantSweepFailureError, match="All 1 discovered tenant"),
+    ):
+        sweep_due_subscriptions_task(limit=10)
 
 
 def test_docker_compose_excludes_celery_beat_from_default_up() -> None:
