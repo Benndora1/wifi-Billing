@@ -4,8 +4,10 @@ import {
   AlertOctagon,
   ArrowLeft,
   ArrowRight,
+  BarChart3,
   CheckCircle2,
   CreditCard,
+  LayoutGrid,
   Package,
   Plus,
   Radio,
@@ -19,7 +21,9 @@ import {
 import Link from "next/link";
 import { useState, useSyncExternalStore } from "react";
 
+import { BusinessIntelligenceView } from "@/components/demo/analytics/BusinessIntelligenceView";
 import { MpesaCheckoutSimulator } from "@/components/demo/MpesaCheckoutSimulator";
+import { selectWorkspaceKpis } from "@/lib/demo-analytics";
 
 import {
   DEMO_STEPS,
@@ -38,6 +42,7 @@ export function GuidedDemoWorkspace() {
     getDemoServerSnapshot,
   );
   const [announcement, setAnnouncement] = useState<string | null>(null);
+  const [workspaceMode, setWorkspaceMode] = useState<"guided" | "bi">("guided");
 
   // Step 2: New package form
   const [newPkgName, setNewPkgName] = useState("");
@@ -206,14 +211,15 @@ export function GuidedDemoWorkspace() {
     );
   }
 
-  const totalSessions = state.routers.reduce((sum, r) => sum + r.activeSessions, 0);
-  const onlineRouters = state.routers.filter((r) => r.status === "ONLINE").length;
-  const availableVouchers = state.vouchers.filter((v) => v.status === "AVAILABLE").length;
-  const confirmedKes = state.payments
-    .filter((p) => p.status === "CONFIRMED")
-    .reduce((sum, p) => sum + p.amountKes, 0);
-  const openFindings = state.findings.filter((f) => f.status === "OPEN").length;
-  const openIncidents = state.incidents.filter((i) => i.status !== "RESOLVED").length;
+  const kpis = selectWorkspaceKpis(state);
+  const {
+    totalSessions,
+    onlineRouters,
+    availableVouchers,
+    confirmedKes,
+    openFindings,
+    openIncidents,
+  } = kpis;
 
   const currentStep = DEMO_STEPS[state.activeStep] ?? DEMO_STEPS[0];
 
@@ -228,8 +234,11 @@ export function GuidedDemoWorkspace() {
               Synthetic Demo Mode — Isolated Illustrative Data
             </span>
             <span className="text-indigo-200">
-              Workspace: <strong className="text-white">{state.ispBrandName}</strong> (Step{" "}
-              {state.activeStep + 1} of {DEMO_STEPS.length})
+              Workspace: <strong className="text-white">{state.ispBrandName}</strong> (
+              {workspaceMode === "bi"
+                ? "Business Intelligence"
+                : `Step ${state.activeStep + 1} of ${DEMO_STEPS.length}`}
+              )
             </span>
           </div>
 
@@ -274,6 +283,51 @@ export function GuidedDemoWorkspace() {
           </div>
         )}
 
+        {/* Workspace Mode Toggle: Guided Operations (6 Steps) | Business Intelligence */}
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+          <div
+            role="tablist"
+            aria-label="Workspace view mode"
+            className="inline-flex w-full rounded-xl border border-slate-200 bg-white p-1 shadow-2xs sm:w-auto"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === "guided"}
+              onClick={() => setWorkspaceMode("guided")}
+              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition sm:flex-initial ${
+                workspaceMode === "guided"
+                  ? "bg-sky-600 text-white shadow-2xs"
+                  : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
+              Guided Operations (6 Steps)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === "bi"}
+              onClick={() => setWorkspaceMode("bi")}
+              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition sm:flex-initial ${
+                workspaceMode === "bi"
+                  ? "bg-sky-600 text-white shadow-2xs"
+                  : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+              }`}
+            >
+              <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
+              Business Intelligence
+            </button>
+          </div>
+          <p className="text-xs text-slate-500">
+            Switching modes preserves your live synthetic sandbox session.
+          </p>
+        </div>
+
+        {workspaceMode === "bi" ? (
+          <BusinessIntelligenceView state={state} onAnnouncement={setAnnouncement} />
+        ) : (
+          <>
         {/* 6-Step Horizontal Navigation */}
         <nav aria-label="Guided demo steps" className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
           {DEMO_STEPS.map((step) => {
@@ -396,8 +450,18 @@ export function GuidedDemoWorkspace() {
             </div>
 
             <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs">
-              <h2 className="text-base font-bold text-slate-900">Interactive Sandbox Guide</h2>
-              <p className="mt-1 text-sm text-slate-600">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="text-base font-bold text-slate-900">Interactive Sandbox Guide</h2>
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceMode("bi")}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-100"
+                >
+                  <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Open Business Intelligence
+                </button>
+              </div>
+              <p className="mt-1.5 text-sm text-slate-600">
                 Every mutation you make in this sandbox stays strictly in your browser session —
                 zero real payments, routers, or tenant databases are touched. Try creating a
                 package in Step 2, generating a voucher in Step 3, redeeming it in Step 4, polling
@@ -944,6 +1008,8 @@ export function GuidedDemoWorkspace() {
               </div>
             </div>
           </section>
+        )}
+          </>
         )}
       </div>
     </div>

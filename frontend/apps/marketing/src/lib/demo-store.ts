@@ -132,6 +132,8 @@ export interface DemoWorkspaceState {
   lastPollLabel: string;
   nextSimSeq: number;
   activeSimulation: DemoPaymentSimulation | null;
+  failedPaymentAttempts: number;
+  countedFailedSimIds: string[];
 }
 
 export const DEMO_STORAGE_KEY = "wiflow_demo_sandbox_v1";
@@ -342,6 +344,8 @@ export function createInitialDemoState(): DemoWorkspaceState {
     lastPollLabel: "Just seeded (synthetic telemetry)",
     nextSimSeq: 1001,
     activeSimulation: null,
+    failedPaymentAttempts: 0,
+    countedFailedSimIds: [],
   };
 }
 
@@ -354,7 +358,20 @@ export function loadDemoState(): DemoWorkspaceState {
     if (!parsed || !Array.isArray(parsed.packages) || !Array.isArray(parsed.routers)) {
       return createInitialDemoState();
     }
-    return { ...createInitialDemoState(), ...parsed };
+    const base = createInitialDemoState();
+    return {
+      ...base,
+      ...parsed,
+      failedPaymentAttempts:
+        typeof parsed.failedPaymentAttempts === "number" &&
+        Number.isFinite(parsed.failedPaymentAttempts) &&
+        parsed.failedPaymentAttempts >= 0
+          ? Math.floor(parsed.failedPaymentAttempts)
+          : 0,
+      countedFailedSimIds: Array.isArray(parsed.countedFailedSimIds)
+        ? parsed.countedFailedSimIds.filter((id): id is string => typeof id === "string")
+        : [],
+    };
   } catch {
     return createInitialDemoState();
   }
@@ -808,7 +825,19 @@ export function transitionDemoMpesaPayment(
         ),
       ],
     };
-    updateDemoState((prev) => ({ ...prev, activeSimulation: nextSim }));
+    updateDemoState((prev) => {
+      const alreadyCounted = prev.countedFailedSimIds.includes(sim.id);
+      return {
+        ...prev,
+        failedPaymentAttempts: alreadyCounted
+          ? prev.failedPaymentAttempts
+          : prev.failedPaymentAttempts + 1,
+        countedFailedSimIds: alreadyCounted
+          ? prev.countedFailedSimIds
+          : [...prev.countedFailedSimIds, sim.id],
+        activeSimulation: nextSim,
+      };
+    });
     return nextSim;
   }
 

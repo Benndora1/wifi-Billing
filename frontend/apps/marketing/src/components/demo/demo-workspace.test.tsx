@@ -237,4 +237,114 @@ describe("GuidedDemoWorkspace & hydration-safe demo store (M12.11.4 / P2)", () =
     ).toBeInTheDocument();
     expect(screen.queryByText(/on the left/i)).not.toBeInTheDocument();
   });
+
+  it("synchronizes Business Intelligence dashboard with cross-step demo actions, supports filters and CSV export, and resets cleanly with zero fetch calls", async () => {
+    const user = userEvent.setup();
+    const createObjectUrlSpy = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:mock-illustrative-csv");
+    const revokeObjectUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    render(<GuidedDemoWorkspace />);
+
+    // 1. Create a custom package in Step 2 (KES 250)
+    await user.click(screen.getByRole("button", { name: /2\. Customers & Plans/i }));
+    await user.type(screen.getByLabelText(/Package name/i), "BI Fiber Pass");
+    await user.click(screen.getByRole("button", { name: /Add Package to Demo/i }));
+
+    // 2. Generate & redeem a voucher (Steps 3 & 4)
+    await user.click(screen.getByRole("button", { name: /3\. Vouchers/i }));
+    await user.click(screen.getByRole("button", { name: /Generate Synthetic Codes/i }));
+    await user.click(screen.getByRole("button", { name: /4\. Captive Portal/i }));
+    await user.click(screen.getByRole("tab", { name: /Redeem Voucher/i }));
+    await user.type(screen.getByLabelText(/Test Voucher Redemption/i), "SN-DEMO-1001");
+    await user.click(screen.getByRole("button", { name: /Redeem Synthetic Voucher/i }));
+
+    // 3. Successful simulated checkout (BI Fiber Pass, KES 250)
+    await user.click(screen.getByRole("tab", { name: /Buy with M-Pesa/i }));
+    await user.click(screen.getByRole("radio", { name: /BI Fiber Pass/i }));
+    await user.click(screen.getByRole("button", { name: /Simulate M-Pesa STK Push/i }));
+    await user.click(screen.getByRole("button", { name: /Simulate Next Step/i }));
+    await user.click(screen.getByRole("button", { name: /Queue Synthetic Provisioning/i }));
+    await user.click(screen.getByRole("button", { name: /Verify Synthetic Provisioning/i }));
+    await user.click(screen.getByRole("button", { name: /Claim Synthetic Credentials/i }));
+
+    // 4. Failed checkout + Safe Retry (must increment failed attempts without adding revenue)
+    await user.click(screen.getByRole("button", { name: /Run Another Checkout Scenario/i }));
+    await user.selectOptions(screen.getByLabelText(/Demonstration Scenario/i), "FAILED");
+    await user.click(screen.getByRole("button", { name: /Simulate M-Pesa STK Push/i }));
+    await user.click(screen.getByRole("button", { name: /Simulate Next Step/i }));
+    await user.click(screen.getByRole("button", { name: /Try Safe Retry/i }));
+
+    // 5. Ambiguous checkout (increases reconciliation exposure, not confirmed revenue)
+    await user.selectOptions(screen.getByLabelText(/Demonstration Scenario/i), "AMBIGUOUS");
+    await user.click(screen.getByRole("button", { name: /Simulate M-Pesa STK Push/i }));
+    await user.click(screen.getByRole("button", { name: /Simulate Next Step/i }));
+
+    // 6. Lost claim response + recovery (adds confirmed payment once, KES 250)
+    await user.click(screen.getByRole("button", { name: /Run Another Checkout Scenario/i }));
+    await user.selectOptions(
+      screen.getByLabelText(/Demonstration Scenario/i),
+      "LOST_CLAIM_RESPONSE",
+    );
+    await user.click(screen.getByRole("button", { name: /Simulate M-Pesa STK Push/i }));
+    await user.click(screen.getByRole("button", { name: /Simulate Next Step/i }));
+    await user.click(screen.getByRole("button", { name: /Queue Synthetic Provisioning/i }));
+    await user.click(screen.getByRole("button", { name: /Verify Synthetic Provisioning/i }));
+    await user.click(screen.getByRole("button", { name: /Claim Synthetic Credentials/i }));
+    await user.click(screen.getByRole("button", { name: /Retry Wi-Fi Login/i }));
+
+    // 7. Poll router health in Step 5
+    await user.click(screen.getByRole("button", { name: /5\. Network Fleet/i }));
+    await user.click(screen.getByRole("button", { name: /Run Synthetic Health Poll/i }));
+
+    // 8. Resolve an incident in Step 6
+    await user.click(screen.getByRole("button", { name: /6\. Finance & NOC/i }));
+    await user.click(screen.getAllByRole("button", { name: /Resolve Incident/i })[0]);
+
+    // 9. Switch to Business Intelligence mode via Workspace Mode Toggle
+    await user.click(screen.getByRole("tab", { name: /Business Intelligence/i }));
+    expect(
+      screen.getByText(/Illustrative Synthetic Analytics — Derived from Your Current Sandbox Session/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: /Illustrative 7D synthetic revenue trend chart/i }),
+    ).toBeInTheDocument();
+
+    // Confirmed revenue = 750 seeded + 250 happy path + 250 lost-claim recovery = KES 1,250
+    const kpiRegion = screen.getByRole("region", { name: /Executive KPIs/i });
+    expect(within(kpiRegion).getByText("KES 1,250")).toBeInTheDocument();
+    // Reconciliation exposure = 50 seeded + 250 ambiguous = KES 300
+    expect(within(kpiRegion).getByText("KES 300")).toBeInTheDocument();
+    // Fleet health updated to 3/3 Online
+    expect(within(kpiRegion).getByText("3/3 Online")).toBeInTheDocument();
+
+    // 10. Test timeframe & package filters + CSV export
+    await user.click(screen.getByRole("button", { name: "30D" }));
+    expect(
+      screen.getByRole("img", { name: /Illustrative 30D synthetic revenue trend chart/i }),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText(/Package Filter/i), "BI Fiber Pass");
+    expect(within(kpiRegion).getByText("KES 500")).toBeInTheDocument();
+    expect(screen.getByText(/Package filter active: BI Fiber Pass/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Export Illustrative CSV/i }));
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+    expect(revokeObjectUrlSpy).toHaveBeenCalledTimes(1);
+
+    // 11. Reset Demo restores initial baseline cleanly
+    await user.click(screen.getByRole("button", { name: /Reset Demo/i }));
+    expect(within(kpiRegion).getByText("KES 750")).toBeInTheDocument();
+    expect(within(kpiRegion).getByText("KES 50")).toBeInTheDocument();
+    expect(within(kpiRegion).getByText("2/3 Online")).toBeInTheDocument();
+
+    // Switching back to Guided Operations preserves state and shows 6-step nav
+    await user.click(screen.getByRole("tab", { name: /Guided Operations \(6 Steps\)/i }));
+    expect(screen.getByRole("navigation", { name: /Guided demo steps/i })).toBeInTheDocument();
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    createObjectUrlSpy.mockRestore();
+    revokeObjectUrlSpy.mockRestore();
+  });
 });
