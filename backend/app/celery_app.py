@@ -13,9 +13,12 @@ Reliability & prefork safety (M12.10.2-R2):
 """
 
 import logging
+import os
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import redis
 from celery import Celery, signals  # type: ignore[import-untyped]
 
 from app.core.config import Settings, get_settings
@@ -43,6 +46,38 @@ DEFAULT_TASK_TIME_LIMIT_SECONDS = 180
 
 class TenantSweepFailureError(RuntimeError):
     """Raised when every discovered tenant fails during a multi-tenant sweep task."""
+
+
+def is_celery_beat_cmdline(raw_cmdline: bytes) -> bool:
+    """Return True iff raw NUL-delimited /proc/1/cmdline belongs to our Celery Beat process."""
+    args = [arg for arg in raw_cmdline.decode("utf-8", errors="ignore").split("\x00") if arg]
+    if len(args) < 3 or "-c" in args:
+        return False
+    has_celery_bin = any(Path(token).name == "celery" for token in args[:2])
+    return has_celery_bin and "beat" in args and "app.celery_app" in args
+
+
+def verify_celery_beat_health(
+    *,
+    cmdline_path: Path = Path("/proc/1/cmdline"),
+    redis_url: str | None = None,
+) -> None:
+    """Fail-closed Celery Beat container health check (PID 1 identity + Redis broker ping)."""
+    try:
+        raw_cmdline = cmdline_path.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"Unable to read Beat PID 1 cmdline at {cmdline_path}.") from exc
+
+    if not is_celery_beat_cmdline(raw_cmdline):
+        raise RuntimeError("Container PID 1 is not the expected Celery Beat process.")
+
+    target_redis_url = redis_url or os.environ.get("REDIS_URL") or get_settings().redis_url
+    client = redis.Redis.from_url(target_redis_url, socket_connect_timeout=3)
+    try:
+        if not client.ping():
+            raise RuntimeError("Redis broker ping returned falsy for Celery Beat health check.")
+    finally:
+        client.close()  # type: ignore[no-untyped-call]
 
 
 def create_celery_app(settings: Settings | None = None) -> Celery:

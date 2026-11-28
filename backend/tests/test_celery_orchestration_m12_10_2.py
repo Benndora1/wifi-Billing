@@ -14,8 +14,10 @@ from app.celery_app import (
     _on_worker_ready,
     celery_app,
     create_celery_app,
+    is_celery_beat_cmdline,
     sweep_due_subscriptions_task,
     sweep_payment_outbox_task,
+    verify_celery_beat_health,
 )
 from app.core.config import Settings
 from app.db.session import get_engine
@@ -226,4 +228,53 @@ def test_docker_compose_enforces_migration_ordering_healthchecks_and_beat_profil
     assert "condition: service_completed_successfully" in beat_block
     assert "celery-worker:" in beat_block
     assert "healthcheck:" in beat_block
+    assert "verify_celery_beat_health()" in beat_block
     assert "CELERY_BEAT_ENABLED: ${CELERY_BEAT_ENABLED:-false}" in beat_block
+
+
+def test_celery_beat_health_check_validates_pid1_and_fails_closed(tmp_path: Path) -> None:
+    # Valid PID 1 Celery Beat command lines
+    valid_python_wrapped = (
+        b"/usr/local/bin/python3.12\x00/usr/local/bin/celery\x00-A\x00"
+        b"app.celery_app\x00beat\x00--loglevel=info\x00"
+    )
+    valid_direct = b"celery\x00-A\x00app.celery_app\x00beat\x00--loglevel=info\x00"
+    assert is_celery_beat_cmdline(valid_python_wrapped) is True
+    assert is_celery_beat_cmdline(valid_direct) is True
+
+    # Invalid / non-Beat / self-match command lines MUST fail closed
+    self_match = b"python\x00-c\x00celery beat app.celery_app\x00"
+    worker_cmdline = (
+        b"/usr/local/bin/python3.12\x00/usr/local/bin/celery\x00-A\x00app.celery_app\x00worker\x00"
+    )
+    assert is_celery_beat_cmdline(self_match) is False
+    assert is_celery_beat_cmdline(worker_cmdline) is False
+    assert is_celery_beat_cmdline(b"") is False
+
+    # Missing /proc/1/cmdline fails closed
+    with pytest.raises(RuntimeError, match="Unable to read Beat PID 1 cmdline"):
+        verify_celery_beat_health(cmdline_path=tmp_path / "missing_cmdline")
+
+    # Wrong process in PID 1 fails closed without even needing Redis
+    wrong_proc = tmp_path / "cmdline_wrong"
+    wrong_proc.write_bytes(self_match)
+    with pytest.raises(RuntimeError, match="not the expected Celery Beat process"):
+        verify_celery_beat_health(cmdline_path=wrong_proc)
+
+    # Valid PID 1 + healthy Redis ping passes
+    good_proc = tmp_path / "cmdline_good"
+    good_proc.write_bytes(valid_python_wrapped)
+    fake_redis = MagicMock()
+    fake_redis.ping.return_value = True
+    with patch("app.celery_app.redis.Redis.from_url", return_value=fake_redis):
+        verify_celery_beat_health(cmdline_path=good_proc, redis_url="redis://localhost:6379/0")
+    fake_redis.ping.assert_called_once()
+    fake_redis.close.assert_called_once()
+
+    # Valid PID 1 + failed Redis ping fails closed
+    fake_redis.ping.return_value = False
+    with (
+        patch("app.celery_app.redis.Redis.from_url", return_value=fake_redis),
+        pytest.raises(RuntimeError, match="Redis broker ping"),
+    ):
+        verify_celery_beat_health(cmdline_path=good_proc, redis_url="redis://localhost:6379/0")

@@ -127,7 +127,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "python -c \"import os, pathlib, redis; assert any('beat' in p.read_text(errors='ignore') and 'celery' in p.read_text(errors='ignore') for p in pathlib.Path('/proc').glob('[0-9]*/cmdline')); assert redis.Redis.from_url(os.environ['REDIS_URL'], socket_connect_timeout=3).ping()\"",
+          "python -c \"from app.celery_app import verify_celery_beat_health; verify_celery_beat_health()\"",
         ]
       interval: 15s
       timeout: 5s
