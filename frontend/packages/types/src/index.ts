@@ -140,6 +140,69 @@ export interface VoucherRedeemResponse {
   message: string;
 }
 
+export interface PortalStkPushRequest {
+  internet_package_id: string;
+  payer_phone_e164: string;
+  mac_address?: string | null;
+}
+
+export type PortalIntentStatus =
+  | "CREATED"
+  | "INITIATING"
+  | "PENDING_CONFIRMATION"
+  | "CONFIRMED"
+  | "FAILED"
+  | "EXPIRED"
+  | "RECONCILIATION_REQUIRED";
+
+export interface PortalStkPushResponse {
+  payment_intent_id: string;
+  internal_reference: string;
+  status: PortalIntentStatus | string;
+  package_name: string;
+  expected_amount: string;
+  currency_code: string;
+  expires_at: string;
+  message: string;
+  /** Ephemeral status polling token returned ONLY on initial creation; never persist to storage. */
+  status_token: string | null;
+  /** Ephemeral credential claim token returned ONLY on initial creation; never persist to storage. */
+  claim_token: string | null;
+}
+
+export type PortalPaymentStatusValue =
+  | "PENDING"
+  | "CONFIRMED"
+  | "PROVISIONING"
+  | "ACTIVE"
+  | "FAILED"
+  | "RECONCILIATION_REQUIRED";
+
+export interface PortalPaymentStatusResponse {
+  payment_intent_id: string;
+  portal_status: PortalPaymentStatusValue | string;
+  package_name: string;
+  expected_amount: string;
+  currency_code: string;
+  rate_limit: string | null;
+  session_timeout_seconds: number | null;
+  expires_at: string | null;
+  credentials_ready: boolean;
+  credentials_claimed: boolean;
+  status_token_expires_at: string;
+  message: string;
+}
+
+export interface PortalCredentialClaimResponse {
+  hotspot_username: string;
+  hotspot_password: string;
+  package_name: string;
+  rate_limit: string;
+  session_timeout_seconds: number | null;
+  expires_at: string | null;
+  message: string;
+}
+
 // ---------------------------------------------------------------------------
 // Operational Monitoring, Network & Reconciliation Summaries (M11.3–M11.6)
 // ---------------------------------------------------------------------------
