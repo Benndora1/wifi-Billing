@@ -73,12 +73,21 @@ export function readCookie(name: string): string | null {
   return null;
 }
 
+type QueryScalar = string | number | boolean;
+
 export function buildQueryString(
-  params: Record<string, string | number | boolean | null | undefined>
+  params: Record<string, QueryScalar | QueryScalar[] | null | undefined>
 ): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== null && value !== "") {
+    if (value === undefined || value === null || value === "") continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item !== undefined && item !== null && item !== "") {
+          search.append(key, String(item));
+        }
+      }
+    } else {
       search.set(key, String(value));
     }
   }

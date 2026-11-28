@@ -1,188 +1,607 @@
 "use client";
 
+import type {
+  MonitoredRouterItem,
+  ReconciliationFinding,
+  SiteHealthSummaryItem,
+} from "@wiflow/types";
 import {
   Activity,
+  AlertTriangle,
   Building2,
   CreditCard,
   Radio,
+  RefreshCw,
   ShieldCheck,
-  Users,
+  Wifi,
 } from "lucide-react";
 import Link from "next/link";
+import { useCallback, useEffect, useState } from "react";
 
 import {
+  CardSkeleton,
+  DataTable,
+  DistributionBar,
   EmptyState,
+  ErrorBanner,
   KpiCard,
   PageHeader,
   StatusBadge,
   toneForStatus,
+  type DataTableColumn,
 } from "@/components/ui";
 import { useAuth } from "@/context/auth-context";
+import {
+  fetchExecutiveDashboardData,
+  type ExecutiveDashboardSnapshot,
+} from "@/lib/api/dashboard";
+
+function formatAvailability(online: number, total: number): string {
+  if (total <= 0) return "—";
+  return `${Math.round((online / total) * 100)}%`;
+}
 
 export default function DashboardOverviewPage() {
-  const { auth, workspace, switchTenant, switchingTenant } = useAuth();
+  const { auth, workspace, hasPermission } = useAuth();
+  const canReadOps = hasPermission("ops.read");
+  const activeTenantId = auth?.active_tenant_id ?? null;
+
+  const [snapshot, setSnapshot] = useState<ExecutiveDashboardSnapshot | null>(null);
+  const [loading, setLoading] = useState(Boolean(canReadOps && activeTenantId));
+  const [refreshing, setRefreshing] = useState(false);
+
+  const loadSnapshot = useCallback(async (isManualRefresh = false) => {
+    if (isManualRefresh) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
+    const data = await fetchExecutiveDashboardData();
+    setSnapshot(data);
+    setLoading(false);
+    setRefreshing(false);
+  }, []);
+
+  useEffect(() => {
+    if (!canReadOps || !activeTenantId) return;
+    let active = true;
+    async function fetchInitial() {
+      const data = await fetchExecutiveDashboardData();
+      if (!active) return;
+      setSnapshot(data);
+      setLoading(false);
+    }
+    void fetchInitial();
+    return () => {
+      active = false;
+    };
+  }, [canReadOps, activeTenantId]);
 
   if (!auth) return null;
 
-  const activeMembership = auth.memberships.find(
-    (m) => m.tenant_id === auth.active_tenant_id
-  );
+  const network = snapshot?.network.ok ? snapshot.network.data : null;
+  const reconciliation = snapshot?.reconciliation.ok ? snapshot.reconciliation.data : null;
+  const jobs = snapshot?.jobs.ok ? snapshot.jobs.data : null;
+  const recovery = snapshot?.recovery.ok ? snapshot.recovery.data : null;
+  const unhealthyRouters = snapshot?.unhealthyRouters.ok
+    ? snapshot.unhealthyRouters.data?.items || []
+    : [];
+  const openFindings = snapshot?.openFindings.ok ? snapshot.openFindings.data || [] : [];
+
+  const failedEndpoints = snapshot
+    ? [
+        !snapshot.network.ok ? `Network (${snapshot.network.error})` : null,
+        !snapshot.reconciliation.ok ? `Reconciliation (${snapshot.reconciliation.error})` : null,
+        !snapshot.jobs.ok ? `Jobs (${snapshot.jobs.error})` : null,
+        !snapshot.recovery.ok ? `Recovery (${snapshot.recovery.error})` : null,
+      ].filter((msg): msg is string => Boolean(msg))
+    : [];
+
+  const siteColumns: DataTableColumn<SiteHealthSummaryItem>[] = [
+    {
+      key: "site",
+      header: "Network Site",
+      render: (s) => (
+        <div>
+          <p className="font-medium text-slate-900">{s.site_name}</p>
+          {s.site_code && <p className="font-mono text-xs text-slate-500">{s.site_code}</p>}
+        </div>
+      ),
+    },
+    {
+      key: "online",
+      header: "Online",
+      align: "right",
+      render: (s) => <span className="font-semibold text-emerald-700">{s.online}</span>,
+    },
+    {
+      key: "degraded",
+      header: "Degraded",
+      align: "right",
+      render: (s) => <span className="font-medium text-amber-700">{s.degraded}</span>,
+    },
+    {
+      key: "offline",
+      header: "Offline",
+      align: "right",
+      render: (s) => <span className="font-medium text-rose-700">{s.offline}</span>,
+    },
+    {
+      key: "total",
+      header: "Total",
+      align: "right",
+      render: (s) => <span className="font-medium text-slate-800">{s.total_routers}</span>,
+    },
+  ];
+
+  const unhealthyRouterColumns: DataTableColumn<MonitoredRouterItem>[] = [
+    {
+      key: "name",
+      header: "Router",
+      render: (r) => (
+        <div>
+          <p className="font-medium text-slate-900">{r.name}</p>
+          <p className="text-xs text-slate-500">{r.site_name || r.nas_identifier}</p>
+        </div>
+      ),
+    },
+    {
+      key: "status",
+      header: "Status",
+      render: (r) => <StatusBadge label={r.status} tone={toneForStatus(r.status)} dot />,
+    },
+    {
+      key: "sessions",
+      header: "Sessions",
+      align: "right",
+      render: (r) => <span className="font-medium text-slate-800">{r.active_sessions}</span>,
+    },
+    {
+      key: "resources",
+      header: "CPU / Mem",
+      align: "right",
+      render: (r) => (
+        <span className="font-mono text-xs text-slate-600">
+          {r.latest_cpu_load_pct !== null ? `${r.latest_cpu_load_pct}%` : "—"} /{" "}
+          {r.latest_memory_used_pct !== null ? `${r.latest_memory_used_pct}%` : "—"}
+        </span>
+      ),
+    },
+  ];
+
+  const findingColumns: DataTableColumn<ReconciliationFinding>[] = [
+    {
+      key: "rule",
+      header: "Finding",
+      render: (f) => (
+        <div className="max-w-xs">
+          <p className="truncate font-medium text-slate-900">{f.summary}</p>
+          <p className="font-mono text-xs text-slate-500">{f.rule_code}</p>
+        </div>
+      ),
+    },
+    {
+      key: "severity",
+      header: "Severity",
+      render: (f) => <StatusBadge label={f.severity} tone={toneForStatus(f.severity)} />,
+    },
+    {
+      key: "classification",
+      header: "Classification",
+      render: (f) => <span className="text-xs text-slate-600">{f.classification}</span>,
+    },
+  ];
+
+  const criticalAndHighFindings =
+    (reconciliation?.open_by_severity.CRITICAL ?? 0) +
+    (reconciliation?.open_by_severity.HIGH ?? 0);
 
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow="ISP Operations Console"
-        title={workspace?.settings.brand_name || workspace?.tenant.name || "Workspace Overview"}
-        description="Authenticated multi-tenant control plane backed by PostgreSQL FORCE RLS and RBAC."
+        eyebrow="Executive Overview"
+        title={workspace?.settings.brand_name || workspace?.tenant.name || "ISP Operations Overview"}
+        description="Live tenant-scoped network availability, active RADIUS sessions, and financial reconciliation posture."
         actions={
-          workspace && (
-            <StatusBadge
-              label={workspace.tenant.status}
-              tone={toneForStatus(workspace.tenant.status)}
-              dot
-            />
-          )
+          <div className="flex items-center gap-2.5">
+            {workspace && (
+              <StatusBadge
+                label={`${workspace.tenant.status} · ${workspace.tenant.currency_code}`}
+                tone={toneForStatus(workspace.tenant.status)}
+                dot
+              />
+            )}
+            {canReadOps && activeTenantId && (
+              <button
+                type="button"
+                disabled={loading || refreshing}
+                onClick={() => void loadSnapshot(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
+                  aria-hidden="true"
+                />
+                Refresh
+              </button>
+            )}
+          </div>
         }
       />
 
-      {/* Real authenticated workspace metadata cards (no synthetic/mock metrics) */}
-      <section aria-label="Workspace summary" className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <KpiCard
-          title="Tenant Status"
-          value={workspace?.tenant.status || "Unselected"}
-          subtitle={workspace ? `Slug: ${workspace.tenant.slug}` : "Select an active tenant"}
-          icon={<Building2 className="h-4 w-4" aria-hidden="true" />}
-          badge={
-            workspace
-              ? {
-                  label: workspace.tenant.currency_code,
-                  tone: "info",
-                }
-              : undefined
-          }
+      {!activeTenantId ? (
+        <EmptyState
+          icon={<Building2 className="h-5 w-5" aria-hidden="true" />}
+          title="No active ISP tenant selected"
+          description="Select an authorized ISP workspace from the tenant switcher in the top bar to load live operational metrics."
         />
-        <KpiCard
-          title="SaaS Plan"
-          value={workspace?.subscription?.plan_name || "Unassigned"}
-          subtitle={
-            workspace?.subscription
-              ? `Status: ${workspace.subscription.status}`
-              : "No active commercial plan"
-          }
-          icon={<CreditCard className="h-4 w-4" aria-hidden="true" />}
-        />
-        <KpiCard
-          title="Assigned Roles"
-          value={activeMembership?.roles.length ?? 0}
-          subtitle={activeMembership?.roles.join(", ") || "No roles in active tenant"}
-          icon={<ShieldCheck className="h-4 w-4" aria-hidden="true" />}
-        />
-        <KpiCard
-          title="Active Permissions"
-          value={auth.permissions.length}
-          subtitle={`Timezone: ${workspace?.tenant.timezone || "UTC"}`}
-          icon={<Activity className="h-4 w-4" aria-hidden="true" />}
-        />
-      </section>
-
-      {/* Tenant Memberships */}
-      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              Tenant Workspaces
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Switch between authorized ISP tenants. Server-side session context updates immediately.
-            </p>
-          </div>
-          <span className="text-xs font-medium text-slate-500">
-            {auth.memberships.length} workspace{auth.memberships.length === 1 ? "" : "s"}
-          </span>
-        </div>
-
-        {auth.memberships.length === 0 ? (
+      ) : !canReadOps ? (
+        <div className="space-y-4">
+          <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <KpiCard
+              title="Tenant Workspace"
+              value={workspace?.tenant.name || "Active"}
+              subtitle={workspace ? `Slug: ${workspace.tenant.slug}` : undefined}
+              icon={<Building2 className="h-4 w-4" aria-hidden="true" />}
+            />
+            <KpiCard
+              title="SaaS Plan"
+              value={workspace?.subscription?.plan_name || "Unassigned"}
+              subtitle={workspace?.subscription?.status || "No active plan"}
+              icon={<CreditCard className="h-4 w-4" aria-hidden="true" />}
+            />
+            <KpiCard
+              title="Assigned Permissions"
+              value={auth.permissions.length}
+              subtitle="Operational telemetry requires ops.read"
+              icon={<ShieldCheck className="h-4 w-4" aria-hidden="true" />}
+            />
+          </section>
           <EmptyState
-            className="mt-4"
-            title="No tenant memberships"
-            description="Your account is authenticated but has not been assigned to an active ISP workspace yet."
+            icon={<ShieldCheck className="h-5 w-5" aria-hidden="true" />}
+            title="Operational telemetry restricted"
+            description="Your role does not include the ops.read permission required to view live network fleet, session, and reconciliation summaries."
           />
-        ) : (
-          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {auth.memberships.map((m) => {
-              const isActive = m.tenant_id === auth.active_tenant_id;
-              return (
-                <button
-                  key={m.membership_id}
-                  type="button"
-                  disabled={switchingTenant || isActive}
-                  onClick={() => void switchTenant(m.tenant_id)}
-                  className={`flex items-start justify-between rounded-xl border p-4 text-left transition-colors ${
-                    isActive
-                      ? "border-sky-600 bg-sky-50/70 ring-1 ring-sky-600/20"
-                      : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50"
-                  } disabled:cursor-default`}
+        </div>
+      ) : (
+        <>
+          {failedEndpoints.length > 0 && (
+            <ErrorBanner
+              title="Some operational metrics could not be loaded"
+              message={failedEndpoints.join(" · ")}
+              onRetry={() => void loadSnapshot(true)}
+            />
+          )}
+
+          {/* Executive KPI Cards */}
+          <section aria-label="Executive KPIs" className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {loading ? (
+              Array.from({ length: 4 }).map((_, idx) => <CardSkeleton key={idx} />)
+            ) : (
+              <>
+                <KpiCard
+                  title="Active Network Sessions"
+                  value={network ? network.active_sessions : "—"}
+                  subtitle={
+                    network
+                      ? `${network.suspected_stale_sessions} suspected stale · ${network.open_accounting_anomalies} anomalies`
+                      : "Network summary unavailable"
+                  }
+                  icon={<Wifi className="h-4 w-4" aria-hidden="true" />}
+                />
+
+                <KpiCard
+                  title="Router Availability"
+                  value={
+                    network
+                      ? formatAvailability(network.online_routers, network.total_routers)
+                      : "—"
+                  }
+                  subtitle={
+                    network
+                      ? `${network.online_routers} of ${network.total_routers} online (${network.offline_routers} offline)`
+                      : "Network summary unavailable"
+                  }
+                  badge={
+                    network
+                      ? {
+                          label: network.overall_status,
+                          tone: toneForStatus(network.overall_status),
+                        }
+                      : undefined
+                  }
+                  icon={<Radio className="h-4 w-4" aria-hidden="true" />}
+                />
+
+                <KpiCard
+                  title="Open Reconciliation Findings"
+                  value={reconciliation ? reconciliation.open_findings : "—"}
+                  subtitle={
+                    reconciliation
+                      ? `${criticalAndHighFindings} high/critical · ${reconciliation.total_findings} total`
+                      : "Reconciliation summary unavailable"
+                  }
+                  badge={
+                    reconciliation
+                      ? {
+                          label: criticalAndHighFindings > 0 ? "Action Needed" : "Balanced",
+                          tone: criticalAndHighFindings > 0 ? "danger" : "success",
+                        }
+                      : undefined
+                  }
+                  icon={<AlertTriangle className="h-4 w-4" aria-hidden="true" />}
+                />
+
+                <KpiCard
+                  title="Provisioning & Recovery"
+                  value={jobs ? jobs.failed + jobs.dead_letter : "—"}
+                  subtitle={
+                    jobs && recovery
+                      ? `${jobs.pending + jobs.running} active jobs · ${recovery.total_operations} recovery ops`
+                      : "Jobs or recovery summary unavailable"
+                  }
+                  badge={
+                    recovery
+                      ? {
+                          label: recovery.circuit_breaker_open ? "Circuit Open" : "Nominal",
+                          tone: recovery.circuit_breaker_open ? "danger" : "success",
+                        }
+                      : undefined
+                  }
+                  icon={<Activity className="h-4 w-4" aria-hidden="true" />}
+                />
+              </>
+            )}
+          </section>
+
+          {/* Visual Status Distributions (strictly backed by server SQL aggregations) */}
+          {!loading && (network || reconciliation || jobs) && (
+            <section
+              aria-label="Operational status distributions"
+              className="grid gap-4 lg:grid-cols-3"
+            >
+              {network && (
+                <DistributionBar
+                  title="Router Fleet Distribution"
+                  subtitle={`CoA ACK rate: ${
+                    network.coa_summary.ack_rate_pct !== null
+                      ? `${network.coa_summary.ack_rate_pct}%`
+                      : "No CoA attempts"
+                  }`}
+                  emptyMessage="No MikroTik routers registered for this tenant yet."
+                  segments={[
+                    {
+                      key: "online",
+                      label: "Online",
+                      count: network.online_routers,
+                      colorClass: "bg-emerald-500",
+                      dotClass: "bg-emerald-500",
+                    },
+                    {
+                      key: "degraded",
+                      label: "Degraded",
+                      count: network.degraded_routers,
+                      colorClass: "bg-amber-500",
+                      dotClass: "bg-amber-500",
+                    },
+                    {
+                      key: "offline",
+                      label: "Offline",
+                      count: network.offline_routers,
+                      colorClass: "bg-rose-500",
+                      dotClass: "bg-rose-500",
+                    },
+                    {
+                      key: "maintenance",
+                      label: "Maintenance",
+                      count: network.maintenance_routers,
+                      colorClass: "bg-sky-400",
+                      dotClass: "bg-sky-400",
+                    },
+                    {
+                      key: "registered",
+                      label: "Registered",
+                      count: network.registered_routers,
+                      colorClass: "bg-slate-400",
+                      dotClass: "bg-slate-400",
+                    },
+                  ]}
+                />
+              )}
+
+              {reconciliation && (
+                <DistributionBar
+                  title="Open Findings by Severity"
+                  subtitle={
+                    reconciliation.latest_run
+                      ? `Last run: ${reconciliation.latest_run.status}`
+                      : "No reconciliation runs recorded"
+                  }
+                  emptyMessage="Zero open financial or subscription reconciliation findings."
+                  segments={[
+                    {
+                      key: "critical",
+                      label: "Critical",
+                      count: reconciliation.open_by_severity.CRITICAL ?? 0,
+                      colorClass: "bg-rose-600",
+                      dotClass: "bg-rose-600",
+                    },
+                    {
+                      key: "high",
+                      label: "High",
+                      count: reconciliation.open_by_severity.HIGH ?? 0,
+                      colorClass: "bg-orange-500",
+                      dotClass: "bg-orange-500",
+                    },
+                    {
+                      key: "medium",
+                      label: "Medium",
+                      count: reconciliation.open_by_severity.MEDIUM ?? 0,
+                      colorClass: "bg-amber-400",
+                      dotClass: "bg-amber-400",
+                    },
+                    {
+                      key: "low",
+                      label: "Low",
+                      count: reconciliation.open_by_severity.LOW ?? 0,
+                      colorClass: "bg-sky-500",
+                      dotClass: "bg-sky-500",
+                    },
+                  ]}
+                />
+              )}
+
+              {jobs && (
+                <DistributionBar
+                  title="Provisioning Jobs"
+                  subtitle={`${jobs.stuck_running} stuck running · ${jobs.total_attempts} total attempts`}
+                  emptyMessage="No subscriber provisioning jobs recorded yet."
+                  segments={[
+                    {
+                      key: "succeeded",
+                      label: "Succeeded",
+                      count: jobs.succeeded,
+                      colorClass: "bg-emerald-500",
+                      dotClass: "bg-emerald-500",
+                    },
+                    {
+                      key: "running",
+                      label: "Running",
+                      count: jobs.running + jobs.pending,
+                      colorClass: "bg-sky-500",
+                      dotClass: "bg-sky-500",
+                    },
+                    {
+                      key: "retry",
+                      label: "Partial Retry",
+                      count: jobs.partial_retry,
+                      colorClass: "bg-amber-500",
+                      dotClass: "bg-amber-500",
+                    },
+                    {
+                      key: "failed",
+                      label: "Failed / DLQ",
+                      count: jobs.failed + jobs.dead_letter,
+                      colorClass: "bg-rose-500",
+                      dotClass: "bg-rose-500",
+                    },
+                  ]}
+                />
+              )}
+            </section>
+          )}
+
+          {/* Actionable Live Tables */}
+          <section className="grid gap-6 xl:grid-cols-2">
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900">
+                    Unhealthy Routers Requiring Attention
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Live monitored devices with offline, degraded, stale, or resource-pressure flags.
+                  </p>
+                </div>
+                <Link
+                  href="/dashboard/network"
+                  className="text-xs font-medium text-sky-600 hover:underline"
                 >
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-semibold text-slate-900">
-                      {m.tenant_name}
-                    </p>
-                    <p className="mt-0.5 truncate text-xs text-slate-500">
-                      {m.roles.join(", ") || "No roles"}
-                    </p>
-                  </div>
-                  <StatusBadge
-                    label={isActive ? "Active" : m.status}
-                    tone={isActive ? "info" : toneForStatus(m.status)}
-                  />
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </section>
+                  View network
+                </Link>
+              </div>
+              <DataTable
+                columns={unhealthyRouterColumns}
+                rows={unhealthyRouters}
+                rowKey={(r) => r.router_id}
+                loading={loading}
+                error={
+                  snapshot && !snapshot.unhealthyRouters.ok
+                    ? snapshot.unhealthyRouters.error
+                    : null
+                }
+                onRetry={() => void loadSnapshot(true)}
+                emptyTitle="All routers healthy"
+                emptyDescription="No routers are currently offline, degraded, or experiencing resource pressure."
+                caption="Unhealthy monitored routers"
+              />
+            </div>
 
-      {/* Quick Module Directory */}
-      <section className="grid gap-4 md:grid-cols-3">
-        <Link
-          href="/dashboard/network"
-          className="group rounded-xl border border-slate-200 bg-white p-5 shadow-xs transition-colors hover:border-sky-300"
-        >
-          <Radio className="h-5 w-5 text-sky-600" aria-hidden="true" />
-          <h3 className="mt-3 text-sm font-semibold text-slate-900 group-hover:text-sky-700">
-            Network & Routers
-          </h3>
-          <p className="mt-1 text-xs text-slate-500">
-            MikroTik RouterOS health monitoring, network sites, and FreeRADIUS sessions.
-          </p>
-        </Link>
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900">
+                    Open Reconciliation Findings
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Most recent open payment, refund, or subscription discrepancies.
+                  </p>
+                </div>
+                <Link
+                  href="/dashboard/operations"
+                  className="text-xs font-medium text-sky-600 hover:underline"
+                >
+                  View operations
+                </Link>
+              </div>
+              <DataTable
+                columns={findingColumns}
+                rows={openFindings}
+                rowKey={(f) => f.id}
+                loading={loading}
+                error={
+                  snapshot && !snapshot.openFindings.ok ? snapshot.openFindings.error : null
+                }
+                onRetry={() => void loadSnapshot(true)}
+                emptyTitle="No open discrepancies"
+                emptyDescription="Financial and subscription reconciliation checks report zero open findings."
+                caption="Open reconciliation findings"
+              />
+            </div>
+          </section>
 
-        <Link
-          href="/dashboard/customers"
-          className="group rounded-xl border border-slate-200 bg-white p-5 shadow-xs transition-colors hover:border-sky-300"
-        >
-          <Users className="h-5 w-5 text-sky-600" aria-hidden="true" />
-          <h3 className="mt-3 text-sm font-semibold text-slate-900 group-hover:text-sky-700">
-            Customers & Packages
-          </h3>
-          <p className="mt-1 text-xs text-slate-500">
-            Manage ISP subscribers, bandwidth profiles, internet plans, and voucher batches.
-          </p>
-        </Link>
+          {/* Per-Site Fleet Breakdown */}
+          {network && network.sites.length > 0 && (
+            <section className="space-y-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">Site Health Breakdown</h2>
+                <p className="text-xs text-slate-500">
+                  Router availability aggregated per network site.
+                </p>
+              </div>
+              <DataTable
+                columns={siteColumns}
+                rows={network.sites}
+                rowKey={(s) => s.site_id || s.site_name}
+                caption="Per-site router health"
+              />
+            </section>
+          )}
 
-        <Link
-          href="/dashboard/operations"
-          className="group rounded-xl border border-slate-200 bg-white p-5 shadow-xs transition-colors hover:border-sky-300"
-        >
-          <Activity className="h-5 w-5 text-sky-600" aria-hidden="true" />
-          <h3 className="mt-3 text-sm font-semibold text-slate-900 group-hover:text-sky-700">
-            Operations & Reconciliation
-          </h3>
-          <p className="mt-1 text-xs text-slate-500">
-            Financial reconciliation runs, automated recovery operations, and worker health.
-          </p>
-        </Link>
-      </section>
+          {/* Transparent Commercial Analytics Scope Note */}
+          <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Commercial & Trend Analytics Scope
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Authoritative subscriber totals (active/suspended/expired), M-Pesa revenue
+                  summaries, 30-day revenue/growth time-series, and active operational incidents
+                  require dedicated backend aggregation APIs and M11.7.6 endpoints rather than
+                  client-side counting of unpaginated lists.
+                </p>
+              </div>
+              <Link
+                href="/dashboard/reports"
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                View Analytics Readiness
+              </Link>
+            </div>
+          </section>
+        </>
+      )}
     </div>
   );
 }

@@ -459,7 +459,8 @@ export function DashboardShell({ children }: { children: ReactNode }) {
           className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8"
         >
           {error && <ErrorBanner message={error} className="mb-6" />}
-          {children}
+          {/* Key child routes by active_tenant_id so switching tenants resets local state cleanly (M12.2 F1). */}
+          <div key={auth.active_tenant_id || "no-tenant"}>{children}</div>
         </main>
       </div>
     </div>

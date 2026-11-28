@@ -126,9 +126,15 @@ describe("api-client", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("serializes query strings while omitting empty values", () => {
+  it("serializes query strings including arrays while omitting empty values", () => {
     expect(
-      buildQueryString({ status: "ACTIVE", limit: 20, offset: 0, search: "", unused: undefined })
-    ).toBe("?status=ACTIVE&limit=20&offset=0");
+      buildQueryString({
+        status: ["ACTIVE", "DEGRADED"],
+        limit: 20,
+        offset: 0,
+        search: "",
+        unused: undefined,
+      })
+    ).toBe("?status=ACTIVE&status=DEGRADED&limit=20&offset=0");
   });
 });

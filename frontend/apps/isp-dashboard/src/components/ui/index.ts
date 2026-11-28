@@ -5,6 +5,11 @@ export {
   type DataTablePagination,
   type DataTableProps,
 } from "./data-table";
+export {
+  DistributionBar,
+  type DistributionBarProps,
+  type DistributionSegment,
+} from "./distribution-bar";
 export { EmptyState, type EmptyStateProps } from "./empty-state";
 export { ErrorBanner, ForbiddenState, type ErrorBannerProps } from "./error-banner";
 export { KpiCard, type KpiCardProps } from "./kpi-card";
