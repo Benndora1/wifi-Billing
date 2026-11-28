@@ -12,13 +12,14 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
-  Smartphone,
   Ticket,
   Users,
   Wifi,
 } from "lucide-react";
 import Link from "next/link";
 import { useState, useSyncExternalStore } from "react";
+
+import { MpesaCheckoutSimulator } from "@/components/demo/MpesaCheckoutSimulator";
 
 import {
   DEMO_STEPS,
@@ -669,87 +670,19 @@ export function GuidedDemoWorkspace() {
           </section>
         )}
 
-        {/* Step 4: Captive Portal Preview */}
+        {/* Step 4: Captive Portal Preview & Simulated M-Pesa Checkout */}
         {state.activeStep === 3 && (
-          <section className="mt-6 grid grid-cols-1 items-start gap-8 lg:grid-cols-12">
-            <div className="mx-auto w-full max-w-sm rounded-[2rem] border-4 border-slate-900 bg-white p-4 shadow-xl lg:col-span-5">
-              <div className="rounded-xl bg-sky-600 p-4 text-white">
-                <div className="flex items-center gap-2">
-                  <Smartphone className="h-4 w-4" aria-hidden="true" />
-                  <p className="text-sm font-bold">{state.ispBrandName}</p>
-                </div>
-                <p className="mt-0.5 text-[11px] text-sky-100">
-                  Live sync with your Step 2 packages &amp; Step 3 vouchers
-                </p>
-              </div>
-
-              <div className="mt-4 space-y-2">
-                <p className="text-xs font-semibold text-slate-700">Available Packages</p>
-                {state.packages.map((pkg) => (
-                  <div
-                    key={pkg.id}
-                    className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs"
-                  >
-                    <span className="font-semibold text-slate-900">{pkg.name}</span>
-                    <span className="font-bold text-sky-700">KES {pkg.priceKes}</span>
-                  </div>
-                ))}
-              </div>
-
-              <form onSubmit={handlePortalRedeemVoucher} className="mt-4 border-t border-slate-100 pt-4">
-                <label htmlFor="demoPortalVoucher" className="block text-xs font-semibold text-slate-700">
-                  Test Voucher Redemption
-                </label>
-                <input
-                  id="demoPortalVoucher"
-                  type="text"
-                  value={portalCode}
-                  onChange={(e) => setPortalCode(e.target.value)}
-                  placeholder="e.g. SN-DEMO-1001"
-                  className="mt-1.5 block w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs uppercase"
-                />
-                <button
-                  type="submit"
-                  className="mt-2.5 w-full rounded-lg bg-sky-600 py-2 text-xs font-semibold text-white hover:bg-sky-700"
-                >
-                  Redeem Synthetic Voucher
-                </button>
-              </form>
-
-              {portalResult && (
-                <div
-                  role="status"
-                  className={`mt-3 rounded-lg border p-2.5 text-xs ${
-                    portalResult.ok
-                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                      : "border-rose-200 bg-rose-50 text-rose-700"
-                  }`}
-                >
-                  {portalResult.text}
-                </div>
-              )}
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs lg:col-span-7">
-              <h2 className="text-base font-bold text-slate-900">
-                Captive Portal &amp; Voucher Integration
-              </h2>
-              <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                Packages added in Step 2 and vouchers generated in Step 3 are immediately usable in
-                this subscriber portal preview. Try entering{" "}
-                <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-900">
-                  SN-DEMO-1001
-                </code>{" "}
-                to watch it transition to <span className="font-semibold">REDEEMED</span> and
-                increment active RADIUS sessions in Step 1 &amp; Step 5.
-              </p>
-              <p className="mt-3 text-xs text-slate-500">
-                Interactive M-Pesa STK Push checkout simulation (including payment confirmation,
-                reconciliation, and lost-response recovery scenarios) is coming soon to this guided
-                sandbox.
-              </p>
-            </div>
-          </section>
+          <MpesaCheckoutSimulator
+            state={state}
+            portalCode={portalCode}
+            onPortalCodeChange={setPortalCode}
+            onPortalRedeemVoucher={handlePortalRedeemVoucher}
+            portalResult={portalResult}
+            onAnnouncement={setAnnouncement}
+            onNavigateStep={(stepIndex) =>
+              updateState((prev) => ({ ...prev, activeStep: stepIndex }))
+            }
+          />
         )}
 
         {/* Step 5: Network Fleet */}

@@ -80,6 +80,7 @@ describe("GuidedDemoWorkspace & hydration-safe demo store (M12.11.4 / P2)", () =
     // Step 4: Verify newly created package appears in Captive Portal & redeem seeded voucher
     await user.click(screen.getByRole("button", { name: /4\. Captive Portal/i }));
     expect(screen.getByText("Weekend Turbo")).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: /Redeem Voucher/i }));
     await user.type(screen.getByLabelText(/Test Voucher Redemption/i), "SN-DEMO-1001");
     await user.click(screen.getByRole("button", { name: /Redeem Synthetic Voucher/i }));
     expect(screen.getByText(/Voucher SN-DEMO-1001 .* activated/i)).toBeInTheDocument();
@@ -137,5 +138,80 @@ describe("GuidedDemoWorkspace & hydration-safe demo store (M12.11.4 / P2)", () =
       expect(within(container).getByText("49% / 79%")).toBeInTheDocument();
       expect(within(container).getByText("18 ms")).toBeInTheDocument();
     }
+  });
+
+  it("supports all 4 simulated M-Pesa checkout scenarios, Payment & Security Flow Inspector, cross-step consistency, and Reset with zero fetch calls", async () => {
+    const user = userEvent.setup();
+    render(<GuidedDemoWorkspace />);
+
+    // Create a custom package in Step 2
+    await user.click(screen.getByRole("button", { name: /2\. Customers & Plans/i }));
+    await user.type(screen.getByLabelText(/Package name/i), "Demo Fiber Pass");
+    await user.click(screen.getByRole("button", { name: /Add Package to Demo/i }));
+
+    // Go to Step 4: Buy with M-Pesa tab
+    await user.click(screen.getByRole("button", { name: /4\. Captive Portal/i }));
+    expect(
+      screen.getByRole("heading", { name: /Payment & Security Flow Inspector/i }),
+    ).toBeInTheDocument();
+
+    // Phone validation rejects invalid input
+    await user.clear(screen.getByLabelText(/Demo Phone Number/i));
+    await user.type(screen.getByLabelText(/Demo Phone Number/i), "invalid");
+    await user.click(screen.getByRole("button", { name: /Simulate M-Pesa STK Push/i }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/valid Kenyan/i);
+
+    // 1. Happy Path using newly created Step 2 package
+    await user.clear(screen.getByLabelText(/Demo Phone Number/i));
+    await user.type(screen.getByLabelText(/Demo Phone Number/i), "0712345678");
+    await user.click(screen.getByRole("radio", { name: /Demo Fiber Pass/i }));
+    await user.click(screen.getByRole("button", { name: /Simulate M-Pesa STK Push/i }));
+
+    await user.click(screen.getByRole("button", { name: /Simulate Next Step/i }));
+    await user.click(screen.getByRole("button", { name: /Queue Synthetic Provisioning/i }));
+    await user.click(screen.getByRole("button", { name: /Verify Synthetic Provisioning/i }));
+    await user.click(screen.getByRole("button", { name: /Claim Synthetic Credentials/i }));
+    expect(screen.getByText(/Simulated Wi-Fi Connected/i)).toBeInTheDocument();
+
+    // Verify Step 6 shows confirmed synthetic payment
+    await user.click(screen.getByRole("button", { name: /View in Step 6/i }));
+    expect(screen.getByText("SIM-WF-1001")).toBeInTheDocument();
+
+    // 2. Ambiguous scenario
+    await user.click(screen.getByRole("button", { name: /4\. Captive Portal/i }));
+    await user.click(screen.getByRole("button", { name: /Run Another Checkout Scenario/i }));
+    await user.selectOptions(screen.getByLabelText(/Demonstration Scenario/i), "AMBIGUOUS");
+    await user.click(screen.getByRole("button", { name: /Simulate M-Pesa STK Push/i }));
+    await user.click(screen.getByRole("button", { name: /Simulate Next Step/i }));
+    expect(screen.getByText(/Do not pay again yet\./i)).toBeInTheDocument();
+
+    // 3. Lost claim response + Retry Wi-Fi Login recovery
+    await user.click(screen.getByRole("button", { name: /Run Another Checkout Scenario/i }));
+    await user.selectOptions(
+      screen.getByLabelText(/Demonstration Scenario/i),
+      "LOST_CLAIM_RESPONSE",
+    );
+    await user.click(screen.getByRole("button", { name: /Simulate M-Pesa STK Push/i }));
+    await user.click(screen.getByRole("button", { name: /Simulate Next Step/i }));
+    await user.click(screen.getByRole("button", { name: /Queue Synthetic Provisioning/i }));
+    await user.click(screen.getByRole("button", { name: /Verify Synthetic Provisioning/i }));
+    await user.click(screen.getByRole("button", { name: /Claim Synthetic Credentials/i }));
+    expect(screen.getByText(/Credential-Claim Response Lost/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Retry Wi-Fi Login/i }));
+    expect(screen.getByText(/Simulated Wi-Fi Connected \(Recovered\)/i)).toBeInTheDocument();
+
+    // 4. Failed payment + safe retry
+    await user.click(screen.getByRole("button", { name: /Run Another Checkout Scenario/i }));
+    await user.selectOptions(screen.getByLabelText(/Demonstration Scenario/i), "FAILED");
+    await user.click(screen.getByRole("button", { name: /Simulate M-Pesa STK Push/i }));
+    await user.click(screen.getByRole("button", { name: /Simulate Next Step/i }));
+    expect(screen.getByText(/Payment Failed \/ Cancelled/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Try Safe Retry/i }));
+    expect(screen.getByRole("button", { name: /Simulate M-Pesa STK Push/i })).toBeInTheDocument();
+
+    // Reset Demo restores everything cleanly & zero fetch calls occurred
+    await user.click(screen.getByRole("button", { name: /Reset Demo/i }));
+    expect(screen.getByRole("heading", { name: /Executive Overview & KPIs/i })).toBeInTheDocument();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
