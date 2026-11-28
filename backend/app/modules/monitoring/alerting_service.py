@@ -546,6 +546,119 @@ def create_platform_alert_channel(
         return ch
 
 
+def update_platform_alert_channel(
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Settings,
+    channel_id: UUID,
+    name: str | None = None,
+    min_severity: str | None = None,
+    subsystems: list[str] | None = None,
+    config_json: dict[str, Any] | None = None,
+    secret_plaintext: str | None = None,
+    is_enabled: bool | None = None,
+) -> AlertChannel:
+    """Update a PLATFORM-scoped alert channel under platform-admin RLS mode."""
+    with session_factory() as session, session.begin():
+        session.execute(text("SELECT set_config('app.platform_admin_mode', 'true', true)"))
+        ch = session.scalar(
+            select(AlertChannel)
+            .where(
+                AlertChannel.scope == "PLATFORM",
+                AlertChannel.tenant_id.is_(None),
+                AlertChannel.id == channel_id,
+            )
+            .with_for_update()
+        )
+        if ch is None:
+            raise AuthError("Platform alert channel not found.", status_code=404)
+
+        eff_name = name.strip() if name is not None else ch.name
+        if not eff_name or len(eff_name) > 120:
+            raise AlertConfigurationError("Channel name must be 1–120 characters.")
+        eff_min_sev = min_severity if min_severity is not None else ch.min_severity
+        eff_subs = subsystems if subsystems is not None else list(ch.subsystems_json)
+        eff_cfg = config_json if config_json is not None else dict(ch.config_json)
+        clean_secret = secret_plaintext.strip() if secret_plaintext else None
+        has_secret = clean_secret is not None or ch.secret_ciphertext is not None
+
+        valid_subs, valid_cfg = _validate_channel_config(
+            channel_type=ch.channel_type,
+            min_severity=eff_min_sev,
+            subsystems=eff_subs,
+            config_json=eff_cfg,
+            has_secret=has_secret,
+            settings=settings,
+        )
+
+        ch.name = eff_name
+        ch.min_severity = eff_min_sev
+        ch.subsystems_json = valid_subs
+        ch.config_json = valid_cfg
+        if is_enabled is not None:
+            ch.is_enabled = is_enabled
+        if clean_secret is not None:
+            secret_purpose = (
+                _WEBHOOK_SECRET_PURPOSE
+                if ch.channel_type == "WEBHOOK"
+                else f"{ch.channel_type}_SECRET"
+            )
+            ct, nonce, kv, purpose = _encrypt_channel_secret(
+                channel_id=ch.id,
+                scope="PLATFORM",
+                tenant_id=None,
+                secret_plaintext=clean_secret,
+                secret_purpose=secret_purpose,
+                settings=settings,
+            )
+            ch.secret_ciphertext = ct
+            ch.secret_nonce = nonce
+            ch.secret_key_version = kv
+            ch.secret_purpose = purpose
+
+        session.flush()
+        session.refresh(ch)
+        return ch
+
+
+def list_platform_alert_channels(
+    session_factory: sessionmaker[Session],
+    *,
+    enabled_only: bool = False,
+) -> list[AlertChannel]:
+    """List PLATFORM-scoped alert channels only (never returns tenant channels)."""
+    with session_factory() as session, session.begin():
+        session.execute(text("SELECT set_config('app.platform_admin_mode', 'true', true)"))
+        stmt = select(AlertChannel).where(
+            AlertChannel.scope == "PLATFORM",
+            AlertChannel.tenant_id.is_(None),
+        )
+        if enabled_only:
+            stmt = stmt.where(AlertChannel.is_enabled.is_(True))
+        stmt = stmt.order_by(AlertChannel.created_at.asc(), AlertChannel.id.asc())
+        return list(session.scalars(stmt).all())
+
+
+def get_platform_alert_channel(
+    session_factory: sessionmaker[Session],
+    *,
+    channel_id: UUID,
+) -> AlertChannel:
+    """Fetch one PLATFORM-scoped alert channel (never returns a tenant channel)."""
+    with session_factory() as session, session.begin():
+        session.execute(text("SELECT set_config('app.platform_admin_mode', 'true', true)"))
+        ch = session.scalar(
+            select(AlertChannel).where(
+                AlertChannel.scope == "PLATFORM",
+                AlertChannel.tenant_id.is_(None),
+                AlertChannel.id == channel_id,
+            )
+        )
+        if ch is None:
+            raise AuthError("Platform alert channel not found.", status_code=404)
+        return ch
+
+
 # ---------------------------------------------------------------------------
 # Atomic Incident-to-Notification Enqueueing (In-TX)
 # ---------------------------------------------------------------------------

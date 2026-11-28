@@ -25,9 +25,12 @@ from app.modules.monitoring.alerting_service import (
     create_tenant_alert_channel,
     decrypt_channel_secret,
     enqueue_notifications_for_incident_event_in_tx,
+    get_platform_alert_channel,
     get_tenant_alert_channel,
     is_in_quiet_hours,
+    list_platform_alert_channels,
     list_tenant_alert_channels,
+    update_platform_alert_channel,
     update_tenant_alert_channel,
 )
 from app.modules.monitoring.health_service import ComponentHealth
@@ -184,6 +187,47 @@ def test_m11_7_4_2_channel_crud_validation_secret_aad_and_quiet_hours_rules(
     assert list_tenant_alert_channels(m11_7_4_2_session_factory, tenant_ctx=ctx_b) == []
     with pytest.raises(AuthError):
         get_tenant_alert_channel(m11_7_4_2_session_factory, tenant_ctx=ctx_b, channel_id=ch.id)
+
+    # Platform channel CRUD (create, list, get, update + secret rotation) & tenant isolation:
+    p_ch = create_platform_alert_channel(
+        m11_7_4_2_session_factory,
+        settings=prod_settings,
+        name=f"Platform Hook {uuid4().hex[:6]}",
+        channel_type="WEBHOOK",
+        min_severity="HIGH",
+        config_json={"url": "https://hooks.example.com/platform"},
+        secret_plaintext="whsec_platform_init_001",
+    )
+    assert get_platform_alert_channel(m11_7_4_2_session_factory, channel_id=p_ch.id).id == p_ch.id
+    listed_p = list_platform_alert_channels(m11_7_4_2_session_factory)
+    assert any(c.id == p_ch.id for c in listed_p)
+    assert all(c.scope == "PLATFORM" and c.tenant_id is None for c in listed_p)
+
+    p_updated = update_platform_alert_channel(
+        m11_7_4_2_session_factory,
+        settings=prod_settings,
+        channel_id=p_ch.id,
+        min_severity="CRITICAL",
+        secret_plaintext="whsec_platform_rot_002",
+        is_enabled=False,
+    )
+    assert p_updated.min_severity == "CRITICAL" and p_updated.is_enabled is False
+    assert decrypt_channel_secret(channel=p_updated, settings=prod_settings) == (
+        "whsec_platform_rot_002"
+    )
+    # Platform get/update MUST NOT return or modify a TENANT channel, and tenant MUST NOT see it.
+    with pytest.raises(AuthError):
+        get_platform_alert_channel(m11_7_4_2_session_factory, channel_id=ch.id)
+    with pytest.raises(AuthError):
+        get_tenant_alert_channel(m11_7_4_2_session_factory, tenant_ctx=ctx_a, channel_id=p_ch.id)
+    with pytest.raises(AuthError):
+        update_tenant_alert_channel(
+            m11_7_4_2_session_factory,
+            settings=prod_settings,
+            tenant_ctx=ctx_a,
+            channel_id=p_ch.id,
+            min_severity="LOW",
+        )
 
 
 def test_m11_7_4_2_atomic_enqueue_rollback_multi_channel_and_platform_isolation(
