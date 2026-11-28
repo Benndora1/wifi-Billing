@@ -346,7 +346,14 @@ def _validate_and_bound_max_items(max_items: int) -> int:
 
 
 def _resolve_verified_tenant_worker_context(tenant_id: str) -> VerifiedTenantContext | None:
-    """Parse tenant_id and verify ACTIVE tenant existence under tenant-scoped FORCE RLS."""
+    """Parse tenant_id and verify ACTIVE tenant existence under tenant-scoped FORCE RLS.
+
+    Security boundary: the Celery broker is an internal control plane only and is NOT treated
+    as tenant authorization. Database-enforced FORCE RLS (`app.current_tenant_id`) physically
+    isolates every transaction to `parsed_tid`, and each downstream service transaction
+    (`expire_tenant_suppressed_incidents`, `evaluate_tenant_sla_escalations`) independently
+    re-verifies `Tenant.status == 'ACTIVE'` inside its own transaction to eliminate TOCTOU.
+    """
     try:
         parsed_tid = UUID(str(tenant_id))
     except (ValueError, TypeError, AttributeError) as exc:

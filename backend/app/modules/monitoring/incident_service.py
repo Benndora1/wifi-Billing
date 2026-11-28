@@ -234,24 +234,16 @@ def _update_active_incident_in_tx(
         and active.suppressed_until is not None
         and active.suppressed_until <= db_now
     ):
-        ack_due, res_due = _compute_sla_deadlines(active.severity, db_now)
-        active.status = "OPEN"
-        active.suppressed_until = None
-        active.escalation_level = 0
-        active.ack_sla_due_at = ack_due
-        active.resolve_sla_due_at = res_due
-        _append_incident_event(
+        _unsuppress_incident_in_tx(
             session,
             incident=active,
-            event_type="REOPENED",
+            db_now=db_now,
             actor_type=actor_type,
             actor_user_id=actor_user_id,
-            status_before=prior_status,
-            status_after="OPEN",
             reason="Suppression window expired while signal remained active.",
-            details_json={"occurrence_count": active.occurrence_count},
-            request_id=request_id,
             settings=settings,
+            request_id=request_id,
+            extra_details_json={"occurrence_count": active.occurrence_count},
         )
         # Advance prior_status so any subsequent event in this sweep reflects OPEN accurately.
         prior_status = "OPEN"
@@ -1378,6 +1370,7 @@ def suppress_incident(
         prior = inc.status
         inc.status = "SUPPRESSED"
         inc.suppressed_until = suppressed_until
+        inc.updated_at = db_now
         _append_incident_event(
             session,
             incident=inc,
@@ -1404,8 +1397,9 @@ def _unsuppress_incident_in_tx(
     actor_type: str,
     actor_user_id: UUID | None,
     reason: str,
-    settings: Settings,
+    settings: Settings | None = None,
     request_id: str | None = None,
+    extra_details_json: dict[str, Any] | None = None,
 ) -> OperationalIncident:
     """Validated SUPPRESSED -> OPEN transition (manual unsuppression or automatic expiry)."""
     if (
@@ -1418,12 +1412,20 @@ def _unsuppress_incident_in_tx(
     ack_due, res_due = _compute_sla_deadlines(incident.severity, db_now)
     incident.status = "OPEN"
     incident.suppressed_until = None
+    incident.acknowledged_at = None
+    incident.acknowledged_by_user_id = None
     incident.escalation_level = 0
     incident.clear_observation_count = 0
     incident.last_clear_observed_at = None
     incident.ack_sla_due_at = ack_due
     incident.resolve_sla_due_at = res_due
     incident.updated_at = db_now
+    details: dict[str, Any] = {
+        "ack_sla_due_at": ack_due.isoformat(),
+        "resolve_sla_due_at": res_due.isoformat(),
+    }
+    if extra_details_json:
+        details.update(extra_details_json)
     _append_incident_event(
         session,
         incident=incident,
@@ -1433,10 +1435,7 @@ def _unsuppress_incident_in_tx(
         status_before="SUPPRESSED",
         status_after="OPEN",
         reason=reason,
-        details_json={
-            "ack_sla_due_at": ack_due.isoformat(),
-            "resolve_sla_due_at": res_due.isoformat(),
-        },
+        details_json=details,
         request_id=request_id,
         settings=settings,
     )
@@ -1861,8 +1860,21 @@ def evaluate_tenant_sla_escalations(
     max_items: int = 100,
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate due TENANT SLA escalations strictly inside `tenant_scoped_transaction`."""
+    """Evaluate due TENANT SLA escalations strictly inside `tenant_scoped_transaction`.
+
+    Verifies inside the same RLS-enforced transaction that the tenant exists and is ACTIVE.
+    """
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        tenant_status = session.scalar(
+            select(Tenant.status).where(Tenant.id == tenant_ctx.tenant_id)
+        )
+        if tenant_status != "ACTIVE":
+            return {
+                "tenant_id": tenant_ctx.tenant_id,
+                "evaluated": 0,
+                "escalated_level_1": 0,
+                "escalated_level_2": 0,
+            }
         counts = _evaluate_sla_escalations_in_tx(
             session,
             scope="TENANT",
@@ -1962,8 +1974,20 @@ def expire_tenant_suppressed_incidents(
     max_items: int = 100,
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Expire overdue TENANT suppressions strictly inside `tenant_scoped_transaction`."""
+    """Expire overdue TENANT suppressions strictly inside `tenant_scoped_transaction`.
+
+    Verifies inside the same RLS-enforced transaction that the tenant exists and is ACTIVE.
+    """
     with tenant_scoped_transaction(session_factory, tenant_ctx) as session:
+        tenant_status = session.scalar(
+            select(Tenant.status).where(Tenant.id == tenant_ctx.tenant_id)
+        )
+        if tenant_status != "ACTIVE":
+            return {
+                "tenant_id": tenant_ctx.tenant_id,
+                "evaluated": 0,
+                "expired_reopened": 0,
+            }
         counts = _expire_suppressed_incidents_in_tx(
             session,
             scope="TENANT",
