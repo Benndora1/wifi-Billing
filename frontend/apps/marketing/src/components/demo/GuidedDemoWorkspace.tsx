@@ -743,8 +743,9 @@ export function GuidedDemoWorkspace() {
                 increment active RADIUS sessions in Step 1 &amp; Step 5.
               </p>
               <p className="mt-3 text-xs text-slate-500">
-                Full interactive M-Pesa STK Push state-machine simulation (Happy Path, Failed,
-                Reconciliation, and Lost-Response Recovery) is scheduled for M12.11.5.
+                Interactive M-Pesa STK Push checkout simulation (including payment confirmation,
+                reconciliation, and lost-response recovery scenarios) is coming soon to this guided
+                sandbox.
               </p>
             </div>
           </section>

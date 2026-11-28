@@ -77,7 +77,7 @@ export default function DemoPage() {
               routers, reconciliation findings, and NOC incidents from one RBAC-secured workspace.
             </p>
             <div className="mt-6 flex-1">
-              <DashboardPreview />
+              <DashboardPreview compact />
             </div>
             <div className="mt-6 flex flex-wrap gap-3">
               {dashboardUrl ? (

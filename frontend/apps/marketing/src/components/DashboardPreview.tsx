@@ -1,6 +1,6 @@
 import { Activity, CreditCard, Radio, ShieldCheck, Users } from "lucide-react";
 
-export function DashboardPreview() {
+export function DashboardPreview({ compact = false }: { compact?: boolean } = {}) {
   return (
     <div
       aria-label="Illustrative WiFlow ISP Dashboard preview"
@@ -22,7 +22,11 @@ export function DashboardPreview() {
       </div>
 
       {/* Body */}
-      <div className="grid grid-cols-1 gap-4 p-5 sm:grid-cols-4">
+      <div
+        className={`grid grid-cols-1 gap-4 p-5 ${
+          compact ? "sm:grid-cols-2" : "sm:grid-cols-4"
+        }`}
+      >
         <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
           <div className="flex items-center justify-between text-xs text-slate-400">
             <span>Router Fleet</span>
