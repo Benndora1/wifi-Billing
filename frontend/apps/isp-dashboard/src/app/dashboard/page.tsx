@@ -17,7 +17,7 @@ import {
   Wifi,
 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   CardSkeleton,
@@ -32,10 +32,29 @@ import {
   type DataTableColumn,
 } from "@/components/ui";
 import { useAuth } from "@/context/auth-context";
+import { fetchAnalyticsOverview } from "@/lib/api/analytics";
 import {
   fetchExecutiveDashboardData,
   type ExecutiveDashboardSnapshot,
 } from "@/lib/api/dashboard";
+import type { AnalyticsOverviewResponse } from "@/types/analytics";
+
+import { AnalyticsKpiCards } from "./AnalyticsKpiCards";
+
+/** Wraps the analytics client so a thrown error becomes an ApiResult failure. */
+async function fetchAnalyticsSafely(): Promise<Awaited<ReturnType<typeof fetchAnalyticsOverview>>> {
+  try {
+    return await fetchAnalyticsOverview();
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error: "Unable to load analytics overview.",
+      errorCode: null,
+    };
+  }
+}
 
 function formatAvailability(online: number, total: number): string {
   if (total <= 0) return "—";
@@ -84,10 +103,84 @@ export default function DashboardOverviewPage() {
     };
   }, [canReadOps, activeTenantId]);
 
+  // Business intelligence analytics (GET /api/v1/analytics/overview, requires payments.read).
+  // Results and errors are tagged with the tenant that requested them and only shown for the
+  // currently active tenant, so a previous tenant's data can never be displayed.
+  const canReadAnalytics = hasPermission("payments.read");
+  const [analyticsState, setAnalyticsState] = useState<{
+    tenantId: string;
+    data: AnalyticsOverviewResponse;
+  } | null>(null);
+  const [analyticsErrorState, setAnalyticsErrorState] = useState<{
+    tenantId: string;
+    message: string;
+  } | null>(null);
+  const [analyticsRefreshingTenantId, setAnalyticsRefreshingTenantId] = useState<string | null>(
+    null,
+  );
+  const analyticsRequestId = useRef(0);
+
+  // Applies a response only if no newer request, tenant change, or unmount has superseded it.
+  const applyAnalyticsResult = useCallback(
+    (
+      requestId: number,
+      tenantId: string,
+      result: Awaited<ReturnType<typeof fetchAnalyticsOverview>>,
+    ) => {
+      if (requestId !== analyticsRequestId.current) return;
+      if (result.ok && result.data) {
+        setAnalyticsState({ tenantId, data: result.data });
+        setAnalyticsErrorState(null);
+      } else {
+        setAnalyticsState(null);
+        setAnalyticsErrorState({
+          tenantId,
+          message: result.error || "Unable to load analytics overview.",
+        });
+      }
+      setAnalyticsRefreshingTenantId(null);
+    },
+    [],
+  );
+
+  // Manual refresh / retry (event handler): clear the error so the loading state is shown.
+  const refreshAnalytics = useCallback(() => {
+    if (!canReadAnalytics || !activeTenantId) return;
+    const requestId = ++analyticsRequestId.current;
+    setAnalyticsErrorState(null);
+    setAnalyticsRefreshingTenantId(activeTenantId);
+    void fetchAnalyticsSafely().then((result) =>
+      applyAnalyticsResult(requestId, activeTenantId, result),
+    );
+  }, [canReadAnalytics, activeTenantId, applyAnalyticsResult]);
+
+  useEffect(() => {
+    if (!canReadAnalytics || !activeTenantId) return;
+    const requestId = ++analyticsRequestId.current;
+    async function fetchInitialAnalytics() {
+      const result = await fetchAnalyticsSafely();
+      applyAnalyticsResult(requestId, activeTenantId as string, result);
+    }
+    void fetchInitialAnalytics();
+    return () => {
+      // Invalidate any in-flight request on tenant change, permission change or unmount.
+      analyticsRequestId.current += 1;
+    };
+  }, [canReadAnalytics, activeTenantId, applyAnalyticsResult]);
+
   if (!auth) return null;
 
   const snapshot =
     snapshotState && snapshotState.tenantId === activeTenantId ? snapshotState.data : null;
+
+  const analytics =
+    analyticsState && analyticsState.tenantId === activeTenantId ? analyticsState.data : null;
+  const analyticsError =
+    analyticsErrorState && analyticsErrorState.tenantId === activeTenantId
+      ? analyticsErrorState.message
+      : null;
+  const analyticsLoading =
+    (!analytics && !analyticsError) || analyticsRefreshingTenantId === activeTenantId;
 
   const network = snapshot?.network.ok ? snapshot.network.data : null;
   const reconciliation = snapshot?.reconciliation.ok ? snapshot.reconciliation.data : null;
@@ -672,6 +765,52 @@ export default function DashboardOverviewPage() {
             </div>
           </section>
         </>
+      )}
+
+      {canReadAnalytics && activeTenantId && (
+        <section aria-label="Business intelligence overview" className="space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Business Intelligence Overview
+              </h2>
+              <p className="text-xs text-slate-500">
+                Live tenant-scoped customer, subscription, payment, and revenue analytics.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={analyticsLoading}
+              onClick={refreshAnalytics}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${analyticsLoading ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              Refresh analytics
+            </button>
+          </div>
+          {analytics ? (
+            <AnalyticsKpiCards data={analytics} />
+          ) : analyticsError ? (
+            <ErrorBanner
+              title="Analytics could not be loaded"
+              message={analyticsError}
+              onRetry={refreshAnalytics}
+            />
+          ) : (
+            <div
+              className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3"
+              aria-busy="true"
+              aria-label="Loading analytics"
+            >
+              {Array.from({ length: 3 }).map((_, idx) => (
+                <CardSkeleton key={idx} />
+              ))}
+            </div>
+          )}
+        </section>
       )}
     </div>
   );
