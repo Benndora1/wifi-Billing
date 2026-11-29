@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.v1.analytics import analytics_router
 from app.api.v1.auth import platform_router, rbac_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.catalog import (
@@ -83,6 +84,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(subscriptions_router, prefix=app_settings.api_v1_prefix)
     app.include_router(ops_router, prefix=app_settings.api_v1_prefix)
     app.include_router(incidents_router, prefix=app_settings.api_v1_prefix)
+    app.include_router(analytics_router, prefix=app_settings.api_v1_prefix)
 
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: app_settings

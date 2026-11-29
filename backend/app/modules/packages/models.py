@@ -143,7 +143,10 @@ class InternetPackage(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     package_type: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     price: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
     currency_code: Mapped[str] = mapped_column(String(3), nullable=False, default="KES")
+
     validity_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    validity_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     validity_start_policy: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
@@ -197,9 +200,11 @@ class PackageSnapshot(UUIDPrimaryKeyMixin, Base):
     package_code: Mapped[str] = mapped_column(String(64), nullable=False)
     package_type: Mapped[str] = mapped_column(String(20), nullable=False)
     price: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
-    currency_code: Mapped[str] = mapped_column(String(3), nullable=False)
     validity_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    validity_start_policy: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+
+
     data_allowance_mb: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     is_unlimited: Mapped[bool] = mapped_column(Boolean, nullable=False)
     fair_usage_policy: Mapped[str | None] = mapped_column(Text, nullable=True)
