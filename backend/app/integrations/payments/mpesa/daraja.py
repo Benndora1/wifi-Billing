@@ -6,11 +6,17 @@ from typing import Any
 import httpx
 
 from app.integrations.payments.base import (
+    CheckoutInitiationRequest,
+    CheckoutInitiationResult,
+    CheckoutMode,
     GatewayCredentialsConfig,
     ParsedPaymentCallback,
+    ProviderCode,
+    ProviderCredentialsConfig,
     ProviderInitiationResult,
     ProviderStatusResult,
     StkPushRequest,
+    validate_daraja_credentials_config,
 )
 
 DARAJA_BASE_URLS: dict[str, str] = {
@@ -36,10 +42,47 @@ def _msisdn_to_e164(msisdn: str | int | None) -> str | None:
 
 
 class DarajaMpesaAdapter:
-    """Safaricom Daraja M-Pesa adapter implementing `PaymentProviderAdapter`.
+    """Safaricom Daraja M-Pesa adapter implementing `PaymentProviderAdapter` and
+    `UnifiedPaymentProvider`.
 
     Never logs access tokens, consumer keys/secrets, or passkeys.
     """
+
+    provider_code: ProviderCode = "MPESA_DARAJA"
+    checkout_mode: CheckoutMode = "PUSH_PROMPT"
+
+    def validate_credentials(self, config: ProviderCredentialsConfig) -> None:
+        validate_daraja_credentials_config(config)
+
+    def initiate_checkout(
+        self,
+        config: ProviderCredentialsConfig,
+        request: CheckoutInitiationRequest,
+    ) -> CheckoutInitiationResult:
+        daraja_cfg = validate_daraja_credentials_config(config)
+        if not request.payer_phone_e164 or not request.payer_phone_e164.strip():
+            raise ValueError("MPESA_DARAJA checkout requires payer_phone_e164.")
+        stk_res = self.initiate_stk_push(
+            daraja_cfg,
+            StkPushRequest(
+                amount=request.amount,
+                currency_code=request.currency_code,
+                payer_phone_e164=request.payer_phone_e164,
+                account_reference=request.account_reference or request.internal_reference,
+                transaction_desc=request.description,
+            ),
+        )
+        return CheckoutInitiationResult(
+            accepted=stk_res.accepted,
+            checkout_mode="PUSH_PROMPT",
+            provider_checkout_id=stk_res.checkout_request_id,
+            provider_merchant_ref=stk_res.merchant_request_id,
+            redirect_url=None,
+            response_code=stk_res.response_code,
+            response_description=stk_res.response_description,
+            error_message=stk_res.error_message,
+            ambiguous=stk_res.ambiguous,
+        )
 
     def _base_url(self, environment: str) -> str:
         return DARAJA_BASE_URLS.get(environment, DARAJA_BASE_URLS["SANDBOX"])
@@ -191,9 +234,11 @@ class DarajaMpesaAdapter:
 
     def query_transaction_status(
         self,
-        config: GatewayCredentialsConfig,
+        config: ProviderCredentialsConfig,
         checkout_request_id: str,
     ) -> ProviderStatusResult:
+        daraja_cfg = validate_daraja_credentials_config(config)
+        config = daraja_cfg
         try:
             token = self._fetch_oauth_token(config)
             timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")

@@ -26,15 +26,32 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 
+def _default_shortcode_type(context: Any) -> str | None:
+    provider = context.get_current_parameters().get("provider_code", "MPESA_DARAJA")
+    return "PAYBILL" if provider == "MPESA_DARAJA" else None
+
+
 class PaymentGatewayAccount(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Tenant-owned payment provider configuration with AES-256-GCM encrypted credentials."""
 
     __tablename__ = "payment_gateway_accounts"
     __table_args__ = (
         UniqueConstraint("tenant_id", "id", name="uq_payment_gateway_accounts_tenant_id_id"),
-        CheckConstraint("provider_code IN ('MPESA_DARAJA')", name="pgw_provider_valid"),
+        CheckConstraint(
+            "provider_code IN ('MPESA_DARAJA', 'PESAPAL')",
+            name="pgw_provider_valid",
+        ),
         CheckConstraint("environment IN ('SANDBOX', 'PRODUCTION')", name="pgw_env_valid"),
-        CheckConstraint("shortcode_type IN ('PAYBILL', 'TILL')", name="pgw_shortcode_type_valid"),
+        CheckConstraint(
+            "shortcode_type IS NULL OR shortcode_type IN ('PAYBILL', 'TILL')",
+            name="pgw_shortcode_type_valid",
+        ),
+        CheckConstraint(
+            "provider_code != 'MPESA_DARAJA' OR "
+            "(shortcode IS NOT NULL AND length(trim(shortcode)) > 0 "
+            "AND shortcode_type IS NOT NULL)",
+            name="pgw_daraja_shortcode_required",
+        ),
     )
 
     tenant_id: Mapped[UUID] = mapped_column(
@@ -45,12 +62,16 @@ class PaymentGatewayAccount(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     provider_code: Mapped[str] = mapped_column(String(32), nullable=False, default="MPESA_DARAJA")
     environment: Mapped[str] = mapped_column(String(20), nullable=False, default="SANDBOX")
-    shortcode: Mapped[str] = mapped_column(String(32), nullable=False)
-    shortcode_type: Mapped[str] = mapped_column(String(16), nullable=False, default="PAYBILL")
+    shortcode: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    shortcode_type: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, default=_default_shortcode_type
+    )
     callback_base_url: Mapped[str] = mapped_column(String(500), nullable=False)
+    # Non-secret provider metadata (e.g. Pesapal registered ipn_id, ipn_url, branch).
+    provider_config_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     # SHA-256 hash of callback authentication secret (never stored plaintext).
     callback_secret_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    # AES-256-GCM encrypted JSON blob containing consumer_key, consumer_secret, passkey.
+    # AES-256-GCM encrypted JSON blob containing provider-specific secrets.
     credentials_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     credentials_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     key_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
@@ -91,6 +112,20 @@ class PaymentIntent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         CheckConstraint("expected_amount > 0", name="pi_expected_amount_positive"),
         CheckConstraint(
+            "provider_code IN ('MPESA_DARAJA', 'PESAPAL')",
+            name="pi_provider_valid",
+        ),
+        CheckConstraint(
+            "(provider_code = 'MPESA_DARAJA' "
+            "AND payer_phone_e164 IS NOT NULL AND length(trim(payer_phone_e164)) > 0) "
+            "OR "
+            "(provider_code = 'PESAPAL' AND ("
+            "(payer_phone_e164 IS NOT NULL AND length(trim(payer_phone_e164)) > 0) "
+            "OR (payer_email IS NOT NULL AND length(trim(payer_email)) > 0)"
+            "))",
+            name="pi_payer_contact_valid",
+        ),
+        CheckConstraint(
             "status IN ('CREATED', 'INITIATING', 'PENDING_CONFIRMATION', 'CONFIRMED', "
             "'FAILED', 'EXPIRED', 'RECONCILIATION_REQUIRED')",
             name="pi_status_valid",
@@ -111,7 +146,8 @@ class PaymentIntent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     internal_reference: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     expected_amount: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
     currency_code: Mapped[str] = mapped_column(String(3), nullable=False, default="KES")
-    payer_phone_e164: Mapped[str] = mapped_column(String(20), nullable=False)
+    payer_phone_e164: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    payer_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     provider_code: Mapped[str] = mapped_column(String(32), nullable=False, default="MPESA_DARAJA")
     provider_checkout_request_id: Mapped[str | None] = mapped_column(
         String(128), nullable=True, index=True

@@ -26,9 +26,10 @@ class GatewayAccountResponse(BaseModel):
     tenant_id: UUID
     provider_code: str
     environment: str
-    shortcode: str
-    shortcode_type: str
+    shortcode: str | None
+    shortcode_type: str | None
     callback_base_url: str
+    provider_config_json: dict[str, Any] | None = None
     key_version: int
     is_active: bool
     created_at: datetime
@@ -62,7 +63,8 @@ class PaymentIntentResponse(BaseModel):
     internal_reference: str
     expected_amount: Decimal
     currency_code: str
-    payer_phone_e164: str
+    payer_phone_e164: str | None
+    payer_email: str | None = None
     provider_code: str
     provider_checkout_request_id: str | None
     provider_merchant_request_id: str | None

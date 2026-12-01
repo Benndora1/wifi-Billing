@@ -91,6 +91,16 @@ def _decrypt_gateway_config(
     settings: Settings,
     callback_url_override: str | None = None,
 ) -> GatewayCredentialsConfig:
+    if account.provider_code != "MPESA_DARAJA":
+        raise AuthError(
+            f"Gateway account provider {account.provider_code!r} is not MPESA_DARAJA.",
+            status_code=400,
+        )
+    if not account.shortcode or not account.shortcode_type:
+        raise AuthError(
+            "Daraja gateway account is missing required shortcode configuration.",
+            status_code=500,
+        )
     aad = _build_gateway_aad(
         tenant_id=account.tenant_id,
         gateway_account_id=account.id,
