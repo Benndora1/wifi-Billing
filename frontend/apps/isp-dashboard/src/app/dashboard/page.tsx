@@ -72,34 +72,41 @@ export default function DashboardOverviewPage() {
   } | null>(null);
   const [loading, setLoading] = useState(Boolean(canReadOps && activeTenantId));
   const [refreshing, setRefreshing] = useState(false);
+  const snapshotRequestId = useRef(0);
 
   const loadSnapshot = useCallback(
     async (isManualRefresh = false) => {
+      if (!canReadOps || !activeTenantId) return;
+      const requestId = ++snapshotRequestId.current;
       if (isManualRefresh) {
         setRefreshing(true);
       } else {
         setLoading(true);
       }
       const data = await fetchExecutiveDashboardData();
+      // Ignore responses from superseded requests (tenant switch, newer refresh, or unmount).
+      if (requestId !== snapshotRequestId.current) return;
       setSnapshotState({ tenantId: activeTenantId, data });
       setLoading(false);
       setRefreshing(false);
     },
-    [activeTenantId],
+    [canReadOps, activeTenantId],
   );
 
   useEffect(() => {
     if (!canReadOps || !activeTenantId) return;
-    let active = true;
+    const requestId = ++snapshotRequestId.current;
     async function fetchInitial() {
       const data = await fetchExecutiveDashboardData();
-      if (!active) return;
+      if (requestId !== snapshotRequestId.current) return;
       setSnapshotState({ tenantId: activeTenantId, data });
       setLoading(false);
+      setRefreshing(false);
     }
     void fetchInitial();
     return () => {
-      active = false;
+      // Invalidate any in-flight initial or manual refresh on tenant change, permission change, or unmount.
+      snapshotRequestId.current += 1;
     };
   }, [canReadOps, activeTenantId]);
 
@@ -132,7 +139,8 @@ export default function DashboardOverviewPage() {
         setAnalyticsState({ tenantId, data: result.data });
         setAnalyticsErrorState(null);
       } else {
-        setAnalyticsState(null);
+        // Preserve any last-known-good analyticsState for this tenant so a failed refresh
+        // shows a non-destructive error banner rather than wiping valid displayed data.
         setAnalyticsErrorState({
           tenantId,
           message: result.error || "Unable to load analytics overview.",
@@ -743,7 +751,7 @@ export default function DashboardOverviewPage() {
             </section>
           )}
 
-          {/* Transparent Commercial Analytics Scope Note */}
+          {/* Commercial & Trend Analytics Readiness Link */}
           <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -751,9 +759,10 @@ export default function DashboardOverviewPage() {
                   Commercial & Trend Analytics Scope
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-600">
-                  Authoritative subscriber totals (active/suspended/expired), M-Pesa revenue
-                  summaries, and 30-day revenue/growth time-series require dedicated backend SQL
-                  aggregation APIs rather than client-side counting of unpaginated lists.
+                  Authoritative subscriber totals, per-currency M-Pesa revenue summaries, and
+                  30-day revenue and activity trends are served live via{" "}
+                  <span className="font-mono">GET /api/v1/analytics/overview</span> for roles with{" "}
+                  <span className="font-mono">payments.read</span>.
                 </p>
               </div>
               <Link
@@ -791,15 +800,20 @@ export default function DashboardOverviewPage() {
               Refresh analytics
             </button>
           </div>
-          {analytics ? (
-            <AnalyticsKpiCards data={analytics} />
-          ) : analyticsError ? (
+          {analyticsError && (
             <ErrorBanner
-              title="Analytics could not be loaded"
+              title={
+                analytics
+                  ? "Analytics refresh failed — showing last loaded data"
+                  : "Analytics could not be loaded"
+              }
               message={analyticsError}
               onRetry={refreshAnalytics}
             />
-          ) : (
+          )}
+          {analytics ? (
+            <AnalyticsKpiCards data={analytics} />
+          ) : !analyticsError ? (
             <div
               className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3"
               aria-busy="true"
@@ -809,7 +823,7 @@ export default function DashboardOverviewPage() {
                 <CardSkeleton key={idx} />
               ))}
             </div>
-          )}
+          ) : null}
         </section>
       )}
     </div>

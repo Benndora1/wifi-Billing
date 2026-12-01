@@ -372,4 +372,84 @@ describe("Analytics overview section on the executive dashboard (M12.12-C3)", ()
     expect(errorSpy).not.toHaveBeenCalled();
     errorSpy.mockRestore();
   });
+
+  it("preserves last-known-good analytics data when a manual refresh fails", async () => {
+    const user = userEvent.setup();
+    mockAuth(makeAuth({ permissions: ["tenants.read", "payments.read"] }));
+    mockFetchAnalytics
+      .mockResolvedValueOnce(ok(makeAnalytics("t-1")))
+      .mockResolvedValueOnce(fail("Temporary analytics timeout"))
+      .mockResolvedValueOnce(
+        ok(
+          makeAnalytics("t-1", {
+            customers: { total: 105, active: 85, suspended: 10, closed: 5, registered: 100, guest: 5 },
+          }),
+        ),
+      );
+
+    render(<DashboardOverviewPage />);
+    await waitFor(() => {
+      expect(screen.getByText("100 total")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /refresh analytics/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Analytics refresh failed — showing last loaded data"),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText("Temporary analytics timeout")).toBeInTheDocument();
+    // Previously loaded KPIs remain visible alongside the non-destructive error banner.
+    expect(screen.getByText("100 total")).toBeInTheDocument();
+    expect(screen.getByText("KES 145,000.00")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /retry/i }));
+    await waitFor(() => {
+      expect(screen.getByText("105 total")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Temporary analytics timeout")).not.toBeInTheDocument();
+  });
+
+  it("renders per-currency daily revenue trends and daily activity trends meaningfully", async () => {
+    mockAuth(makeAuth({ permissions: ["tenants.read", "payments.read"] }));
+    mockFetchAnalytics.mockResolvedValueOnce(
+      ok(
+        makeAnalytics("t-1", {
+          daily_revenue_trends: [
+            {
+              date: "2026-11-27",
+              currency_code: "KES",
+              confirmed_gross_revenue: "10000.00",
+              refunds_total: "500.00",
+              net_revenue: "9500.00",
+              confirmed_payment_count: 14,
+            },
+            {
+              date: "2026-11-28",
+              currency_code: "USD",
+              confirmed_gross_revenue: "300.00",
+              refunds_total: "0.00",
+              net_revenue: "300.00",
+              confirmed_payment_count: 3,
+            },
+          ],
+          daily_activity_trends: [
+            { date: "2026-11-27", new_customers: 4, subscription_activations: 6 },
+            { date: "2026-11-28", new_customers: 7, subscription_activations: 9 },
+          ],
+        }),
+      ),
+    );
+
+    render(<DashboardOverviewPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText("KES 9,500.00")).toBeInTheDocument();
+    });
+    expect(screen.getAllByText("$300.00").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/30-day totals: 11 new customers · 15 activations/i)).toBeInTheDocument();
+    expect(screen.getAllByText("2026-11-28").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("2026-11-27").length).toBeGreaterThanOrEqual(2);
+  });
 });

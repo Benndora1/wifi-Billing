@@ -550,6 +550,70 @@ describe("Executive Dashboard (M12.3)", () => {
     render(<ReportsPage />);
     expect(screen.getByText("Active Operational Incidents & NOC Alerts")).toBeInTheDocument();
     expect(screen.getByText(/GET \/api\/v1\/ops\/incidents/i)).toBeInTheDocument();
-    expect(screen.getAllByText("Needs Backend Aggregation").length).toBe(2);
+    expect(screen.getAllByText(/GET \/api\/v1\/analytics\/overview/i).length).toBe(2);
+    expect(screen.queryByText("Needs Backend Aggregation")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Live").length).toBe(7);
+  });
+
+  it("ignores a stale executive snapshot response after a tenant switch", async () => {
+    const auth1 = makeAuth({ active_tenant_id: "t-1" });
+    const auth2 = makeAuth({ active_tenant_id: "t-2" });
+    const makeCtx = (a: AuthState, id: string, name: string) => ({
+      auth: a,
+      workspace: makeWorkspace(id, name),
+      loading: false,
+      switchingTenant: false,
+      error: null,
+      hasPermission: (p: string) => a.permissions.includes(p),
+      hasAnyPermission: (ps: string[]) => ps.some((p) => a.permissions.includes(p)),
+      switchTenant: vi.fn(),
+      refreshAuth: vi.fn(),
+      refreshWorkspace: vi.fn(),
+      logout: vi.fn(),
+    });
+
+    let resolveReq1!: (val: ReturnType<typeof makeHealthySnapshot>) => void;
+    let resolveReq2!: (val: ReturnType<typeof makeHealthySnapshot>) => void;
+    let resolveReq3!: (val: ReturnType<typeof makeHealthySnapshot>) => void;
+    const req1 = new Promise<ReturnType<typeof makeHealthySnapshot>>((r) => {
+      resolveReq1 = r;
+    });
+    const req2 = new Promise<ReturnType<typeof makeHealthySnapshot>>((r) => {
+      resolveReq2 = r;
+    });
+    const req3 = new Promise<ReturnType<typeof makeHealthySnapshot>>((r) => {
+      resolveReq3 = r;
+    });
+
+    mockFetchDashboard
+      .mockReturnValueOnce(req1)
+      .mockReturnValueOnce(req2)
+      .mockReturnValueOnce(req3);
+
+    // Mount on t-1 (req1), switch to t-2 (req2), switch back to t-1 (req3).
+    // Even though req1 belongs to t-1, it is superseded and must be ignored.
+    mockUseAuth.mockReturnValue(makeCtx(auth1, "t-1", "Savannah Fiber"));
+    const { rerender } = render(<DashboardOverviewPage />);
+
+    mockUseAuth.mockReturnValue(makeCtx(auth2, "t-2", "Rift Broadband"));
+    rerender(<DashboardOverviewPage />);
+
+    mockUseAuth.mockReturnValue(makeCtx(auth1, "t-1", "Savannah Fiber"));
+    rerender(<DashboardOverviewPage />);
+
+    resolveReq3(makeHealthySnapshot(333));
+    await waitFor(() => {
+      expect(screen.getByText("333")).toBeInTheDocument();
+    });
+
+    // Late resolution of req1 (stale t-1) and req2 (stale t-2) must not overwrite 333.
+    resolveReq1(makeHealthySnapshot(111));
+    resolveReq2(makeHealthySnapshot(222));
+    await waitFor(() => {
+      expect(screen.getByText("333")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("111")).not.toBeInTheDocument();
+    expect(screen.queryByText("222")).not.toBeInTheDocument();
+    expect(mockFetchDashboard).toHaveBeenCalledTimes(3);
   });
 });

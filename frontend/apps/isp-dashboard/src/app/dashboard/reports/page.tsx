@@ -50,16 +50,16 @@ const CAPABILITY_ROWS: AnalyticsCapabilityRow[] = [
   {
     id: "subscribers",
     metric: "Total / Active / Suspended / Expired Subscribers",
-    source: "Proposed: GET /api/v1/analytics/overview",
-    status: "NEEDS_AGGREGATION",
-    notes: "Not derived from unpaginated /subscriptions list to prevent inaccurate totals.",
+    source: "GET /api/v1/analytics/overview",
+    status: "LIVE",
+    notes: "Live on Executive Overview via tenant-scoped SQL aggregation (requires payments.read).",
   },
   {
     id: "revenue",
     metric: "M-Pesa Revenue Summaries & 30-Day Trends",
-    source: "Proposed: GET /api/v1/analytics/overview",
-    status: "NEEDS_AGGREGATION",
-    notes: "Requires tenant-scoped SQL currency aggregation and daily time-series buckets.",
+    source: "GET /api/v1/analytics/overview",
+    status: "LIVE",
+    notes: "Live on Executive Overview via per-currency SQL aggregation and 30-day daily trends (requires payments.read).",
   },
   {
     id: "incidents",
@@ -118,7 +118,7 @@ export default function ReportsPage() {
         <PageHeader
           eyebrow="Analytics & Reporting"
           title="Reports & Backend Aggregation Readiness"
-          description="Authoritative inventory of live executive metrics versus commercial aggregations requiring dedicated SQL endpoints."
+          description="Authoritative inventory of live executive operational and business intelligence metrics backed by dedicated SQL aggregation endpoints."
           actions={
             <StatusBadge
               icon={<BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />}
