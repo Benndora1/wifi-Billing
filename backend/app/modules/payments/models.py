@@ -483,6 +483,66 @@ class OutboxEvent(UUIDPrimaryKeyMixin, Base):
     )
 
 
+class PaymentVerificationJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Durable tenant-scoped async provider verification job with bounded retries."""
+
+    __tablename__ = "payment_verification_jobs"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "payment_intent_id",
+            name="uq_payment_verification_jobs_tenant_intent",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "gateway_account_id"],
+            ["payment_gateway_accounts.tenant_id", "payment_gateway_accounts.id"],
+            ondelete="RESTRICT",
+            name="fk_payment_verification_jobs_tenant_gateway",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "payment_intent_id"],
+            ["payment_intents.tenant_id", "payment_intents.id"],
+            ondelete="CASCADE",
+            name="fk_payment_verification_jobs_tenant_intent",
+        ),
+        CheckConstraint(
+            "provider_code IN ('MPESA_DARAJA', 'PESAPAL')",
+            name="provider_valid",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'COMPLETED', 'FAILED', 'DEAD_LETTER')",
+            name="status_valid",
+        ),
+        CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        CheckConstraint(
+            "max_attempts >= 1 AND max_attempts <= 20",
+            name="max_attempts_bounded",
+        ),
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    gateway_account_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    payment_intent_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    provider_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider_checkout_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5, server_default="5"
+    )
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    last_provider_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class PortalCredentialClaim(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Durable tenant-scoped status & credential-claim record for captive-portal purchases.
 

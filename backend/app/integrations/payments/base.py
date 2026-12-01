@@ -145,7 +145,10 @@ class ProviderStatusResult:
     merchant_request_id: str | None = None
     provider_transaction_ref: str | None = None
     amount: Decimal | None = None
+    currency_code: str | None = None
     payer_phone_e164: str | None = None
+    payment_method: str | None = None
+    provider_status_label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

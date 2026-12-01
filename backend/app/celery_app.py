@@ -24,6 +24,7 @@ from celery import Celery, signals  # type: ignore[import-untyped]
 from app.core.config import Settings, get_settings
 from app.db.session import get_engine, get_session_factory
 from app.db.tenant_context import VerifiedPlatformWorkerContext
+from app.integrations.payments.pesapal.adapter import PesapalAdapter
 from app.integrations.radius.coa import RadclientCoaAdapter
 from app.modules.monitoring.alerting_service import deliver_platform_notifications
 from app.modules.monitoring.incident_service import (
@@ -31,6 +32,7 @@ from app.modules.monitoring.incident_service import (
     expire_platform_suppressed_incidents,
 )
 from app.modules.monitoring.worker_lifecycle import attach_celery_lifecycle_hooks
+from app.modules.payments.pesapal_service import process_due_pesapal_verification_jobs
 from app.modules.subscriptions.service import (
     discover_tenants_with_due_subscriptions,
     discover_tenants_with_pending_outbox,
@@ -284,3 +286,16 @@ def sweep_platform_sla_and_suppressions_task(max_items: int = 100) -> dict[str, 
         "suppressions": suppression_result,
         "sla_escalations": sla_result,
     }
+
+
+@celery_app.task(name="wiflow.sweep_pesapal_verification_jobs")  # type: ignore[misc]
+def sweep_pesapal_verification_jobs_task(limit: int = 50) -> dict[str, int]:
+    """Process due Pesapal verification jobs under strict per-tenant RLS (M13.2)."""
+    settings = get_settings()
+    session_factory = get_session_factory()
+    return process_due_pesapal_verification_jobs(
+        session_factory,
+        settings=settings,
+        adapter=PesapalAdapter(),
+        limit=limit,
+    )

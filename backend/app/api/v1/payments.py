@@ -8,11 +8,19 @@ from app.core.config import Settings, get_settings
 from app.db.tenant_context import VerifiedTenantContext
 from app.integrations.payments.base import PaymentProviderAdapter
 from app.integrations.payments.mpesa.daraja import DarajaMpesaAdapter
+from app.integrations.payments.pesapal.adapter import PesapalAdapter
 from app.modules.identity.dependencies import (
     get_db_session_factory,
     require_tenant_permission,
 )
 from app.modules.identity.service import AuthError
+from app.modules.payments.pesapal_service import (
+    get_pesapal_intent_return_status,
+    ingest_pesapal_ipn,
+    initiate_pesapal_checkout,
+    register_pesapal_gateway_account,
+    sync_pesapal_gateway_ipn,
+)
 from app.modules.payments.schemas import (
     CallbackAckResponse,
     GatewayAccountCreatedResponse,
@@ -26,6 +34,11 @@ from app.modules.payments.schemas import (
     PaymentRefundCreateRequest,
     PaymentRefundResponse,
     PaymentResponse,
+    PesapalCheckoutRequest,
+    PesapalCheckoutResponse,
+    PesapalGatewayCreateRequest,
+    PesapalIntentReturnStatusResponse,
+    PesapalIpnAckResponse,
     StkPushInitiateRequest,
 )
 from app.modules.payments.service import (
@@ -47,6 +60,13 @@ payments_router = APIRouter(prefix="/payments", tags=["payments"])
 
 def get_payment_adapter() -> PaymentProviderAdapter:
     return DarajaMpesaAdapter()
+
+
+_DEFAULT_PESAPAL_ADAPTER = PesapalAdapter()
+
+
+def get_pesapal_adapter() -> PesapalAdapter:
+    return _DEFAULT_PESAPAL_ADAPTER
 
 
 def _raise_http(exc: AuthError) -> None:
@@ -320,3 +340,216 @@ def list_outbox_endpoint(
 ) -> list[OutboxEventResponse]:
     rows = list_outbox_events(session_factory, tenant_ctx=tenant_ctx)
     return [OutboxEventResponse.model_validate(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Pesapal API 3.0 endpoints (M13.2)
+# ---------------------------------------------------------------------------
+
+
+@payments_router.post(
+    "/pesapal/gateways",
+    response_model=GatewayAccountCreatedResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_pesapal_gateway_endpoint(
+    payload: PesapalGatewayCreateRequest,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.manage"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PesapalAdapter, Depends(get_pesapal_adapter)],
+) -> GatewayAccountCreatedResponse:
+    try:
+        account, ipn_url = register_pesapal_gateway_account(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            settings=settings,
+            adapter=adapter,
+            environment=payload.environment,
+            consumer_key=payload.consumer_key,
+            consumer_secret=payload.consumer_secret,
+            callback_base_url=payload.callback_base_url,
+            ipn_notification_type=payload.ipn_notification_type,
+            branch=payload.branch,
+            register_ipn_immediately=payload.register_ipn_immediately,
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return GatewayAccountCreatedResponse(
+        **GatewayAccountResponse.model_validate(account).model_dump(),
+        callback_url=ipn_url,
+    )
+
+
+@payments_router.post(
+    "/pesapal/gateways/{gateway_account_id}/register-ipn",
+    response_model=GatewayAccountResponse,
+)
+def register_pesapal_gateway_ipn_endpoint(
+    gateway_account_id: UUID,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.manage"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PesapalAdapter, Depends(get_pesapal_adapter)],
+) -> GatewayAccountResponse:
+    try:
+        account = sync_pesapal_gateway_ipn(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            settings=settings,
+            adapter=adapter,
+            gateway_account_id=gateway_account_id,
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return GatewayAccountResponse.model_validate(account)
+
+
+@payments_router.post(
+    "/pesapal/checkout",
+    response_model=PesapalCheckoutResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def initiate_pesapal_checkout_endpoint(
+    payload: PesapalCheckoutRequest,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.manage"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PesapalAdapter, Depends(get_pesapal_adapter)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> PesapalCheckoutResponse:
+    if not idempotency_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Idempotency-Key header is required.",
+        )
+    try:
+        res = initiate_pesapal_checkout(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            settings=settings,
+            adapter=adapter,
+            gateway_account_id=payload.gateway_account_id,
+            idempotency_key=idempotency_key,
+            expected_amount=payload.expected_amount,
+            currency_code=payload.currency_code,
+            description=payload.description,
+            callback_url=payload.callback_url,
+            cancellation_url=payload.cancellation_url,
+            payer_phone_e164=payload.payer_phone_e164,
+            payer_email=payload.payer_email,
+            customer_id=payload.customer_id,
+            package_snapshot_id=payload.package_snapshot_id,
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return PesapalCheckoutResponse(
+        intent=PaymentIntentResponse.model_validate(res.intent),
+        redirect_url=res.redirect_url,
+        accepted=res.accepted,
+        ambiguous=res.ambiguous,
+        error_message=res.error_message,
+    )
+
+
+@payments_router.get(
+    "/callbacks/pesapal/{gateway_account_id}/{callback_secret}",
+    response_model=PesapalIpnAckResponse,
+)
+def pesapal_ipn_get_endpoint(
+    gateway_account_id: UUID,
+    callback_secret: str,
+    request: Request,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    OrderTrackingId: str | None = None,
+    OrderMerchantReference: str | None = None,
+    OrderNotificationType: str | None = None,
+) -> PesapalIpnAckResponse:
+    """Public Pesapal IPN GET endpoint: persists & queues async verification only."""
+    try:
+        res = ingest_pesapal_ipn(
+            session_factory,
+            gateway_account_id=gateway_account_id,
+            callback_secret=callback_secret,
+            order_tracking_id=OrderTrackingId,
+            order_merchant_reference=OrderMerchantReference,
+            order_notification_type=OrderNotificationType,
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return PesapalIpnAckResponse(
+        orderNotificationType=res.order_notification_type,
+        orderTrackingId=res.order_tracking_id,
+        orderMerchantReference=res.order_merchant_reference,
+        status=200 if res.accepted else 500,
+        accepted=res.accepted,
+        already_processed=res.already_processed,
+        reason=res.reason,
+    )
+
+
+@payments_router.post(
+    "/callbacks/pesapal/{gateway_account_id}/{callback_secret}",
+    response_model=PesapalIpnAckResponse,
+)
+def pesapal_ipn_post_endpoint(
+    gateway_account_id: UUID,
+    callback_secret: str,
+    raw_payload: dict[str, Any],
+    request: Request,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> PesapalIpnAckResponse:
+    """Public Pesapal IPN POST endpoint: persists & queues async verification only."""
+    try:
+        res = ingest_pesapal_ipn(
+            session_factory,
+            gateway_account_id=gateway_account_id,
+            callback_secret=callback_secret,
+            order_tracking_id=str(raw_payload.get("OrderTrackingId") or ""),
+            order_merchant_reference=str(raw_payload.get("OrderMerchantReference") or ""),
+            order_notification_type=str(raw_payload.get("OrderNotificationType") or "IPNCHANGE"),
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return PesapalIpnAckResponse(
+        orderNotificationType=res.order_notification_type,
+        orderTrackingId=res.order_tracking_id,
+        orderMerchantReference=res.order_merchant_reference,
+        status=200 if res.accepted else 500,
+        accepted=res.accepted,
+        already_processed=res.already_processed,
+        reason=res.reason,
+    )
+
+
+@payments_router.get(
+    "/pesapal/intents/{intent_id}/status",
+    response_model=PesapalIntentReturnStatusResponse,
+)
+def pesapal_intent_return_status_endpoint(
+    intent_id: UUID,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.read"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    cancelled: bool = False,
+) -> PesapalIntentReturnStatusResponse:
+    """Informational browser return/cancellation status endpoint (server-authoritative)."""
+    try:
+        data = get_pesapal_intent_return_status(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            payment_intent_id=intent_id,
+            cancelled_by_browser=cancelled,
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return PesapalIntentReturnStatusResponse(**data)

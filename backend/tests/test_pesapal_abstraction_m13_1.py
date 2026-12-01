@@ -139,7 +139,7 @@ def test_provider_credential_isolation_and_validation() -> None:
         )
 
 
-def test_pesapal_adapter_validation_and_deferred_http_boundary() -> None:
+def test_pesapal_adapter_validation_and_ipn_requirement() -> None:
     pesapal = PesapalAdapter()
     cfg = PesapalCredentialsConfig(
         environment="SANDBOX",
@@ -147,7 +147,7 @@ def test_pesapal_adapter_validation_and_deferred_http_boundary() -> None:
         consumer_secret="p-cs",
     )
 
-    # Missing both phone and email must fail validation before hitting deferred HTTP boundary.
+    # Missing both phone and email must fail validation before any HTTP call.
     with pytest.raises(ValueError, match="payer_phone_e164 or payer_email"):
         pesapal.initiate_checkout(
             cfg,
@@ -156,11 +156,12 @@ def test_pesapal_adapter_validation_and_deferred_http_boundary() -> None:
                 currency_code="KES",
                 internal_reference="WF-TEST-1",
                 description="Daily WiFi",
+                callback_url="https://portal.example.com/return",
             ),
         )
 
-    # Valid email-only Pesapal request reaches the M13.2 deferred boundary (zero live HTTP calls).
-    with pytest.raises(NotImplementedError, match="M13.2"):
+    # Valid email-only Pesapal request without a registered ipn_id must fail closed before HTTP.
+    with pytest.raises(ValueError, match="ipn_id"):
         pesapal.initiate_checkout(
             cfg,
             CheckoutInitiationRequest(
@@ -169,11 +170,12 @@ def test_pesapal_adapter_validation_and_deferred_http_boundary() -> None:
                 internal_reference="WF-TEST-2",
                 description="Daily WiFi",
                 payer_email="subscriber@example.com",
+                callback_url="https://portal.example.com/return",
             ),
         )
 
-    with pytest.raises(NotImplementedError, match="M13.2"):
-        pesapal.query_transaction_status(cfg, "7e6b62d9-883e-440f-a63e-e1105bbfadc3")
+    with pytest.raises(ValueError, match="order_tracking_id"):
+        pesapal.query_transaction_status(cfg, "   ")
 
 
 def test_pesapal_status_code_mapping() -> None:

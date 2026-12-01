@@ -197,3 +197,57 @@ class OutboxEventResponse(BaseModel):
     next_attempt_at: datetime | None
     published_at: datetime | None
     created_at: datetime
+
+
+class PesapalGatewayCreateRequest(BaseModel):
+    environment: Literal["SANDBOX", "PRODUCTION"] = "SANDBOX"
+    consumer_key: str = Field(min_length=4, max_length=256)
+    consumer_secret: str = Field(min_length=4, max_length=256)
+    callback_base_url: str = Field(min_length=8, max_length=500)
+    ipn_notification_type: Literal["GET", "POST"] = "GET"
+    branch: str | None = Field(default=None, max_length=120)
+    register_ipn_immediately: bool = True
+
+
+class PesapalCheckoutRequest(BaseModel):
+    gateway_account_id: UUID
+    customer_id: UUID | None = None
+    package_snapshot_id: UUID | None = None
+    expected_amount: Decimal = Field(gt=Decimal("0"))
+    currency_code: str = Field(default="KES", min_length=3, max_length=3)
+    payer_phone_e164: str | None = Field(default=None, min_length=9, max_length=20)
+    payer_email: str | None = Field(default=None, min_length=5, max_length=320)
+    description: str = Field(default="WiFiFlow Package", min_length=1, max_length=100)
+    callback_url: str = Field(min_length=8, max_length=500)
+    cancellation_url: str | None = Field(default=None, max_length=500)
+
+
+class PesapalCheckoutResponse(BaseModel):
+    intent: PaymentIntentResponse
+    redirect_url: str | None = None
+    accepted: bool
+    ambiguous: bool = False
+    error_message: str | None = None
+
+
+class PesapalIpnAckResponse(BaseModel):
+    orderNotificationType: str
+    orderTrackingId: str
+    orderMerchantReference: str
+    status: int
+    accepted: bool
+    already_processed: bool = False
+    reason: str | None = None
+
+
+class PesapalIntentReturnStatusResponse(BaseModel):
+    payment_intent_id: str
+    internal_reference: str
+    provider_code: str
+    order_tracking_id: str | None
+    status: str
+    expected_amount: str
+    currency_code: str
+    browser_cancelled_hint: bool
+    authoritative: bool
+    message: str
