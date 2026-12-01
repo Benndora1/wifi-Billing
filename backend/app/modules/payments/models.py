@@ -385,10 +385,23 @@ class PaymentReconciliation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         CheckConstraint(
             "reconciliation_type IN ('STATUS_QUERY', 'MANUAL_MATCH', 'OVERPAYMENT_EXCESS', "
-            "'UNDERPAYMENT_SHORTFALL', 'LATE_CALLBACK')",
+            "'UNDERPAYMENT_SHORTFALL', 'LATE_CALLBACK', 'PROVIDER_REVERSAL', "
+            "'VERIFICATION_FAILURE')",
             name="recon_type_valid",
         ),
-        CheckConstraint("status IN ('OPEN', 'RESOLVED', 'DISPUTED')", name="recon_status_valid"),
+        CheckConstraint(
+            "status IN ('OPEN', 'INVESTIGATING', 'RESOLVED', 'DISMISSED', 'DISPUTED')",
+            name="recon_status_valid",
+        ),
+        Index(
+            "uq_payment_reconciliations_open_dedup",
+            "tenant_id",
+            "dedup_key",
+            unique=True,
+            postgresql_where=text(
+                "status IN ('OPEN', 'INVESTIGATING') AND dedup_key IS NOT NULL"
+            ),
+        ),
     )
 
     tenant_id: Mapped[UUID] = mapped_column(
@@ -404,6 +417,8 @@ class PaymentReconciliation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     discrepancy_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
     currency_code: Mapped[str] = mapped_column(String(3), nullable=False, default="KES")
     reason: Mapped[str] = mapped_column(Text, nullable=False)
+    dedup_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    resolution_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     resolved_by_user_id: Mapped[UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -416,6 +431,16 @@ class PaymentRefund(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "payment_refunds"
     __table_args__ = (
         UniqueConstraint("tenant_id", "id", name="uq_payment_refunds_tenant_id_id"),
+        Index(
+            "uq_payment_refunds_provider_reversal_idempotency",
+            "tenant_id",
+            "payment_id",
+            "provider_reference",
+            unique=True,
+            postgresql_where=text(
+                "refund_type = 'PROVIDER_REVERSAL' AND provider_reference IS NOT NULL"
+            ),
+        ),
         ForeignKeyConstraint(
             ["tenant_id", "payment_id"],
             ["payments.tenant_id", "payments.id"],
@@ -510,13 +535,19 @@ class PaymentVerificationJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="provider_valid",
         ),
         CheckConstraint(
-            "status IN ('PENDING', 'COMPLETED', 'FAILED', 'DEAD_LETTER')",
+            "status IN ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'DEAD_LETTER')",
             name="status_valid",
         ),
         CheckConstraint("attempts >= 0", name="attempts_non_negative"),
         CheckConstraint(
             "max_attempts >= 1 AND max_attempts <= 20",
             name="max_attempts_bounded",
+        ),
+        Index(
+            "ix_payment_verification_jobs_running_lease",
+            "status",
+            "lease_expires_at",
+            postgresql_where=text("status = 'RUNNING'"),
         ),
     )
 
@@ -537,6 +568,11 @@ class PaymentVerificationJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     next_attempt_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    claimed_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     last_provider_status: Mapped[str | None] = mapped_column(String(32), nullable=True)

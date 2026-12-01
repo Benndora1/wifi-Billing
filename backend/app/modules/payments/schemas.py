@@ -145,9 +145,16 @@ class PaymentReconciliationResponse(BaseModel):
     discrepancy_amount: Decimal | None
     currency_code: str
     reason: str
+    dedup_key: str | None = None
+    resolution_notes: str | None = None
     resolved_by_user_id: UUID | None
     resolved_at: datetime | None
     created_at: datetime
+
+
+class ReconciliationUpdateRequest(BaseModel):
+    status: Literal["INVESTIGATING", "RESOLVED", "DISMISSED", "DISPUTED"]
+    resolution_notes: str | None = Field(default=None, max_length=2000)
 
 
 class ManualReconciliationRequest(BaseModel):
@@ -251,3 +258,85 @@ class PesapalIntentReturnStatusResponse(BaseModel):
     browser_cancelled_hint: bool
     authoritative: bool
     message: str
+
+
+class PesapalGatewayReadinessResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    gateway_account_id: UUID
+    environment: str
+    status: Literal[
+        "CONFIGURATION_INCOMPLETE",
+        "CREDENTIALS_INVALID",
+        "IPN_REGISTRATION_MISSING",
+        "IPN_REGISTRATION_FAILED",
+        "SANDBOX_READY",
+        "PRODUCTION_PENDING_APPROVAL",
+        "PRODUCTION_READY",
+    ]
+    checkout_allowed: bool
+    is_active: bool
+    has_ipn_id: bool
+    ipn_id: str | None
+    ipn_notification_type: str | None
+    ipn_last_error: str | None
+    production_approval_granted: bool
+    key_version: int
+    reason: str
+
+
+class PesapalCredentialRotateRequest(BaseModel):
+    consumer_key: str = Field(min_length=4, max_length=256)
+    consumer_secret: str = Field(min_length=4, max_length=256)
+    validate_with_provider: bool = False
+
+
+class PesapalVerificationJobResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    gateway_account_id: UUID
+    payment_intent_id: UUID
+    provider_code: str
+    provider_checkout_id: str
+    status: str
+    attempts: int
+    max_attempts: int
+    next_attempt_at: datetime
+    claimed_at: datetime | None = None
+    claimed_by: str | None = None
+    lease_expires_at: datetime | None = None
+    last_error: str | None = None
+    last_provider_status: str | None = None
+    completed_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PesapalVerificationJobCountsResponse(BaseModel):
+    PENDING: int
+    RUNNING: int
+    COMPLETED: int
+    FAILED: int
+    DEAD_LETTER: int
+    stale_running: int
+    last_completed_at: datetime | None = None
+
+
+class PesapalReconciliationCountsResponse(BaseModel):
+    OPEN: int
+    INVESTIGATING: int
+    RESOLVED: int
+    DISMISSED: int
+    DISPUTED: int
+
+
+class PesapalOperationsSummaryResponse(BaseModel):
+    gateways: list[PesapalGatewayReadinessResponse]
+    verification_jobs: PesapalVerificationJobCountsResponse
+    reconciliations: PesapalReconciliationCountsResponse
+    provider_reversals_count: int
+    last_reversal_at: datetime | None = None
+    production_approval_granted: bool
+    verification_schedule_enabled: bool

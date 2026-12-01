@@ -946,5 +946,9 @@ def test_pesapal_verification_statuses_mismatches_and_bounded_retries(
         # Underpayment must NEVER emit a payment.confirmed subscription-activation outbox event.
         assert all(e.event_type != "payment.confirmed" for e in outbox_events)
         recons = session.scalars(select(PaymentReconciliation)).all()
-        assert any(r.reason.startswith("PESAPAL_PROVIDER_REVERSAL_DEFERRED_M13_3") for r in recons)
+        assert any(
+            r.reason.startswith("PESAPAL_PROVIDER_REVERSAL")
+            and r.reconciliation_type == "PROVIDER_REVERSAL"
+            for r in recons
+        )
         assert any(r.reason.startswith("PESAPAL_CURRENCY_MISMATCH") for r in recons)

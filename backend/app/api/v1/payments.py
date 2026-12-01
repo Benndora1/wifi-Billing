@@ -1,7 +1,7 @@
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
@@ -15,11 +15,18 @@ from app.modules.identity.dependencies import (
 )
 from app.modules.identity.service import AuthError
 from app.modules.payments.pesapal_service import (
+    evaluate_pesapal_gateway_readiness,
     get_pesapal_intent_return_status,
+    get_pesapal_operations_summary,
     ingest_pesapal_ipn,
     initiate_pesapal_checkout,
+    list_pesapal_provider_reversals,
+    list_pesapal_verification_jobs,
+    list_reconciliations_filtered,
     register_pesapal_gateway_account,
+    rotate_pesapal_gateway_credentials,
     sync_pesapal_gateway_ipn,
+    update_reconciliation_finding,
 )
 from app.modules.payments.schemas import (
     CallbackAckResponse,
@@ -36,9 +43,14 @@ from app.modules.payments.schemas import (
     PaymentResponse,
     PesapalCheckoutRequest,
     PesapalCheckoutResponse,
+    PesapalCredentialRotateRequest,
     PesapalGatewayCreateRequest,
+    PesapalGatewayReadinessResponse,
     PesapalIntentReturnStatusResponse,
     PesapalIpnAckResponse,
+    PesapalOperationsSummaryResponse,
+    PesapalVerificationJobResponse,
+    ReconciliationUpdateRequest,
     StkPushInitiateRequest,
 )
 from app.modules.payments.service import (
@@ -238,9 +250,50 @@ def list_reconciliations_endpoint(
         VerifiedTenantContext, Depends(require_tenant_permission("payments.read"))
     ],
     session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    reconciliation_type: Annotated[str | None, Query()] = None,
+    limit: Annotated[int | None, Query(ge=1, le=200)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[PaymentReconciliationResponse]:
-    rows = list_reconciliations(session_factory, tenant_ctx=tenant_ctx)
+    if status_filter is None and reconciliation_type is None and limit is None and offset == 0:
+        rows = list_reconciliations(session_factory, tenant_ctx=tenant_ctx)
+    else:
+        rows = list_reconciliations_filtered(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            status_filter=status_filter,
+            reconciliation_type=reconciliation_type,
+            limit=limit or 50,
+            offset=offset,
+        )
     return [PaymentReconciliationResponse.model_validate(r) for r in rows]
+
+
+@payments_router.patch(
+    "/reconciliations/{reconciliation_id}",
+    response_model=PaymentReconciliationResponse,
+)
+def update_reconciliation_endpoint(
+    reconciliation_id: UUID,
+    payload: ReconciliationUpdateRequest,
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.reconcile"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+) -> PaymentReconciliationResponse:
+    try:
+        recon = update_reconciliation_finding(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            reconciliation_id=reconciliation_id,
+            new_status=payload.status,
+            resolution_notes=payload.resolution_notes,
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return PaymentReconciliationResponse.model_validate(recon)
 
 
 @payments_router.post(
@@ -553,3 +606,141 @@ def pesapal_intent_return_status_endpoint(
     except AuthError as exc:
         _raise_http(exc)
     return PesapalIntentReturnStatusResponse(**data)
+
+
+# ---------------------------------------------------------------------------
+# Pesapal operational visibility, readiness & credential rotation (M13.3)
+# ---------------------------------------------------------------------------
+
+
+@payments_router.get(
+    "/pesapal/operations/summary",
+    response_model=PesapalOperationsSummaryResponse,
+)
+def pesapal_operations_summary_endpoint(
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.read"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> PesapalOperationsSummaryResponse:
+    summary = get_pesapal_operations_summary(
+        session_factory,
+        tenant_ctx=tenant_ctx,
+        settings=settings,
+    )
+    return PesapalOperationsSummaryResponse(
+        gateways=[
+            PesapalGatewayReadinessResponse.model_validate(g) for g in summary["gateways"]
+        ],
+        verification_jobs=summary["verification_jobs"],
+        reconciliations=summary["reconciliations"],
+        provider_reversals_count=summary["provider_reversals_count"],
+        last_reversal_at=summary["last_reversal_at"],
+        production_approval_granted=summary["production_approval_granted"],
+        verification_schedule_enabled=summary["verification_schedule_enabled"],
+    )
+
+
+@payments_router.get(
+    "/pesapal/gateways/{gateway_account_id}/readiness",
+    response_model=PesapalGatewayReadinessResponse,
+)
+def pesapal_gateway_readiness_endpoint(
+    gateway_account_id: UUID,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.read"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PesapalAdapter, Depends(get_pesapal_adapter)],
+    probe_credentials: bool = False,
+) -> PesapalGatewayReadinessResponse:
+    try:
+        readiness = evaluate_pesapal_gateway_readiness(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            settings=settings,
+            gateway_account_id=gateway_account_id,
+            adapter=adapter,
+            probe_credentials=probe_credentials,
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return PesapalGatewayReadinessResponse.model_validate(readiness)
+
+
+@payments_router.post(
+    "/pesapal/gateways/{gateway_account_id}/rotate-credentials",
+    response_model=GatewayAccountResponse,
+)
+def rotate_pesapal_gateway_credentials_endpoint(
+    gateway_account_id: UUID,
+    payload: PesapalCredentialRotateRequest,
+    request: Request,
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.manage"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PesapalAdapter, Depends(get_pesapal_adapter)],
+) -> GatewayAccountResponse:
+    try:
+        account = rotate_pesapal_gateway_credentials(
+            session_factory,
+            tenant_ctx=tenant_ctx,
+            settings=settings,
+            adapter=adapter,
+            gateway_account_id=gateway_account_id,
+            consumer_key=payload.consumer_key,
+            consumer_secret=payload.consumer_secret,
+            validate_with_provider=payload.validate_with_provider,
+            request_id=request.headers.get("X-Request-ID"),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+    return GatewayAccountResponse.model_validate(account)
+
+
+@payments_router.get(
+    "/pesapal/verification-jobs",
+    response_model=list[PesapalVerificationJobResponse],
+)
+def list_pesapal_verification_jobs_endpoint(
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.read"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[PesapalVerificationJobResponse]:
+    rows = list_pesapal_verification_jobs(
+        session_factory,
+        tenant_ctx=tenant_ctx,
+        status_filter=status_filter,
+        limit=limit,
+        offset=offset,
+    )
+    return [PesapalVerificationJobResponse.model_validate(r) for r in rows]
+
+
+@payments_router.get(
+    "/pesapal/reversals",
+    response_model=list[PaymentRefundResponse],
+)
+def list_pesapal_reversals_endpoint(
+    tenant_ctx: Annotated[
+        VerifiedTenantContext, Depends(require_tenant_permission("payments.read"))
+    ],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[PaymentRefundResponse]:
+    rows = list_pesapal_provider_reversals(
+        session_factory,
+        tenant_ctx=tenant_ctx,
+        limit=limit,
+        offset=offset,
+    )
+    return [PaymentRefundResponse.model_validate(r) for r in rows]

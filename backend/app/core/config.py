@@ -120,6 +120,11 @@ class Settings(BaseSettings):
     celery_beat_enabled: bool = False
     celery_schedule_m10_outbox_enabled: bool = False
     celery_schedule_m10_subscriptions_enabled: bool = False
+    # Milestone 13.3: Opt-in Pesapal verification-job sweeper (disabled by default).
+    celery_schedule_m13_pesapal_verification_enabled: bool = False
+    celery_schedule_m13_pesapal_verification_interval_seconds: int = 30
+    # Mandatory production-readiness gate: written Pesapal SaaS direct-merchant approval.
+    pesapal_production_saas_approval_granted: bool = False
 
     @field_validator("recovery_max_replay_generations")
     @classmethod

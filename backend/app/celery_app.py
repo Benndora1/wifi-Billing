@@ -105,6 +105,15 @@ def create_celery_app(settings: Settings | None = None) -> Celery:
                 "task": "wiflow.sweep_due_subscriptions",
                 "schedule": 60.0,
             }
+        if app_settings.celery_schedule_m13_pesapal_verification_enabled:
+            interval = max(
+                5.0,
+                float(app_settings.celery_schedule_m13_pesapal_verification_interval_seconds),
+            )
+            beat_schedule["sweep-pesapal-verification-jobs"] = {
+                "task": "wiflow.sweep_pesapal_verification_jobs",
+                "schedule": interval,
+            }
 
     app.conf.update(
         task_serializer="json",
