@@ -24,7 +24,8 @@
 | M14.5 (`feat/milestone-14-5-customers-packages-subscriptions`) | `fd5219d0d252c827221477c6b2db13468e37e246` | Formally Accepted |
 | M14.6 (`feat/milestone-14-6-platform-ops-settings-ui`) | `baca7067571c0f29cd1ac77193cc97a5cca831c6` | Formally Accepted |
 | M14.7 (`feat/milestone-14-7-portal-accessibility-e2e`) | `af8192b8820f42458598ce1f0eaa109d4cd499d9` | Formally Accepted |
-| M14.8 (`feat/milestone-14-8-marketing-interactive-demo`) | *(Active branch)* | Complete — Marketing Website, Trust Pages & Interactive Demo |
+| M14.8 (`feat/milestone-14-8-marketing-interactive-demo`) | `3a4e4329f2632ba5c9c5f4826eda2cb83a308580` | Formally Accepted |
+| M14.9 (`feat/milestone-14-9-captive-portal-ux`) | *(Active branch)* | Complete — Compact Sticky ISP Header, 2-Col Mobile Package Grid & UX Polish |
 
 ---
 
@@ -37,8 +38,8 @@
 - **Core ISP Workflows (M14.5):** Customer directory & FreeRADIUS sync, Package Cards/Table views with edit & immutable snapshot inspector, Subscription validity/online-session visibility & confirmed operational triggers (`Process Outbox`, `Sweep Due`).
 - **Platform Admin, Operations, Reports, Settings & Auth (M14.6):** 3-tab Platform Admin console (`ISP Tenants`, `SaaS Plans`, `Background Workers`), tenant `Queue Health` tab, live currency-separated Reports with RFC-4180 formula-safe CSV exports, Settings branding (`logo_url`, `portal_welcome_message`), `members.invite`-gated Staff Invitations, confirmed `Revoke All Sessions`, open-redirect-safe auth flows, and dark/light semantic modal styling (M14.7).
 
-### `@wiflow/captive-portal` (3 routes, 18/18 Vitest + 8/8 Real-Chrome Playwright E2E)
-- **Subscriber Journeys (M13.4–M13.5, M14.7):** Branded mobile-first captive portal with structured package spec pills (`↓ Download / ↑ Upload`, validity, data allowance/FUP, device limits), safe logo fallback, M-Pesa STK Push, Pesapal API 3.0 hosted checkout, Voucher redemption, authoritative server-side status polling, one-time credential claiming, HTTPS port-443 Pesapal allowlist enforcement, strict local/allowlisted MikroTik handoff validation, reduced-motion, visible focus rings, and 44px touch targets.
+### `@wiflow/captive-portal` (3 routes, 22/22 Vitest + 9/9 Real-Chrome Playwright E2E)
+- **Subscriber Journeys (M13.4–M13.5, M14.7, M14.9):** Compact sticky ISP header with Call (`tel:`) and WhatsApp (`wa.me`) support links (only when configured) and optional device MAC badge, responsive 2-column mobile / 3-column desktop price-first package grid with actual backend specs (`↓ Download / ↑ Upload`, validity, data/FUP, device limits), scroll-to-top navigation, safe logo fallback, M-Pesa STK Push, Pesapal API 3.0 hosted checkout, Voucher redemption, authoritative server-side status polling, one-time credential claiming, HTTPS port-443 Pesapal allowlist enforcement, strict local/allowlisted MikroTik handoff validation, reduced-motion, visible focus rings, and 44px touch targets.
 
 ### `@wiflow/marketing` (11 routes, 29/29 Vitest + 2/2 Real-Chrome Playwright E2E)
 - **Public Website & Trust Pages (M14.8):** Responsive marketing site (`/`, `/product`, `/features`, `/solutions`, `/pricing`, `/demo`, `/demo/workspace`, `/contact`, `/security`, `/privacy`, `/terms`) aligned with M-Pesa Daraja and Pesapal API 3.0 capabilities, Open Graph metadata, WAI-ARIA keyboard tablist navigation, reduced-motion support, and interactive captive portal preview.

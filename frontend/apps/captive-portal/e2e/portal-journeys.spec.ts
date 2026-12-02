@@ -187,4 +187,32 @@ test.describe("Captive Portal M14.7 Subscriber Journeys (Real Chrome)", () => {
       page.getByRole("alert").filter({ hasText: /already been redeemed/i }),
     ).toBeVisible();
   });
+
+  test("M14.9 Mobile UX (375x812): renders sticky header Call/WhatsApp links and 2-column side-by-side package cards", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.goto("/p/acme-wifi?mac=AA:BB:CC:DD:EE:FF");
+
+    await expect(page.getByRole("heading", { name: "Acme Hotspot E2E" })).toBeVisible();
+    await expect(page.getByText(/Device AA:BB:CC:DD:EE:FF/)).toBeVisible();
+    await expect(page.getByRole("link", { name: /Call support/i })).toHaveAttribute(
+      "href",
+      "tel:+254700000111",
+    );
+    await expect(page.getByRole("link", { name: /WhatsApp support/i })).toHaveAttribute(
+      "href",
+      "https://wa.me/254700000111",
+    );
+
+    const card1 = page.getByRole("radio", { name: /1 Hour Express/i });
+    const card2 = page.getByRole("radio", { name: /24 Hour Unlimited/i });
+    const box1 = await card1.boundingBox();
+    const box2 = await card2.boundingBox();
+    expect(box1).not.toBeNull();
+    expect(box2).not.toBeNull();
+    // Side-by-side 2-column layout on 375px mobile viewport
+    expect(Math.abs((box1?.y ?? 0) - (box2?.y ?? 999))).toBeLessThan(8);
+    expect((box2?.x ?? 0)).toBeGreaterThan((box1?.x ?? 0) + 100);
+  });
 });

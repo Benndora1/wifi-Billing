@@ -11,6 +11,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { HotspotConnectCard } from "@/components/HotspotConnectCard";
 import {
+  buildSafeTelHref,
+  buildSafeWhatsAppHref,
   claimPortalCredentials,
   fetchPortalPaymentStatus,
   generateOpaqueIdempotencyKey,
@@ -252,6 +254,8 @@ export default function CaptivePortalClient({
   const [error, setError] = useState<string | null>(routerError);
   const [logoFailed, setLogoFailed] = useState(false);
   const [copiedRef, setCopiedRef] = useState(false);
+  const [showScrollTop, setShowScrollTop] = useState(false);
+  const checkoutSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Stable Idempotency-Keys per logical checkout attempt
   const stkIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
@@ -1185,7 +1189,6 @@ export default function CaptivePortalClient({
         prev
           ? {
               ...prev,
-              phase: "POLLING",
               pollWarning: null,
               statusMessage: "Checking payment status...",
             }
@@ -1201,6 +1204,9 @@ export default function CaptivePortalClient({
       expectedGen,
     );
     if (continuePolling && mountedRef.current && expectedGen === sessionGenRef.current) {
+      setPurchase((prev) =>
+        prev && prev.phase === "POLL_PAUSED" ? { ...prev, phase: "POLLING" } : prev,
+      );
       setPollRestartNonce((n) => n + 1);
     }
   }
@@ -1255,7 +1261,35 @@ export default function CaptivePortalClient({
   }
 
   const supportLine = [config.support_phone_e164, config.support_email].filter(Boolean).join(" · ");
+  const safeTelHref = buildSafeTelHref(config.support_phone_e164);
+  const safeWhatsAppHref = buildSafeWhatsAppHref(config.support_phone_e164);
   const brandInitials = (config.brand_name || "WF").trim().slice(0, 2).toUpperCase();
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    function onScroll() {
+      setShowScrollTop(window.scrollY > 240);
+    }
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  function scrollToElement(el: HTMLElement | null) {
+    if (!el || typeof el.scrollIntoView !== "function") return;
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "nearest" });
+  }
+
+  function handleScrollTop() {
+    if (typeof window === "undefined" || typeof window.scrollTo !== "function") return;
+    const prefersReduced =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.scrollTo({ top: 0, behavior: prefersReduced ? "auto" : "smooth" });
+  }
 
   async function handleCopyReference(refCode: string) {
     if (!refCode || typeof navigator === "undefined" || !navigator.clipboard) return;
@@ -1269,37 +1303,78 @@ export default function CaptivePortalClient({
   }
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-md flex-col px-4 py-6">
+    <div className="min-h-screen bg-slate-50">
+      {/* Compact Sticky ISP Header */}
       <header
-        className="rounded-xl p-5 text-white shadow-sm"
+        className="sticky top-0 z-30 border-b border-black/10 text-white shadow-xs"
         style={{ backgroundColor: brandColor }}
       >
-        <div className="flex items-center gap-3">
-          {safeLogoUrl && !logoFailed ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={safeLogoUrl}
-              alt={`${config.brand_name} logo`}
-              referrerPolicy="no-referrer"
-              onError={() => setLogoFailed(true)}
-              className="h-11 w-11 shrink-0 rounded-lg bg-white/95 object-contain p-1"
-            />
-          ) : (
-            <span
-              aria-hidden="true"
-              className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-white/20 text-sm font-bold tracking-wider text-white"
-            >
-              {brandInitials}
-            </span>
-          )}
-          <div>
-            <h1 className="text-xl font-semibold leading-tight">{config.brand_name}</h1>
-            <p className="mt-0.5 text-xs opacity-95">
-              {config.portal_welcome_message || "Fast, reliable Wi-Fi access."}
-            </p>
+        <div className="mx-auto max-w-md px-3.5 py-2.5 sm:max-w-2xl sm:px-4">
+          <div className="flex items-center justify-between gap-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              {safeLogoUrl && !logoFailed ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={safeLogoUrl}
+                  alt={`${config.brand_name} logo`}
+                  referrerPolicy="no-referrer"
+                  onError={() => setLogoFailed(true)}
+                  className="h-9 w-9 shrink-0 rounded-lg bg-white/95 object-contain p-1"
+                />
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/20 text-xs font-bold tracking-wider text-white"
+                >
+                  {brandInitials}
+                </span>
+              )}
+              <div className="min-w-0">
+                <h1 className="truncate text-base font-semibold leading-tight sm:text-lg">
+                  {config.brand_name}
+                </h1>
+                {safeMacAddress && (
+                  <p className="truncate font-mono text-[10px] text-white/85">
+                    Device {safeMacAddress}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {(safeTelHref || safeWhatsAppHref) && (
+              <nav aria-label="Support contact actions" className="flex shrink-0 items-center gap-1.5">
+                {safeTelHref && (
+                  <a
+                    href={safeTelHref}
+                    aria-label={`Call support at ${config.support_phone_e164}`}
+                    className="inline-flex min-h-[44px] items-center gap-1 rounded-lg bg-white/15 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-white/25"
+                  >
+                    <span aria-hidden="true">📞</span>
+                    <span>Call</span>
+                  </a>
+                )}
+                {safeWhatsAppHref && (
+                  <a
+                    href={safeWhatsAppHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label={`WhatsApp support at ${config.support_phone_e164}`}
+                    className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-lg bg-white/15 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-white/25"
+                  >
+                    <span aria-hidden="true">💬</span>
+                    <span className="hidden sm:inline">WhatsApp</span>
+                  </a>
+                )}
+              </nav>
+            )}
           </div>
         </div>
       </header>
+
+      <main className="mx-auto flex min-h-[calc(100vh-56px)] max-w-md flex-col px-3.5 pb-16 pt-3.5 sm:max-w-2xl sm:px-4">
+        <p className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs leading-relaxed text-slate-700 shadow-2xs">
+          {config.portal_welcome_message || "Fast, reliable Wi-Fi access. Select a package below to get online."}
+        </p>
 
       {error && (
         <div
@@ -1592,7 +1667,7 @@ export default function CaptivePortalClient({
               <div
                 role="radiogroup"
                 aria-label="Wi-Fi packages"
-                className="mt-3 grid grid-cols-1 gap-2.5"
+                className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3"
               >
                 {config.packages.map((pkg) => {
                   const isSelected = selectedPackage?.id === pkg.id;
@@ -1606,39 +1681,47 @@ export default function CaptivePortalClient({
                       onClick={() => {
                         setSelectedPackageId(pkg.id);
                         setError(null);
+                        scrollToElement(checkoutSectionRef.current);
                       }}
-                      className={`min-h-[44px] w-full rounded-xl border p-3.5 text-left transition ${
+                      className={`flex h-full min-h-[44px] w-full flex-col justify-between rounded-xl border p-3 text-left transition ${
                         isSelected
-                          ? "border-sky-600 bg-sky-50/60 ring-1 ring-sky-600"
+                          ? "border-sky-600 bg-sky-50/70 ring-1 ring-sky-600"
                           : "border-slate-200 bg-white hover:border-slate-300"
                       }`}
                     >
-                      <div className="flex items-baseline justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-sm font-semibold text-slate-900">{pkg.name}</span>
+                      <div>
+                        <div className="flex items-start justify-between gap-1">
+                          <span className="text-base font-bold leading-tight text-slate-900">
+                            {pkg.currency_code} {pkg.price}
+                          </span>
                           {isSelected && (
-                            <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-800">
+                            <span className="shrink-0 rounded-full bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800">
                               Selected
                             </span>
                           )}
                         </div>
-                        <span className="shrink-0 text-sm font-bold text-slate-900">
-                          {pkg.currency_code} {pkg.price}
-                        </span>
+                        <p className="mt-1 text-xs font-semibold leading-snug text-slate-800">
+                          {pkg.name}
+                        </p>
                       </div>
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {specPills.map((pill) => (
-                          <span
-                            key={pill}
-                            className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700"
-                          >
-                            {pill}
-                          </span>
-                        ))}
+
+                      <div className="mt-2.5 border-t border-slate-100 pt-2">
+                        <div className="flex flex-wrap gap-1">
+                          {specPills.map((pill) => (
+                            <span
+                              key={pill}
+                              className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-700"
+                            >
+                              {pill}
+                            </span>
+                          ))}
+                        </div>
+                        {pkg.description && (
+                          <p className="mt-1 line-clamp-2 text-[10px] leading-snug text-slate-500">
+                            {pkg.description}
+                          </p>
+                        )}
                       </div>
-                      {pkg.description && (
-                        <p className="mt-1.5 text-[11px] text-slate-600">{pkg.description}</p>
-                      )}
                     </button>
                   );
                 })}
@@ -1647,7 +1730,10 @@ export default function CaptivePortalClient({
           </div>
 
           {selectedPackage && (
-            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div
+              ref={checkoutSectionRef}
+              className="scroll-mt-20 rounded-xl border border-slate-200 bg-white p-4 shadow-sm"
+            >
               {pesapalAvailable && mpesaAvailable && (
                 <div className="mb-4">
                   <p className="text-xs font-semibold text-slate-700">Payment Method</p>
@@ -1862,10 +1948,23 @@ export default function CaptivePortalClient({
         </section>
       )}
 
-      <footer className="mt-auto pt-6 text-center text-xs text-slate-500">
-        {supportLine && <p>Support: {supportLine}</p>}
-        <p className="mt-1">By connecting, you agree to the operator&apos;s acceptable use terms.</p>
-      </footer>
-    </main>
+        <footer className="mt-auto pt-6 text-center text-xs text-slate-500">
+          {supportLine && <p>Support: {supportLine}</p>}
+          <p className="mt-1">By connecting, you agree to the operator&apos;s acceptable use terms.</p>
+        </footer>
+      </main>
+
+      {showScrollTop && (
+        <button
+          type="button"
+          onClick={handleScrollTop}
+          aria-label="Scroll to top"
+          style={{ backgroundColor: brandColor }}
+          className="fixed bottom-4 right-4 z-20 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-sm font-bold text-white shadow-md transition hover:opacity-95"
+        >
+          ↑
+        </button>
+      )}
+    </div>
   );
 }

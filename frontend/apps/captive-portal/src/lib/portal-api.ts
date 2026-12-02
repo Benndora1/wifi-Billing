@@ -166,6 +166,26 @@ export function normalizePhoneToE164(raw: string): string | null {
   return /^\+[1-9]\d{6,14}$/.test(candidate) ? candidate : null;
 }
 
+/**
+ * Build a safe `tel:` href from a tenant-configured E.164 support phone number.
+ * Returns null if the number is missing or invalid.
+ */
+export function buildSafeTelHref(rawPhone: string | null | undefined): string | null {
+  if (!rawPhone) return null;
+  const e164 = normalizePhoneToE164(rawPhone);
+  return e164 ? `tel:${e164}` : null;
+}
+
+/**
+ * Build a safe WhatsApp `https://wa.me/<digits>` href from a valid E.164 support number.
+ * Returns null if the number is missing or invalid.
+ */
+export function buildSafeWhatsAppHref(rawPhone: string | null | undefined): string | null {
+  if (!rawPhone) return null;
+  const e164 = normalizePhoneToE164(rawPhone);
+  return e164 ? `https://wa.me/${e164.slice(1)}` : null;
+}
+
 export function generateOpaqueIdempotencyKey(prefix: string): string {
   if (typeof globalThis.crypto !== "undefined") {
     if (typeof globalThis.crypto.randomUUID === "function") {
