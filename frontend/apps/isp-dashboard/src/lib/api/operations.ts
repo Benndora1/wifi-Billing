@@ -10,12 +10,17 @@ import type {
   RecoverySummary,
   RecoverySweepResult,
   StuckJobsReport,
+  TenantQueuesReport,
 } from "@wiflow/types";
 
 import { apiRequest, buildQueryString, type ApiResult } from "@/lib/api-client";
 
 export function getReconciliationSummary(): Promise<ApiResult<ReconciliationSummary>> {
   return apiRequest<ReconciliationSummary>("/api/v1/ops/reconciliation/summary");
+}
+
+export function getTenantQueues(): Promise<ApiResult<TenantQueuesReport>> {
+  return apiRequest<TenantQueuesReport>("/api/v1/ops/queues");
 }
 
 export function listReconciliationRuns(params?: {

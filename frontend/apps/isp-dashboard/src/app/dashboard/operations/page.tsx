@@ -1,6 +1,7 @@
 "use client";
 
 import type {
+  QueueChannelMetrics,
   ReconciliationFinding,
   ReconciliationRun,
   ReconciliationSummary,
@@ -10,6 +11,7 @@ import type {
   RecoverySweepResult,
   StuckJobItem,
   StuckJobsReport,
+  TenantQueuesReport,
 } from "@wiflow/types";
 import {
   Activity,
@@ -43,6 +45,7 @@ import {
   cancelRecoveryOperation,
   getReconciliationSummary,
   getRecoverySummary,
+  getTenantQueues,
   listReconciliationFindings,
   listReconciliationRuns,
   listRecoveryEvents,
@@ -53,7 +56,7 @@ import {
   triggerRecoverySweep,
 } from "@/lib/api/operations";
 
-type OpsTab = "findings" | "runs" | "recovery" | "approvals";
+type OpsTab = "findings" | "runs" | "recovery" | "approvals" | "queues";
 
 const PAGE_SIZE = 25;
 
@@ -73,6 +76,9 @@ export default function OperationsPage() {
   const [runs, setRuns] = useState<ReconciliationRun[]>([]);
   const [operations, setOperations] = useState<RecoveryOperation[]>([]);
   const [stuckReport, setStuckReport] = useState<StuckJobsReport | null>(null);
+  const [queuesReport, setQueuesReport] = useState<TenantQueuesReport | null>(null);
+  const [queuesLoading, setQueuesLoading] = useState(false);
+  const [queuesError, setQueuesError] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(canRead);
   const [error, setError] = useState<string | null>(null);
@@ -173,8 +179,18 @@ export default function OperationsPage() {
     if (stuckRes.ok && stuckRes.data) setStuckReport(stuckRes.data);
     else errs.push(stuckRes.error || "Unable to load stuck jobs.");
 
+    if (activeTab === "queues" && typeof getTenantQueues === "function") {
+      setQueuesLoading(true);
+      setQueuesError(null);
+      const qRes = await getTenantQueues();
+      setQueuesLoading(false);
+      if (qRes.ok && qRes.data) setQueuesReport(qRes.data);
+      else setQueuesError(qRes.error || "Unable to load queue health metrics.");
+    }
+
     if (errs.length > 0) setError(errs.join(" · "));
   }, [
+    activeTab,
     canRead,
     findingStatus,
     findingSeverity,
@@ -237,6 +253,26 @@ export default function OperationsPage() {
     opStatusFilter,
     opOffset,
   ]);
+
+  useEffect(() => {
+    if (!canRead || activeTab !== "queues" || typeof getTenantQueues !== "function") return;
+    let active = true;
+    async function loadQueues() {
+      const res = await getTenantQueues();
+      if (!active) return;
+      setQueuesLoading(false);
+      if (res.ok && res.data) {
+        setQueuesError(null);
+        setQueuesReport(res.data);
+      } else {
+        setQueuesError(res.error || "Unable to load queue health metrics.");
+      }
+    }
+    void loadQueues();
+    return () => {
+      active = false;
+    };
+  }, [canRead, activeTab]);
 
   async function executeReconciliationRun() {
     if (runningRecon) return;
@@ -625,6 +661,76 @@ export default function OperationsPage() {
     },
   ];
 
+  const queueColumns: DataTableColumn<QueueChannelMetrics>[] = [
+    {
+      key: "queue_name",
+      header: "Queue Channel",
+      render: (q) => (
+        <span className="font-mono text-xs font-semibold text-foreground">{q.queue_name}</span>
+      ),
+    },
+    {
+      key: "pending",
+      header: "Pending",
+      align: "center",
+      render: (q) => (
+        <StatusBadge
+          label={String(q.pending)}
+          tone={q.pending > 20 ? "warning" : "neutral"}
+        />
+      ),
+    },
+    {
+      key: "processing",
+      header: "Processing",
+      align: "center",
+      render: (q) => <span className="font-mono text-xs text-foreground">{q.processing}</span>,
+    },
+    {
+      key: "failed",
+      header: "Failed",
+      align: "center",
+      render: (q) => (
+        <StatusBadge
+          label={String(q.failed)}
+          tone={q.failed > 0 ? "danger" : "success"}
+        />
+      ),
+    },
+    {
+      key: "dead_letter",
+      header: "Dead-Letter",
+      align: "center",
+      render: (q) => (
+        <StatusBadge
+          label={String(q.dead_letter)}
+          tone={q.dead_letter > 0 ? "danger" : "neutral"}
+        />
+      ),
+    },
+    {
+      key: "oldest_age",
+      header: "Oldest Pending",
+      align: "right",
+      render: (q) => (
+        <span className="font-mono text-xs text-muted-foreground">
+          {q.oldest_pending_age_seconds !== null ? `${Math.round(q.oldest_pending_age_seconds)}s` : "—"}
+        </span>
+      ),
+    },
+    {
+      key: "retries_latency",
+      header: "Retries / Avg Latency",
+      align: "right",
+      render: (q) => (
+        <span className="font-mono text-xs text-muted-foreground">
+          {q.total_retries} retries ·{" "}
+          {q.avg_latency_ms !== null ? `${Math.round(q.avg_latency_ms)} ms` : "—"}
+        </span>
+      ),
+    },
+  ];
+
   const highCritCount =
     (reconSummary?.open_by_severity.CRITICAL ?? 0) + (reconSummary?.open_by_severity.HIGH ?? 0);
 
@@ -800,6 +906,10 @@ export default function OperationsPage() {
                   ["runs", `Reconciliation Runs (${runs.length})`],
                   ["recovery", `Recovery Operations (${operations.length})`],
                   ["approvals", `Manual Replay Approvals (${stuckReport?.items.length ?? 0})`],
+                  [
+                    "queues",
+                    queuesReport ? `Queue Health (${queuesReport.queues.length})` : "Queue Health",
+                  ],
                 ] as const
               ).map(([key, label]) => (
                 <button
@@ -807,7 +917,13 @@ export default function OperationsPage() {
                   type="button"
                   role="tab"
                   aria-selected={activeTab === key}
-                  onClick={() => setActiveTab(key)}
+                  onClick={() => {
+                    if (key === "queues" && activeTab !== "queues") {
+                      setQueuesLoading(true);
+                      setQueuesError(null);
+                    }
+                    setActiveTab(key);
+                  }}
                   className={`border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
                     activeTab === key
                       ? "border-sky-600 text-sky-700"
@@ -989,6 +1105,34 @@ export default function OperationsPage() {
                   emptyTitle="No stuck or dead-letter items"
                   emptyDescription="No provisioning jobs or outbox events currently require manual replay review."
                   caption="Stuck and dead-letter replay candidates"
+                />
+              </div>
+            )}
+
+            {activeTab === "queues" && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs text-muted-foreground">
+                  <p>
+                    Tenant-scoped processing queue depth, retry pressure, and dead-letter backlog
+                    across all background channels.
+                  </p>
+                  {queuesReport?.evaluated_at && (
+                    <span className="font-mono text-[11px]">
+                      Evaluated {new Date(queuesReport.evaluated_at).toLocaleString()}
+                    </span>
+                  )}
+                </div>
+                {queuesError && (
+                  <ErrorBanner message={queuesError} onRetry={() => void loadAll()} />
+                )}
+                <DataTable
+                  columns={queueColumns}
+                  rows={queuesReport?.queues || []}
+                  rowKey={(q) => q.queue_name}
+                  loading={queuesLoading}
+                  emptyTitle="No queue metrics available"
+                  emptyDescription="Queue depth telemetry will appear once the tenant queue snapshot is returned."
+                  caption="Tenant processing queue health"
                 />
               </div>
             )}

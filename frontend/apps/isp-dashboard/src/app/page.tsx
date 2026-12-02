@@ -29,8 +29,8 @@ function StatusBadge({ ok, label }: { ok: boolean; label: string }) {
     <span
       className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
         ok
-          ? "bg-emerald-100 text-emerald-800"
-          : "bg-rose-100 text-rose-800"
+          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+          : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
       }`}
     >
       {label}
@@ -43,24 +43,24 @@ export default async function HomePage() {
 
   return (
     <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-6 py-12">
-      <div className="rounded-xl border border-slate-200 bg-white p-8 shadow-sm">
-        <p className="text-xs font-semibold uppercase tracking-wider text-sky-600">
-          Milestone 1 — Foundation
+      <div className="rounded-xl border border-border bg-card p-8 shadow-sm">
+        <p className="text-xs font-semibold uppercase tracking-wider text-primary">
+          WiFlow — ISP Operations Platform
         </p>
-        <h1 className="mt-2 text-2xl font-semibold text-slate-900">
-          WiFiFlow ISP Dashboard
+        <h1 className="mt-2 text-2xl font-semibold text-foreground">
+          WiFlow ISP Dashboard
         </h1>
-        <p className="mt-1 text-sm text-slate-600">
+        <p className="mt-1 text-sm text-muted-foreground">
           Live connectivity check between Next.js and FastAPI{" "}
-          <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">
+          <code className="rounded bg-muted px-1.5 py-0.5 text-xs">
             /api/v1/health
           </code>
           .
         </p>
 
-        <div className="mt-6 space-y-3 border-t border-slate-100 pt-6">
+        <div className="mt-6 space-y-3 border-t border-border pt-6">
           <div className="flex items-center justify-between text-sm">
-            <span className="font-medium text-slate-700">Backend API</span>
+            <span className="font-medium text-foreground">Backend API</span>
             <StatusBadge
               ok={reachable && data?.status === "ok"}
               label={
@@ -74,7 +74,7 @@ export default async function HomePage() {
           </div>
 
           <div className="flex items-center justify-between text-sm">
-            <span className="font-medium text-slate-700">PostgreSQL</span>
+            <span className="font-medium text-foreground">PostgreSQL</span>
             <StatusBadge
               ok={data?.checks.database === "ok"}
               label={data?.checks.database ?? "unavailable"}
@@ -82,7 +82,7 @@ export default async function HomePage() {
           </div>
 
           <div className="flex items-center justify-between text-sm">
-            <span className="font-medium text-slate-700">Redis</span>
+            <span className="font-medium text-foreground">Redis</span>
             <StatusBadge
               ok={data?.checks.redis === "ok"}
               label={data?.checks.redis ?? "unavailable"}
@@ -91,36 +91,36 @@ export default async function HomePage() {
         </div>
 
         {data && (
-          <dl className="mt-6 grid grid-cols-2 gap-4 rounded-lg bg-slate-50 p-4 text-xs text-slate-600">
+          <dl className="mt-6 grid grid-cols-2 gap-4 rounded-lg bg-muted/50 p-4 text-xs text-muted-foreground">
             <div>
-              <dt className="font-medium text-slate-500">Service</dt>
-              <dd className="mt-0.5 text-slate-900">{data.service}</dd>
+              <dt className="font-medium text-muted-foreground">Service</dt>
+              <dd className="mt-0.5 text-foreground">{data.service}</dd>
             </div>
             <div>
-              <dt className="font-medium text-slate-500">Version</dt>
-              <dd className="mt-0.5 text-slate-900">{data.version}</dd>
+              <dt className="font-medium text-muted-foreground">Version</dt>
+              <dd className="mt-0.5 text-foreground">{data.version}</dd>
             </div>
             <div>
-              <dt className="font-medium text-slate-500">Environment</dt>
-              <dd className="mt-0.5 text-slate-900">{data.environment}</dd>
+              <dt className="font-medium text-muted-foreground">Environment</dt>
+              <dd className="mt-0.5 text-foreground">{data.environment}</dd>
             </div>
             <div>
-              <dt className="font-medium text-slate-500">Checked At (UTC)</dt>
-              <dd className="mt-0.5 text-slate-900">{data.timestamp}</dd>
+              <dt className="font-medium text-muted-foreground">Checked At (UTC)</dt>
+              <dd className="mt-0.5 text-foreground">{data.timestamp}</dd>
             </div>
           </dl>
         )}
 
-        <div className="mt-6 flex items-center gap-3 border-t border-slate-100 pt-6">
+        <div className="mt-6 flex items-center gap-3 border-t border-border pt-6">
           <Link
             href="/login"
-            className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700"
+            className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90"
           >
             Sign in
           </Link>
           <Link
             href="/dashboard"
-            className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground hover:bg-muted"
           >
             Open Dashboard
           </Link>

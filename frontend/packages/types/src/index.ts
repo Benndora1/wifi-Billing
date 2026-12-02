@@ -1500,3 +1500,114 @@ export interface PackageSnapshot {
   snapshot_json: Record<string, unknown>;
   created_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// Platform Admin, SaaS Plans, Workers, Queues & Staff Invitations (M14.6)
+// ---------------------------------------------------------------------------
+
+export interface SaasPlan {
+  id: string;
+  code: string;
+  name: string;
+  description: string | null;
+  monthly_price: string;
+  currency_code: string;
+  max_routers: number;
+  max_sites: number;
+  max_active_subscribers: number;
+  features_json: Record<string, unknown>;
+  is_active: boolean;
+}
+
+export interface SaasPlanCreatePayload {
+  code: string;
+  name: string;
+  description?: string | null;
+  monthly_price: string;
+  currency_code: string;
+  max_routers: number;
+  max_sites: number;
+  max_active_subscribers: number;
+  features_json?: Record<string, unknown>;
+}
+
+export interface TenantOnboardPayload {
+  name: string;
+  slug: string;
+  country_code: string;
+  currency_code: string;
+  timezone: string;
+  saas_plan_code: string;
+  subscription_status: "TRIAL" | "ACTIVE";
+  owner_email: string;
+  owner_full_name?: string | null;
+  /** Write-only optional initial password; cleared immediately from UI state. */
+  owner_password?: string | null;
+  support_email?: string | null;
+  support_phone_e164?: string | null;
+}
+
+export interface TenantStatusUpdatePayload {
+  status: "PENDING" | "ACTIVE" | "SUSPENDED" | "CLOSED";
+  reason: string;
+}
+
+export interface TenantSubscriptionUpdatePayload {
+  saas_plan_code: string;
+  status: "TRIAL" | "ACTIVE" | "PAST_DUE" | "SUSPENDED" | "CANCELLED";
+  reason: string;
+}
+
+export interface WorkerHeartbeat {
+  id: string;
+  worker_name: string;
+  worker_type: string;
+  hostname: string;
+  pid: number;
+  status: string;
+  liveness_status: "ALIVE" | "LONG_RUNNING" | "STALE" | "STOPPED";
+  execution_health: "HEALTHY" | "DEGRADED" | "UNHEALTHY";
+  heartbeat_age_seconds: number;
+  started_at: string;
+  last_heartbeat_at: string;
+  last_successful_cycle_at: string | null;
+  current_task: string | null;
+  current_task_started_at: string | null;
+  last_cycle_duration_ms: number | null;
+  last_processed_count: number;
+  consecutive_failures: number;
+  last_error: string | null;
+}
+
+export interface QueueChannelMetrics {
+  queue_name: string;
+  pending: number;
+  processing: number;
+  failed: number;
+  dead_letter: number;
+  oldest_pending_age_seconds: number | null;
+  total_retries: number;
+  avg_latency_ms: number | null;
+  extra: Record<string, number>;
+}
+
+export interface TenantQueuesReport {
+  tenant_id: string;
+  evaluated_at: string;
+  queues: QueueChannelMetrics[];
+}
+
+export interface InvitationCreatePayload {
+  email: string;
+  role_code: string;
+}
+
+export interface InvitationResult {
+  id: string;
+  tenant_id: string;
+  email: string;
+  role_id: string;
+  status: string;
+  expires_at: string;
+  dev_invitation_token?: string | null;
+}
