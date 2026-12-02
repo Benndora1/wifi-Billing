@@ -70,3 +70,15 @@ export function createAllocatedRefund(
     }
   );
 }
+
+export function processSubscriptionOutbox(): Promise<ApiResult<Record<string, number>>> {
+  return apiRequest<Record<string, number>>("/api/v1/subscriptions/process-outbox", {
+    method: "POST",
+  });
+}
+
+export function sweepDueSubscriptions(): Promise<ApiResult<Record<string, number>>> {
+  return apiRequest<Record<string, number>>("/api/v1/subscriptions/sweep-due", {
+    method: "POST",
+  });
+}

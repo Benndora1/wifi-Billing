@@ -1448,3 +1448,55 @@ export interface IncidentNotification {
   created_at: string;
   updated_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// RADIUS Account Sync & Immutable Package Snapshots (M14.5)
+// ---------------------------------------------------------------------------
+
+export interface RadiusAccountSyncPayload {
+  /** Write-only network password; wiped from UI state immediately on submit/close. */
+  network_password: string;
+  password_attribute?: "Cleartext-Password" | "NT-Password";
+  bandwidth_profile_id?: string | null;
+  session_timeout_seconds?: number | null;
+  idle_timeout_seconds?: number | null;
+  simultaneous_use?: number;
+  expires_at?: string | null;
+  framed_ip_address?: string | null;
+}
+
+export interface RadiusAccountSyncResult {
+  network_account_id: string;
+  username: string;
+  authorized: boolean;
+  rate_limit: string | null;
+  check_attributes_count: number;
+  reply_attributes_count: number;
+}
+
+export interface PackageSnapshot {
+  id: string;
+  tenant_id: string;
+  internet_package_id: string;
+  package_version: number;
+  package_name: string;
+  package_code: string;
+  package_type: string;
+  price: string;
+  currency_code: string;
+  validity_minutes: number | null;
+  validity_start_policy: string;
+  data_allowance_mb: number | null;
+  is_unlimited: boolean;
+  fair_usage_policy: string | null;
+  concurrent_session_limit: number;
+  renewal_policy: string;
+  bandwidth_profile_id: string;
+  bandwidth_profile_code: string;
+  download_kbps: number;
+  upload_kbps: number;
+  burst_download_kbps: number | null;
+  burst_upload_kbps: number | null;
+  snapshot_json: Record<string, unknown>;
+  created_at: string;
+}

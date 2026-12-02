@@ -5,6 +5,8 @@ import type {
   CustomerCreatePayload,
   NetworkAccount,
   NetworkAccountCreatePayload,
+  RadiusAccountSyncPayload,
+  RadiusAccountSyncResult,
 } from "@wiflow/types";
 
 import { apiRequest, type ApiResult } from "@/lib/api-client";
@@ -45,6 +47,16 @@ export function createCustomerNetworkAccount(
   payload: NetworkAccountCreatePayload
 ): Promise<ApiResult<NetworkAccount>> {
   return apiRequest<NetworkAccount>(`/api/v1/customers/${customerId}/network-accounts`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function syncRadiusAccount(
+  accountId: string,
+  payload: RadiusAccountSyncPayload
+): Promise<ApiResult<RadiusAccountSyncResult>> {
+  return apiRequest<RadiusAccountSyncResult>(`/api/v1/radius/accounts/${accountId}/sync`, {
     method: "POST",
     body: JSON.stringify(payload),
   });

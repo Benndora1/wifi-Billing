@@ -3,6 +3,7 @@
 import type {
   BandwidthProfile,
   InternetPackage,
+  PackageSnapshot,
   VoucherBatch,
   VoucherSummary,
 } from "@wiflow/types";
@@ -18,13 +19,16 @@ import {
   PermissionGate,
   SearchFilterBar,
   StatusBadge,
+  ViewModeToggle,
   toneForStatus,
   type DataTableColumn,
+  type ViewMode,
 } from "@/components/ui";
 import { useAuth } from "@/context/auth-context";
 import {
   createBandwidthProfile,
   createInternetPackage,
+  createPackageSnapshot,
   listBandwidthProfiles,
   listInternetPackages,
   updateBandwidthProfile,
@@ -36,6 +40,12 @@ import {
   listVoucherBatches,
   revokeVoucher,
 } from "@/lib/api/vouchers";
+
+import { PackageCardGrid } from "./PackageCardGrid";
+import {
+  EditPackageModal,
+  SnapshotInspectorModal,
+} from "./PackageEditSnapshotModals";
 
 type CatalogTab = "packages" | "bandwidth" | "vouchers";
 
@@ -72,10 +82,13 @@ export default function PackagesPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Filters
+  // Filters & view mode
   const [pkgSearch, setPkgSearch] = useState("");
   const [pkgTypeFilter, setPkgTypeFilter] = useState("ALL");
   const [pkgStatusFilter, setPkgStatusFilter] = useState("ALL");
+  const [pkgViewMode, setPkgViewMode] = useState<ViewMode>("table");
+  const [editingPackage, setEditingPackage] = useState<InternetPackage | null>(null);
+  const [activeSnapshot, setActiveSnapshot] = useState<PackageSnapshot | null>(null);
 
   // Create Bandwidth Profile modal
   const [bwOpen, setBwOpen] = useState(false);
@@ -436,16 +449,44 @@ export default function PackagesPage() {
       align: "right",
       render: (p) =>
         canManagePackages ? (
-          <button
-            type="button"
-            onClick={() => void handleTogglePackageStatus(p)}
-            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            {p.status === "ACTIVE" ? "Archive" : "Activate"}
-          </button>
+          <div className="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => setEditingPackage(p)}
+              className="rounded-lg border border-border-strong bg-surface-card px-2.5 py-1 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+            >
+              Edit
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCreateSnapshot(p)}
+              className="rounded-lg border border-border-strong bg-surface-card px-2.5 py-1 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+            >
+              Snapshot
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleTogglePackageStatus(p)}
+              className="rounded-lg border border-border-strong bg-surface-subtle px-2.5 py-1 text-xs font-medium text-ink-secondary hover:bg-surface-hover"
+            >
+              {p.status === "ACTIVE" ? "Archive" : "Activate"}
+            </button>
+          </div>
         ) : null,
     },
   ];
+
+  async function handleCreateSnapshot(pkg: InternetPackage) {
+    if (!canManagePackages) return;
+    setError(null);
+    const res = await createPackageSnapshot(pkg.id);
+    if (!res.ok || !res.data) {
+      setError(res.error || "Unable to create package snapshot.");
+      return;
+    }
+    setActiveSnapshot(res.data);
+    setNotice(`Created immutable snapshot v${res.data.package_version} for "${pkg.name}".`);
+  }
 
   const profileColumns: DataTableColumn<BandwidthProfile>[] = [
     {
@@ -711,56 +752,77 @@ export default function PackagesPage() {
         {/* Packages Tab */}
         {activeTab === "packages" && canReadPackages && (
           <div className="space-y-4">
-            <SearchFilterBar
-              searchValue={pkgSearch}
-              onSearchChange={setPkgSearch}
-              searchPlaceholder="Search packages by name or code..."
-              filters={[
-                {
-                  id: "pkg-type",
-                  label: "Package type",
-                  value: pkgTypeFilter,
-                  onChange: setPkgTypeFilter,
-                  options: [
-                    { label: "All types", value: "ALL" },
-                    { label: "Time-based", value: "TIME_BASED" },
-                    { label: "Data-based", value: "DATA_BASED" },
-                    { label: "Recurring", value: "RECURRING" },
-                    { label: "Unlimited", value: "UNLIMITED" },
-                  ],
-                },
-                {
-                  id: "pkg-status",
-                  label: "Package status",
-                  value: pkgStatusFilter,
-                  onChange: setPkgStatusFilter,
-                  options: [
-                    { label: "All statuses", value: "ALL" },
-                    { label: "Active", value: "ACTIVE" },
-                    { label: "Draft", value: "DRAFT" },
-                    { label: "Archived", value: "ARCHIVED" },
-                  ],
-                },
-              ]}
-              hasActiveFilters={Boolean(
-                pkgSearch || pkgTypeFilter !== "ALL" || pkgStatusFilter !== "ALL"
-              )}
-              onReset={() => {
-                setPkgSearch("");
-                setPkgTypeFilter("ALL");
-                setPkgStatusFilter("ALL");
-              }}
-            />
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <SearchFilterBar
+                  searchValue={pkgSearch}
+                  onSearchChange={setPkgSearch}
+                  searchPlaceholder="Search packages by name or code..."
+                  filters={[
+                    {
+                      id: "pkg-type",
+                      label: "Package type",
+                      value: pkgTypeFilter,
+                      onChange: setPkgTypeFilter,
+                      options: [
+                        { label: "All types", value: "ALL" },
+                        { label: "Time-based", value: "TIME_BASED" },
+                        { label: "Data-based", value: "DATA_BASED" },
+                        { label: "Recurring", value: "RECURRING" },
+                        { label: "Unlimited", value: "UNLIMITED" },
+                      ],
+                    },
+                    {
+                      id: "pkg-status",
+                      label: "Package status",
+                      value: pkgStatusFilter,
+                      onChange: setPkgStatusFilter,
+                      options: [
+                        { label: "All statuses", value: "ALL" },
+                        { label: "Active", value: "ACTIVE" },
+                        { label: "Draft", value: "DRAFT" },
+                        { label: "Archived", value: "ARCHIVED" },
+                      ],
+                    },
+                  ]}
+                  hasActiveFilters={Boolean(
+                    pkgSearch || pkgTypeFilter !== "ALL" || pkgStatusFilter !== "ALL"
+                  )}
+                  onReset={() => {
+                    setPkgSearch("");
+                    setPkgTypeFilter("ALL");
+                    setPkgStatusFilter("ALL");
+                  }}
+                />
+              </div>
+              <ViewModeToggle
+                value={pkgViewMode}
+                onChange={setPkgViewMode}
+                label="Package display mode"
+              />
+            </div>
 
-            <DataTable
-              columns={packageColumns}
-              rows={filteredPackages}
-              rowKey={(p) => p.id}
-              loading={loading}
-              emptyTitle="No internet packages"
-              emptyDescription="Create a bandwidth profile and internet package to start selling Wi-Fi plans."
-              caption="Internet packages"
-            />
+            {pkgViewMode === "cards" ? (
+              <PackageCardGrid
+                packages={filteredPackages}
+                profileById={profileById}
+                loading={loading}
+                canManage={canManagePackages}
+                onEdit={setEditingPackage}
+                onCreateSnapshot={(p) => void handleCreateSnapshot(p)}
+                onToggleStatus={(p) => void handleTogglePackageStatus(p)}
+              />
+            ) : (
+              <DataTable
+                columns={packageColumns}
+                rows={filteredPackages}
+                rowKey={(p) => p.id}
+                loading={loading}
+                emptyTitle="No internet packages"
+                emptyDescription="Create a bandwidth profile and internet package to start selling Wi-Fi plans."
+                caption="Internet packages"
+              />
+            )}
           </div>
         )}
 
@@ -1240,6 +1302,24 @@ export default function PackagesPage() {
           loading={revokingVoucher}
           onConfirm={() => void confirmRevokeVoucher()}
           onCancel={() => setVoucherToRevoke(null)}
+        />
+
+        <EditPackageModal
+          key={editingPackage?.id || "none"}
+          pkg={editingPackage}
+          profiles={profiles}
+          onClose={() => setEditingPackage(null)}
+          onUpdated={(updated) => {
+            setPackages((prev) =>
+              prev.map((item) => (item.id === updated.id ? updated : item))
+            );
+            setNotice(`Updated package "${updated.name}" (v${updated.version}).`);
+          }}
+        />
+
+        <SnapshotInspectorModal
+          snapshot={activeSnapshot}
+          onClose={() => setActiveSnapshot(null)}
         />
       </div>
     </PermissionGate>

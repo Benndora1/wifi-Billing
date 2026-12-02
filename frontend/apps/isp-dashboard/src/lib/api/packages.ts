@@ -5,6 +5,7 @@ import type {
   InternetPackage,
   InternetPackageCreatePayload,
   InternetPackageUpdatePayload,
+  PackageSnapshot,
 } from "@wiflow/types";
 
 import { apiRequest, type ApiResult } from "@/lib/api-client";
@@ -53,4 +54,18 @@ export function updateInternetPackage(
     method: "PATCH",
     body: JSON.stringify(payload),
   });
+}
+
+export function createPackageSnapshot(
+  packageId: string
+): Promise<ApiResult<PackageSnapshot>> {
+  return apiRequest<PackageSnapshot>(`/api/v1/internet-packages/${packageId}/snapshots`, {
+    method: "POST",
+  });
+}
+
+export function getPackageSnapshot(
+  snapshotId: string
+): Promise<ApiResult<PackageSnapshot>> {
+  return apiRequest<PackageSnapshot>(`/api/v1/internet-packages/snapshots/${snapshotId}`);
 }
