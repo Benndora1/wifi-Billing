@@ -5,6 +5,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Install radclient (freeradius-utils) for RADIUS CoA / Disconnect (UDP 3799) support.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends freeradius-utils \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN pip install --no-cache-dir --upgrade pip
 
 COPY requirements/base.txt requirements/base.txt

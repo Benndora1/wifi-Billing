@@ -10,6 +10,7 @@ services:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/init-runtime-roles.sql:/docker-entrypoint-initdb.d/01-init-runtime-roles.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wiflow} -d ${POSTGRES_DB:-wiflow}"]
       interval: 5s
@@ -37,8 +38,15 @@ services:
     env_file:
       - .env
     environment:
+      # Migration/admin role only — runtime services use NOSUPERUSER NOBYPASSRLS roles below.
+      ADMIN_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-wiflow}:${POSTGRES_PASSWORD:-change_me_in_local_env}@postgres:5432/${POSTGRES_DB:-wiflow}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-wiflow}:${POSTGRES_PASSWORD:-change_me_in_local_env}@postgres:5432/${POSTGRES_DB:-wiflow}
-    command: ["alembic", "upgrade", "head"]
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-change_me_app_runtime_password}
+      POSTGRES_WORKER_PASSWORD: ${POSTGRES_WORKER_PASSWORD:-change_me_worker_runtime_password}
+      POSTGRES_RADIUS_PASSWORD: ${FREERADIUS_DB_PASSWORD:-${RADIUS_DB_PASSWORD:-${POSTGRES_RADIUS_PASSWORD:-change_me_radius_sql_password}}}
+    volumes:
+      - ./infrastructure/postgres/init-runtime-roles.sql:/app/init-runtime-roles.sql:ro
+    command: ["sh", "-c", "alembic upgrade head && python -m app.db.bootstrap_roles"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -51,7 +59,8 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-wiflow}:${POSTGRES_PASSWORD:-change_me_in_local_env}@postgres:5432/${POSTGRES_DB:-wiflow}
+      # Least-privilege NOSUPERUSER NOBYPASSRLS runtime role so PostgreSQL FORCE RLS is enforced.
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_APP_USER:-wiflow_app}:${POSTGRES_APP_PASSWORD:-change_me_app_runtime_password}@postgres:5432/${POSTGRES_DB:-wiflow}
       REDIS_URL: redis://redis:6379/${REDIS_DB:-0}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001}
     ports:
@@ -77,7 +86,8 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-wiflow}:${POSTGRES_PASSWORD:-change_me_in_local_env}@postgres:5432/${POSTGRES_DB:-wiflow}
+      # Least-privilege NOSUPERUSER NOBYPASSRLS worker role so PostgreSQL FORCE RLS is enforced.
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_WORKER_USER:-wiflow_worker}:${POSTGRES_WORKER_PASSWORD:-change_me_worker_runtime_password}@postgres:5432/${POSTGRES_DB:-wiflow}
       REDIS_URL: redis://redis:6379/${REDIS_DB:-0}
     command: ["celery", "-A", "app.celery_app", "worker", "--loglevel=info"]
     depends_on:
@@ -106,11 +116,14 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-wiflow}:${POSTGRES_PASSWORD:-change_me_in_local_env}@postgres:5432/${POSTGRES_DB:-wiflow}
+      # Least-privilege NOSUPERUSER NOBYPASSRLS worker role.
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_WORKER_USER:-wiflow_worker}:${POSTGRES_WORKER_PASSWORD:-change_me_worker_runtime_password}@postgres:5432/${POSTGRES_DB:-wiflow}
       REDIS_URL: redis://redis:6379/${REDIS_DB:-0}
       CELERY_BEAT_ENABLED: ${CELERY_BEAT_ENABLED:-false}
       CELERY_SCHEDULE_M10_OUTBOX_ENABLED: ${CELERY_SCHEDULE_M10_OUTBOX_ENABLED:-false}
       CELERY_SCHEDULE_M10_SUBSCRIPTIONS_ENABLED: ${CELERY_SCHEDULE_M10_SUBSCRIPTIONS_ENABLED:-false}
+      CELERY_SCHEDULE_M13_PESAPAL_VERIFICATION_ENABLED: ${CELERY_SCHEDULE_M13_PESAPAL_VERIFICATION_ENABLED:-false}
+      CELERY_SCHEDULE_M19_RADACCT_BRIDGE_ENABLED: ${CELERY_SCHEDULE_M19_RADACCT_BRIDGE_ENABLED:-false}
     command: ["celery", "-A", "app.celery_app", "beat", "--loglevel=info"]
     depends_on:
       postgres:
@@ -165,23 +178,31 @@ services:
         condition: service_healthy
 
   freeradius:
-    image: freeradius/freeradius-server:3.2-alpine
+    build:
+      context: ./infrastructure/docker
+      dockerfile: freeradius.Dockerfile
     restart: unless-stopped
     environment:
-      RADIUS_DB_HOST: postgres
-      RADIUS_DB_PORT: 5432
-      RADIUS_DB_NAME: ${POSTGRES_DB:-wiflow}
-      RADIUS_DB_USER: ${RADIUS_DB_USER:-wiflow_radius}
-      RADIUS_DB_PASSWORD: ${RADIUS_DB_PASSWORD:-change_me_radius_password}
+      RADIUS_DB_HOST: ${FREERADIUS_DB_HOST:-postgres}
+      RADIUS_DB_PORT: ${FREERADIUS_DB_PORT:-5432}
+      RADIUS_DB_NAME: ${FREERADIUS_DB_NAME:-${POSTGRES_DB:-wiflow}}
+      RADIUS_DB_USER: ${FREERADIUS_DB_USER:-${RADIUS_DB_USER:-wiflow_radius}}
+      RADIUS_DB_PASSWORD: ${FREERADIUS_DB_PASSWORD:-${RADIUS_DB_PASSWORD:-${POSTGRES_RADIUS_PASSWORD:-change_me_radius_sql_password}}}
+    # Deliberate loopback binding for local development; override FREERADIUS_BIND_HOST with a
+    # private management/VPN interface IP in staging/production (never expose UDP 1812/1813 publicly).
     ports:
-      - "127.0.0.1:1812:1812/udp"
-      - "127.0.0.1:1813:1813/udp"
+      - "${FREERADIUS_BIND_HOST:-127.0.0.1}:1812:1812/udp"
+      - "${FREERADIUS_BIND_HOST:-127.0.0.1}:1813:1813/udp"
+    # Alpine FreeRADIUS 3.2 uses `/etc/raddb/` (not `/etc/freeradius/`).
     volumes:
-      - ./infrastructure/freeradius/mods-available/sql:/etc/freeradius/mods-enabled/sql:ro
-      - ./infrastructure/freeradius/sites-available/default:/etc/freeradius/sites-enabled/default:ro
+      - ./infrastructure/freeradius/mods-available/sql:/etc/raddb/mods-enabled/sql:ro
+      - ./infrastructure/freeradius/sites-available/default:/etc/raddb/sites-enabled/default:ro
+      - ./infrastructure/freeradius/mods-config/sql/main/postgresql/queries.conf:/etc/raddb/mods-config/sql/main/postgresql/queries.conf:ro
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   postgres_data:

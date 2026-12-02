@@ -158,13 +158,18 @@ def _make_settings(
     app_env: str = "test",
     redis_url: str | None = None,
 ) -> Settings:
+    enc_key = (
+        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+        if app_env.lower() == "production"
+        else base.credential_encryption_key
+    )
     return Settings(
         app_name="WiFiFlow M12.9.2 Portal STK",
         app_env=app_env,
         database_url=base.database_url,
         redis_url=redis_url or base.redis_url,
         app_secret_key="test-secret-key-at-least-32-bytes-long-012345",
-        credential_encryption_key=base.credential_encryption_key,
+        credential_encryption_key=enc_key,
         credential_key_version=base.credential_key_version,
         cookie_secure=False,
     )

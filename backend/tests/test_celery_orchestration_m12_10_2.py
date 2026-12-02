@@ -208,7 +208,8 @@ def test_docker_compose_enforces_migration_ordering_healthchecks_and_beat_profil
 
     migrate_block = content.split("migrate:", 1)[1].split("backend:", 1)[0]
     assert 'restart: "no"' in migrate_block
-    assert '["alembic", "upgrade", "head"]' in migrate_block
+    assert "alembic upgrade head" in migrate_block
+    assert "app.db.bootstrap_roles" in migrate_block
     assert "condition: service_healthy" in migrate_block
 
     backend_block = content.split("backend:", 1)[1].split("celery-worker:", 1)[0]

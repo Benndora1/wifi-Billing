@@ -1,8 +1,9 @@
 # WiFlow Engineering State
 
-**Last Updated:** 2026-12-02  
-**Completed Programme:** **M14 — Complete WiFlow User Interface** (M14.1–M14.7 formally accepted; M14.8 ready for final review)  
-**Next Programme:** **Dedicated External Integration & Production Validation Programme (M19 / M13.6)** — Live Pesapal API 3.0 sandbox, M-Pesa Daraja, FreeRADIUS, and MikroTik RouterOS hardware validation.
+**Last Updated:** 2026-12-03  
+**Completed Programmes:** **M14 — Complete WiFlow User Interface** (M14.1–M14.9 formally accepted); **M19.1 — Integration Readiness Audit** (formally accepted)  
+**Active Milestone:** **M19.2 — Integration Hardening & Infrastructure Wiring** (`feat/milestone-19-2-integration-hardening`: M19.2-A + M19.2-B complete, pending final review)  
+**Next Milestones:** **M19.3 — Pesapal Sandbox Validation**, **M19.4 — M-Pesa Daraja Sandbox Validation**, **M19.5 — FreeRADIUS & MikroTik Lab Validation**.
 
 ---
 
@@ -25,7 +26,10 @@
 | M14.6 (`feat/milestone-14-6-platform-ops-settings-ui`) | `baca7067571c0f29cd1ac77193cc97a5cca831c6` | Formally Accepted |
 | M14.7 (`feat/milestone-14-7-portal-accessibility-e2e`) | `af8192b8820f42458598ce1f0eaa109d4cd499d9` | Formally Accepted |
 | M14.8 (`feat/milestone-14-8-marketing-interactive-demo`) | `3a4e4329f2632ba5c9c5f4826eda2cb83a308580` | Formally Accepted |
-| M14.9 (`feat/milestone-14-9-captive-portal-ux`) | *(Active branch)* | Complete — Compact Sticky ISP Header, 2-Col Mobile Package Grid & UX Polish |
+| M14.9 (`feat/milestone-14-9-captive-portal-ux`) | `c10df16d3c3194ddfbc8398d5debf4efe263fd06` | Formally Accepted |
+| M19.1 (Integration Readiness Audit) | *(Read-only audit)* | Formally Accepted |
+| M19.2-A (`feat/milestone-19-2-integration-hardening`) | `9b7af75` | Complete — Payment Security & Runtime Hardening |
+| M19.2-B (`feat/milestone-19-2-integration-hardening`) | *(Active branch)* | Complete — FreeRADIUS Alpine Wiring, `radacct` Bridge & Runtime Roles |
 
 ---
 
@@ -58,9 +62,24 @@
 
 ---
 
-## 4. Post-M14 Integration Programme Priorities (M19 / M13.6)
+## 4. M19.2 Completed Hardening & Infrastructure Wiring (`feat/milestone-19-2-integration-hardening`)
+- **M19.2-A (Payment Security & Runtime Hardening):**
+  - Hardened `validate_pesapal_redirect_url` to enforce HTTPS, default/443 port only, allowlisted hostname, and rejection of credentials, control characters, whitespace, and malformed URLs.
+  - Extended callback-secret redaction across M-Pesa and Pesapal paths (`/payments/callbacks/(mpesa|pesapal)/{uuid}/{secret}`) in `backend/app/core/logging.py` (including exception tracebacks & non-propagating loggers) and `infrastructure/nginx/wiflow-api.conf` (with Pesapal rate-limit and 32k body cap).
+  - Enforced fail-closed AES-256-GCM 32-byte URL-safe base64 validation and production placeholder-key rejection in `backend/app/core/config.py` without leaking key values.
+  - Consolidated on-demand operational tasks into Docker's active `backend/app/celery_app.py` (11 registered `wiflow.*` tasks; Beat schedule remains empty by default; recovery/reconciliation/alerting remain strictly on-demand).
+  - Resolved `.env.example` drift while keeping `PESAPAL_PRODUCTION_SAAS_APPROVAL_GRANTED=false`.
+- **M19.2-B (FreeRADIUS & Network Runtime Wiring):**
+  - Added `freeradius-utils` (`radclient 3.2.7`) to `infrastructure/docker/backend.Dockerfile` and `libpq` (`rlm_sql_postgresql`) to `infrastructure/docker/freeradius.Dockerfile`.
+  - Corrected FreeRADIUS Alpine mount paths in `docker-compose.yml` (`/etc/raddb/...`), added `group_attribute = "SQL-Group"`, and authored custom tenant-safe `infrastructure/freeradius/mods-config/sql/main/postgresql/queries.conf` aligned with migration `20261127_0007` (strict `radius.nas` tenant join, no `pass` column in `radpostauth`, `IS NOT DISTINCT FROM EXCLUDED.tenant_id` conflict guard).
+  - Implemented idempotent, starvation-free `sync_radacct_to_network_sessions` accounting bridge (`backend/app/modules/radius/service.py` + `wiflow.sync_radacct_sessions`) resolving tenants exclusively via trusted `radius.nas`.
+  - Provisioned `NOSUPERUSER NOBYPASSRLS` runtime roles (`wiflow_app`, `wiflow_worker`, `wiflow_radius`) in `infrastructure/postgres/init-runtime-roles.sql` and `backend/app/db/bootstrap_roles.py`, wired `docker-compose.yml` to separate admin migrations from runtime connections, and verified live Docker `migrate` + FreeRADIUS `radiusd -C` SQL connectivity.
+
+---
+
+## 5. Remaining Integration Programme Priorities (M19.3–M19.5)
 1. **Commercial Gate (Pesapal):** Written confirmation from Pesapal approving the direct-merchant multi-tenant SaaS model (`pesapal_production_saas_approval_granted` remains `False`).
-2. **Live Sandbox Validation (M13.6):** End-to-end validation against live Pesapal API 3.0 sandbox & Safaricom Daraja sandbox (OAuth token renewal, IPN registration, hosted checkout, 3DS/CDN walled-garden inspection, callback verification, reconciliation).
-3. **Hardware Lab Validation:** Live MikroTik RouterOS v7 + FreeRADIUS lab testing (`radcheck`/`radreply` provisioning, CoA disconnect, walled-garden leakage test, and `link-login-only` POST handoff).
-4. **Backend Port-443 Parity:** Enforce HTTPS port `443` only on approved Pesapal redirect hostnames in backend `validate_pesapal_redirect_url` (frontend `isSafePesapalRedirectUrl` completed in M14.7).
+2. **M19.3 — Pesapal Sandbox Validation:** Live Pesapal API 3.0 sandbox OAuth token renewal, IPN registration, hosted checkout, 3DS/CDN walled-garden inspection, callback verification, and reconciliation.
+3. **M19.4 — M-Pesa Daraja Sandbox Validation:** Daraja BuyGoods `PartyB` handling, OAuth token caching, STK status-query reconciliation, and live sandbox callback verification.
+4. **M19.5 — FreeRADIUS & MikroTik Lab Validation:** Live MikroTik RouterOS v7 + FreeRADIUS lab testing (`radcheck`/`radreply` provisioning, CoA disconnect via `radclient`, walled-garden leakage test, and `link-login-only` POST handoff).
 5. **Working-Tree Hygiene:** Keep pre-existing unrelated working-tree items out of feature commits.

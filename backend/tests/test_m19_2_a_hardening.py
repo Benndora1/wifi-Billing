@@ -133,6 +133,10 @@ def test_a2_logging_filter_and_json_formatter_redact_pesapal_and_exceptions() ->
         exc_info=exc_info,
     )
     CallbackSecretRedactionFilter().filter(record)
+    # Filter itself must pre-redact record.exc_text even for non-propagating loggers (uvicorn.error)
+    assert record.exc_text is not None
+    assert pesapal_secret not in record.exc_text
+    assert "[REDACTED]" in record.exc_text
     formatted = JsonLogFormatter().format(record)
     payload = json.loads(formatted)
 

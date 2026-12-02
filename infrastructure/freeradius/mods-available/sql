@@ -23,6 +23,7 @@ sql {
 
     read_clients = yes
     read_groups = yes
+    group_attribute = "SQL-Group"
     delete_stale_sessions = yes
 
     pool {

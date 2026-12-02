@@ -1,10 +1,11 @@
 import hmac
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
@@ -29,6 +30,8 @@ from app.modules.radius.models import (
 )
 
 ACCT_STATUS_TYPES = Literal["Start", "Interim-Update", "Stop"]
+logger = logging.getLogger(__name__)
+MAX_RADACCT_BRIDGE_BATCH_SIZE = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -635,6 +638,288 @@ def ingest_accounting_event(
 
         session.refresh(net_sess)
         return net_sess
+
+
+def sync_radacct_to_network_sessions(
+    session_factory: sessionmaker[Session],
+    *,
+    batch_size: int = 200,
+) -> dict[str, int]:
+    """Idempotently bridge FreeRADIUS `radius.radacct` rows into `network.network_sessions`.
+
+    Security & correctness invariants (M19.2-B4):
+    - Authoritative `tenant_id` and `router_id` are resolved EXCLUSIVELY from trusted
+      `radius.nas` matched on `nasname == host(radacct.nasipaddress)`. Client-supplied
+      or mismatched tenant_ids on `radacct` are NEVER trusted.
+    - Handles Start, Interim-Update, Stop, Stop-before-Start, delayed/out-of-order updates,
+      and repeated runs without reopening CLOSED sessions or double-counting usage aggregates.
+    - Executes strictly as a bounded DB transaction (no external HTTP calls).
+    """
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer.")
+    bounded_limit = min(batch_size, MAX_RADACCT_BRIDGE_BATCH_SIZE)
+
+    scanned = 0
+    created = 0
+    updated = 0
+    closed = 0
+    unchanged = 0
+    skipped_unknown_nas = 0
+    skipped_tenant_mismatch = 0
+
+    with _internal_auth_system_tx(session_factory) as session:
+        # Select only radacct rows that either have no NetworkSession yet or carry newer state.
+        dirty_condition = or_(
+            NetworkSession.id.is_(None),
+            and_(
+                RadAcct.acctstoptime.is_not(None),
+                or_(NetworkSession.status != "CLOSED", NetworkSession.stopped_at.is_(None)),
+            ),
+            and_(RadAcct.acctstarttime.is_not(None), NetworkSession.started_at.is_(None)),
+            and_(
+                RadAcct.acctupdatetime.is_not(None),
+                or_(
+                    NetworkSession.last_interim_at.is_(None),
+                    RadAcct.acctupdatetime > NetworkSession.last_interim_at,
+                ),
+            ),
+            func.coalesce(RadAcct.acctinputoctets, 0) > NetworkSession.input_octets,
+            func.coalesce(RadAcct.acctoutputoctets, 0) > NetworkSession.output_octets,
+            func.coalesce(RadAcct.acctsessiontime, 0) > NetworkSession.session_duration_seconds,
+        )
+
+        # Select ONLY trusted, tenant-matched dirty radacct rows via INNER JOIN on radius.nas
+        # so unknown-NAS or spoofed-tenant rows can NEVER cause head-of-line starvation.
+        candidates = list(
+            session.execute(
+                select(RadAcct, RadiusNas)
+                .join(
+                    RadiusNas,
+                    RadiusNas.nasname == func.host(RadAcct.nasipaddress),
+                )
+                .outerjoin(
+                    NetworkSession,
+                    and_(
+                        NetworkSession.tenant_id == RadiusNas.tenant_id,
+                        NetworkSession.acct_unique_id == RadAcct.acctuniqueid,
+                    ),
+                )
+                .where(
+                    or_(
+                        RadAcct.tenant_id.is_(None),
+                        RadAcct.tenant_id == RadiusNas.tenant_id,
+                    ),
+                    dirty_condition,
+                )
+                .order_by(RadAcct.radacctid.asc())
+                .limit(bounded_limit)
+            ).all()
+        )
+
+        # Report diagnostic skip counts separately without ever blocking legitimate rows.
+        skipped_unknown_nas = int(
+            session.scalar(
+                select(func.count(RadAcct.radacctid))
+                .outerjoin(
+                    RadiusNas,
+                    RadiusNas.nasname == func.host(RadAcct.nasipaddress),
+                )
+                .where(RadiusNas.id.is_(None))
+            )
+            or 0
+        )
+        skipped_tenant_mismatch = int(
+            session.scalar(
+                select(func.count(RadAcct.radacctid))
+                .join(
+                    RadiusNas,
+                    RadiusNas.nasname == func.host(RadAcct.nasipaddress),
+                )
+                .where(
+                    RadAcct.tenant_id.is_not(None),
+                    RadAcct.tenant_id != RadiusNas.tenant_id,
+                )
+            )
+            or 0
+        )
+
+        for radacct, nas in candidates:
+            scanned += 1
+            nas_ip = str(radacct.nasipaddress).split("/", 1)[0]
+
+            if radacct.tenant_id is None:
+                radacct.tenant_id = nas.tenant_id
+
+            raw_in = max(0, int(radacct.acctinputoctets or 0))
+            raw_out = max(0, int(radacct.acctoutputoctets or 0))
+            raw_dur = max(0, int(radacct.acctsessiontime or 0))
+            framed_ip = (
+                str(radacct.framedipaddress).split("/", 1)[0]
+                if radacct.framedipaddress is not None
+                else None
+            )
+            mac_addr = radacct.callingstationid[:32] if radacct.callingstationid else None
+
+            account = session.scalar(
+                select(NetworkAccount).where(
+                    NetworkAccount.tenant_id == nas.tenant_id,
+                    NetworkAccount.username == radacct.username,
+                )
+            )
+
+            net_sess = session.scalar(
+                select(NetworkSession)
+                .where(
+                    NetworkSession.tenant_id == nas.tenant_id,
+                    NetworkSession.acct_unique_id == radacct.acctuniqueid,
+                )
+                .with_for_update()
+            )
+
+            is_new_session = net_sess is None
+            prev_in = 0
+            prev_out = 0
+            prev_dur = 0
+            mutated = False
+            transitioned_to_closed = False
+
+            if net_sess is None:
+                initial_status = "CLOSED" if radacct.acctstoptime is not None else "ACTIVE"
+                net_sess = NetworkSession(
+                    tenant_id=nas.tenant_id,
+                    router_id=nas.router_id,
+                    network_account_id=account.id if account else None,
+                    acct_unique_id=radacct.acctuniqueid,
+                    acct_session_id=radacct.acctsessionid,
+                    username=radacct.username,
+                    nas_ip_address=nas_ip,
+                    framed_ip_address=framed_ip,
+                    mac_address=mac_addr,
+                    status=initial_status,
+                    started_at=radacct.acctstarttime,
+                    last_interim_at=radacct.acctupdatetime,
+                    stopped_at=radacct.acctstoptime,
+                    session_duration_seconds=raw_dur,
+                    input_octets=raw_in,
+                    output_octets=raw_out,
+                    termination_cause=radacct.acctterminatecause,
+                )
+                session.add(net_sess)
+                session.flush()
+                created += 1
+                mutated = True
+                if initial_status == "CLOSED":
+                    closed += 1
+            else:
+                prev_in = net_sess.input_octets
+                prev_out = net_sess.output_octets
+                prev_dur = net_sess.session_duration_seconds
+
+                if radacct.acctstarttime is not None and net_sess.started_at is None:
+                    net_sess.started_at = radacct.acctstarttime
+                    mutated = True
+
+                if radacct.acctupdatetime is not None and (
+                    net_sess.last_interim_at is None
+                    or radacct.acctupdatetime > net_sess.last_interim_at
+                ):
+                    net_sess.last_interim_at = radacct.acctupdatetime
+                    mutated = True
+
+                # Out-of-order guard: never reopen a CLOSED session.
+                if radacct.acctstoptime is not None:
+                    if net_sess.status != "CLOSED":
+                        net_sess.status = "CLOSED"
+                        transitioned_to_closed = True
+                        mutated = True
+                    if net_sess.stopped_at is None:
+                        net_sess.stopped_at = radacct.acctstoptime
+                        mutated = True
+                    if radacct.acctterminatecause and not net_sess.termination_cause:
+                        net_sess.termination_cause = radacct.acctterminatecause
+                        mutated = True
+
+                new_in = max(prev_in, raw_in)
+                new_out = max(prev_out, raw_out)
+                new_dur = max(prev_dur, raw_dur)
+                if new_in != prev_in:
+                    net_sess.input_octets = new_in
+                    mutated = True
+                if new_out != prev_out:
+                    net_sess.output_octets = new_out
+                    mutated = True
+                if new_dur != prev_dur:
+                    net_sess.session_duration_seconds = new_dur
+                    mutated = True
+                if framed_ip and not net_sess.framed_ip_address:
+                    net_sess.framed_ip_address = framed_ip
+                    mutated = True
+                if mac_addr and not net_sess.mac_address:
+                    net_sess.mac_address = mac_addr
+                    mutated = True
+                if net_sess.network_account_id is None and account is not None:
+                    net_sess.network_account_id = account.id
+                    mutated = True
+
+                if mutated:
+                    session.flush()
+                    updated += 1
+                    if transitioned_to_closed:
+                        closed += 1
+                else:
+                    unchanged += 1
+
+            delta_in = max(0, net_sess.input_octets - prev_in)
+            delta_out = max(0, net_sess.output_octets - prev_out)
+            delta_dur = max(0, net_sess.session_duration_seconds - prev_dur)
+
+            if net_sess.network_account_id is not None and (
+                is_new_session or delta_in > 0 or delta_out > 0 or delta_dur > 0
+            ):
+                event_ts = (
+                    radacct.acctstoptime
+                    or radacct.acctupdatetime
+                    or radacct.acctstarttime
+                    or datetime.now(UTC)
+                )
+                period_day = event_ts.astimezone(UTC).date()
+                agg = session.scalar(
+                    select(UsageAggregate)
+                    .where(
+                        UsageAggregate.tenant_id == nas.tenant_id,
+                        UsageAggregate.network_account_id == net_sess.network_account_id,
+                        UsageAggregate.period_date == period_day,
+                    )
+                    .with_for_update()
+                )
+                if agg is None:
+                    agg = UsageAggregate(
+                        tenant_id=nas.tenant_id,
+                        network_account_id=net_sess.network_account_id,
+                        period_date=period_day,
+                        total_input_octets=delta_in,
+                        total_output_octets=delta_out,
+                        total_session_seconds=delta_dur,
+                        session_count=1 if is_new_session else 0,
+                    )
+                    session.add(agg)
+                else:
+                    agg.total_input_octets += delta_in
+                    agg.total_output_octets += delta_out
+                    agg.total_session_seconds += delta_dur
+                    if is_new_session:
+                        agg.session_count += 1
+                session.flush()
+
+    return {
+        "scanned": scanned,
+        "created": created,
+        "updated": updated,
+        "closed": closed,
+        "unchanged": unchanged,
+        "skipped_unknown_nas": skipped_unknown_nas,
+        "skipped_tenant_mismatch": skipped_tenant_mismatch,
+    }
 
 
 def list_tenant_sessions(

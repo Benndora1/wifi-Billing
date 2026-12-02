@@ -32,7 +32,11 @@ class CallbackSecretRedactionFilter(logging.Filter):
                     k: redact_sensitive_urls(v) if isinstance(v, str) else v
                     for k, v in record.args.items()
                 }
-        if isinstance(record.exc_text, str):
+        if record.exc_info and not record.exc_text:
+            record.exc_text = redact_sensitive_urls(
+                logging.Formatter().formatException(record.exc_info)
+            )
+        elif isinstance(record.exc_text, str):
             record.exc_text = redact_sensitive_urls(record.exc_text)
         return True
 

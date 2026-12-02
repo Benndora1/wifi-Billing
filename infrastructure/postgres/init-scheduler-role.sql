@@ -28,7 +28,7 @@ GRANT SELECT (tenant_id, queue_kind, due_at)
     ON public.scheduler_tenant_queue
     TO wiflow_scheduler_definer;
 
--- Prevent the application role from directly enumerating other tenants via SELECT on the queue.
+-- Prevent the application/worker roles from directly enumerating other tenants via SELECT on the queue.
 REVOKE SELECT ON public.scheduler_tenant_queue FROM wiflow;
 
 ALTER FUNCTION public.app_list_tenants_with_pending_outbox(integer)
@@ -41,3 +41,18 @@ REVOKE ALL ON FUNCTION public.app_list_tenants_with_due_subscriptions(integer) F
 
 GRANT EXECUTE ON FUNCTION public.app_list_tenants_with_pending_outbox(integer) TO wiflow;
 GRANT EXECUTE ON FUNCTION public.app_list_tenants_with_due_subscriptions(integer) TO wiflow;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'wiflow_app') THEN
+        REVOKE SELECT ON public.scheduler_tenant_queue FROM wiflow_app;
+        GRANT EXECUTE ON FUNCTION public.app_list_tenants_with_pending_outbox(integer) TO wiflow_app;
+        GRANT EXECUTE ON FUNCTION public.app_list_tenants_with_due_subscriptions(integer) TO wiflow_app;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'wiflow_worker') THEN
+        REVOKE SELECT ON public.scheduler_tenant_queue FROM wiflow_worker;
+        GRANT EXECUTE ON FUNCTION public.app_list_tenants_with_pending_outbox(integer) TO wiflow_worker;
+        GRANT EXECUTE ON FUNCTION public.app_list_tenants_with_due_subscriptions(integer) TO wiflow_worker;
+    END IF;
+END
+$$;

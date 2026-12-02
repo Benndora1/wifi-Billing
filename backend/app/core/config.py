@@ -126,6 +126,9 @@ class Settings(BaseSettings):
     # Milestone 13.3: Opt-in Pesapal verification-job sweeper (disabled by default).
     celery_schedule_m13_pesapal_verification_enabled: bool = False
     celery_schedule_m13_pesapal_verification_interval_seconds: int = 30
+    # Milestone 19.2-B4: Opt-in FreeRADIUS radacct -> network_sessions bridge (disabled by default).
+    celery_schedule_m19_radacct_bridge_enabled: bool = False
+    celery_schedule_m19_radacct_bridge_interval_seconds: int = 30
     # Mandatory production-readiness gate: written Pesapal SaaS direct-merchant approval.
     pesapal_production_saas_approval_granted: bool = False
     # Milestone 13.5: Server-trusted portal base URL and allowed Pesapal return origins.

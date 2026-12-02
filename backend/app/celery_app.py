@@ -47,6 +47,7 @@ from app.modules.monitoring.reconciliation_service import run_tenant_reconciliat
 from app.modules.monitoring.recovery_service import run_tenant_recovery_sweep
 from app.modules.monitoring.worker_lifecycle import attach_celery_lifecycle_hooks
 from app.modules.payments.pesapal_service import process_due_pesapal_verification_jobs
+from app.modules.radius.service import sync_radacct_to_network_sessions
 from app.modules.subscriptions.service import (
     discover_tenants_with_due_subscriptions,
     discover_tenants_with_pending_outbox,
@@ -129,6 +130,15 @@ def create_celery_app(settings: Settings | None = None) -> Celery:
             beat_schedule["sweep-pesapal-verification-jobs"] = {
                 "task": "wiflow.sweep_pesapal_verification_jobs",
                 "schedule": interval,
+            }
+        if app_settings.celery_schedule_m19_radacct_bridge_enabled:
+            bridge_interval = max(
+                5.0,
+                float(app_settings.celery_schedule_m19_radacct_bridge_interval_seconds),
+            )
+            beat_schedule["sync-radacct-sessions"] = {
+                "task": "wiflow.sync_radacct_sessions",
+                "schedule": bridge_interval,
             }
 
     app.conf.update(
@@ -324,6 +334,13 @@ def sweep_pesapal_verification_jobs_task(limit: int = 50) -> dict[str, int]:
         adapter=PesapalAdapter(),
         limit=limit,
     )
+
+
+@celery_app.task(name="wiflow.sync_radacct_sessions")  # type: ignore[misc]
+def sync_radacct_sessions_task(batch_size: int = 200) -> dict[str, int]:
+    """Idempotently bridge `radius.radacct` into `network.network_sessions` (M19.2-B4)."""
+    session_factory = get_session_factory()
+    return sync_radacct_to_network_sessions(session_factory, batch_size=batch_size)
 
 
 def _validate_and_bound_max_items(max_items: int) -> int:
