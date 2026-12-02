@@ -1,6 +1,8 @@
 import type {
   PortalCredentialClaimResponse,
   PortalPaymentStatusResponse,
+  PortalPesapalCheckoutRequest,
+  PortalPesapalCheckoutResponse,
   PortalStkPushRequest,
   PortalStkPushResponse,
   VoucherRedeemResponse,
@@ -12,6 +14,8 @@ export const API_BASE =
 const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
 const MAC_ADDRESS_RE = /^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const SIMPLE_EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+const ALLOWED_PESAPAL_HOSTS = new Set(["cybqa.pesapal.com", "pay.pesapal.com"]);
 
 export class PortalApiError extends Error {
   readonly status: number;
@@ -104,6 +108,29 @@ export function isSafeRedirectUrl(rawUrl: string | null): boolean {
 
 export function isSafeImageUrl(rawUrl: string | null): boolean {
   return isSafeRedirectUrl(rawUrl);
+}
+
+/**
+ * Defense-in-depth validation for Pesapal hosted checkout redirect URLs.
+ * Permits ONLY HTTPS URLs on official Pesapal sandbox (`cybqa.pesapal.com`) or
+ * production (`pay.pesapal.com`) hosts without embedded credentials.
+ */
+export function isSafePesapalRedirectUrl(rawUrl: string | null): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    return ALLOWED_PESAPAL_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeBillingEmail(raw: string): string | null {
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean.length > 320) return null;
+  return SIMPLE_EMAIL_RE.test(clean) ? clean : null;
 }
 
 export function sanitizeHexColor(rawColor: string | null | undefined, fallback = "#0284C7"): string {
@@ -217,6 +244,38 @@ export async function initiatePortalStkPush(
     throw await parseErrorResponse(res, "Unable to start M-Pesa payment.");
   }
   return (await res.json()) as PortalStkPushResponse;
+}
+
+export async function initiatePortalPesapalCheckout(
+  tenantSlug: string,
+  payload: PortalPesapalCheckoutRequest,
+  idempotencyKey: string,
+  signal?: AbortSignal,
+): Promise<PortalPesapalCheckoutResponse> {
+  const res = await fetch(
+    `${API_BASE}/api/v1/portal/${encodeURIComponent(tenantSlug)}/payments/pesapal/checkout`,
+    {
+      method: "POST",
+      cache: "no-store",
+      signal,
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify({
+        internet_package_id: payload.internet_package_id,
+        payer_phone_e164: payload.payer_phone_e164 ?? null,
+        payer_email: payload.payer_email ?? null,
+        callback_url: payload.callback_url,
+        cancellation_url: payload.cancellation_url ?? null,
+        mac_address: payload.mac_address ?? null,
+      }),
+    },
+  );
+  if (!res.ok) {
+    throw await parseErrorResponse(res, "Unable to start Pesapal checkout.");
+  }
+  return (await res.json()) as PortalPesapalCheckoutResponse;
 }
 
 export async function fetchPortalPaymentStatus(

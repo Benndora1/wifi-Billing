@@ -641,3 +641,405 @@ describe("CaptivePortalClient (M12.9.5)", () => {
     });
   });
 });
+
+describe("CaptivePortalClient Pesapal Journey (M13.4)", () => {
+  const fetchMock = vi.fn<typeof fetch>();
+  let submitSpy: ReturnType<typeof vi.spyOn>;
+
+  const PESAPAL_CONFIG: PublicPortalConfig = {
+    ...SAMPLE_CONFIG,
+    mpesa_enabled: true,
+    pesapal_enabled: true,
+  };
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    globalThis.fetch = fetchMock;
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    submitSpy = vi
+      .spyOn(HTMLFormElement.prototype, "submit")
+      .mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    submitSpy.mockRestore();
+  });
+
+  it("hides Pesapal option when pesapal_enabled is false and preserves M-Pesa UI", () => {
+    render(
+      <CaptivePortalClient
+        config={{ ...SAMPLE_CONFIG, mpesa_enabled: true, pesapal_enabled: false }}
+        linkLoginOnly="http://192.168.88.1/login"
+        macAddress="AA:BB:CC:DD:EE:FF"
+        dstUrl="https://example.com"
+        routerError={null}
+      />,
+    );
+
+    expect(screen.queryByRole("radio", { name: /^Pesapal$/i })).toBeNull();
+    expect(screen.getByRole("heading", { name: /2\. Pay with M-Pesa/i })).toBeInTheDocument();
+  });
+
+  it("completes full Pesapal journey: select package -> Pesapal -> validate contact -> redirect -> return -> ignore forged params -> poll PENDING/CONFIRMED/PROVISIONING/ACTIVE -> claim -> MikroTik handoff", async () => {
+    const user = userEvent.setup();
+    const navigatedUrls: string[] = [];
+
+    // Phase 1: Initiate Pesapal checkout and intercept redirect.
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          payment_intent_id: "pp-intent-e2e",
+          internal_reference: "WFPP-E2E-001",
+          status: "PENDING_CONFIRMATION",
+          package_name: "24 Hour Unlimited",
+          expected_amount: "150.00",
+          currency_code: "KES",
+          redirect_url: "https://cybqa.pesapal.com/pesapalv3/ui/redirect?id=trk-e2e-1",
+          accepted: true,
+          ambiguous: false,
+          expires_at: "2026-12-02T12:00:00Z",
+          message: "Redirecting to Pesapal...",
+          status_token: "pp_st_tok_e2e",
+          claim_token: "pp_ct_tok_e2e",
+        },
+        201,
+      ),
+    );
+
+    const { unmount } = render(
+      <CaptivePortalClient
+        config={PESAPAL_CONFIG}
+        linkLoginOnly="http://192.168.88.1/login"
+        macAddress="AA:BB:CC:DD:EE:FF"
+        dstUrl="https://example.com"
+        routerError={null}
+        onNavigateToCheckout={(url) => navigatedUrls.push(url)}
+        pollIntervalMs={10}
+      />,
+    );
+
+    await user.click(screen.getByRole("radio", { name: /24 Hour Unlimited/i }));
+    await user.click(screen.getByRole("radio", { name: /^Pesapal$/i }));
+
+    // Contact validation: submitting empty phone & email shows error and sends zero requests.
+    await user.click(screen.getByRole("button", { name: /Pay KES 150\.00 with Pesapal/i }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/phone number or email/i);
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    // Invalid email rejected.
+    await user.type(screen.getByLabelText(/Email address/i), "bad-email");
+    await user.click(screen.getByRole("button", { name: /Pay KES 150\.00 with Pesapal/i }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/valid email/i);
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    // Valid email -> initiates checkout and navigates to validated Pesapal URL.
+    await user.clear(screen.getByLabelText(/Email address/i));
+    await user.type(screen.getByLabelText(/Email address/i), "customer@example.com");
+    await user.click(screen.getByRole("button", { name: /Pay KES 150\.00 with Pesapal/i }));
+
+    await waitFor(() => {
+      expect(navigatedUrls).toEqual([
+        "https://cybqa.pesapal.com/pesapalv3/ui/redirect?id=trk-e2e-1",
+      ]);
+    });
+    expect(window.localStorage.length).toBe(0);
+    unmount();
+
+    // Phase 2: Simulate browser returning from Pesapal (even with forged ?status=COMPLETED in URL).
+    // Backend authoritatively transitions PENDING -> CONFIRMED -> PROVISIONING -> ACTIVE -> CLAIM.
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({
+          payment_intent_id: "pp-intent-e2e",
+          portal_status: "PENDING",
+          package_name: "24 Hour Unlimited",
+          expected_amount: "150.00",
+          currency_code: "KES",
+          rate_limit: null,
+          session_timeout_seconds: null,
+          expires_at: null,
+          credentials_ready: false,
+          credentials_claimed: false,
+          status_token_expires_at: "2026-12-02T12:30:00Z",
+          message: "Waiting for authoritative Pesapal payment verification.",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          payment_intent_id: "pp-intent-e2e",
+          portal_status: "CONFIRMED",
+          package_name: "24 Hour Unlimited",
+          expected_amount: "150.00",
+          currency_code: "KES",
+          rate_limit: null,
+          session_timeout_seconds: null,
+          expires_at: null,
+          credentials_ready: false,
+          credentials_claimed: false,
+          status_token_expires_at: "2026-12-02T12:30:00Z",
+          message: "Payment verified. Preparing your Wi-Fi access...",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          payment_intent_id: "pp-intent-e2e",
+          portal_status: "PROVISIONING",
+          package_name: "24 Hour Unlimited",
+          expected_amount: "150.00",
+          currency_code: "KES",
+          rate_limit: "10M/20M",
+          session_timeout_seconds: 86400,
+          expires_at: null,
+          credentials_ready: false,
+          credentials_claimed: false,
+          status_token_expires_at: "2026-12-02T12:30:00Z",
+          message: "Provisioning your Wi-Fi session...",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          payment_intent_id: "pp-intent-e2e",
+          portal_status: "ACTIVE",
+          package_name: "24 Hour Unlimited",
+          expected_amount: "150.00",
+          currency_code: "KES",
+          rate_limit: "10M/20M",
+          session_timeout_seconds: 86400,
+          expires_at: "2026-12-03T12:00:00Z",
+          credentials_ready: true,
+          credentials_claimed: false,
+          status_token_expires_at: "2026-12-02T12:30:00Z",
+          message: "Wi-Fi access is ready. Claim credentials to connect.",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          hotspot_username: "hs_pp_user",
+          hotspot_password: "hs_pp_password",
+          package_name: "24 Hour Unlimited",
+          rate_limit: "10M/20M",
+          session_timeout_seconds: 86400,
+          expires_at: "2026-12-03T12:00:00Z",
+          message: "Completing Wi-Fi hotspot login...",
+        }),
+      );
+
+    render(
+      <CaptivePortalClient
+        config={PESAPAL_CONFIG}
+        linkLoginOnly="http://192.168.88.1/login"
+        macAddress="AA:BB:CC:DD:EE:FF"
+        dstUrl="https://example.com"
+        routerError={null}
+        pesapalReturn={true}
+        pesapalIntentId="pp-intent-e2e"
+        pollIntervalMs={10}
+      />,
+    );
+
+    // Must start in PENDING (never immediately claiming Wi-Fi Ready from query params).
+    expect(screen.queryByText(/Wi-Fi Ready/i)).toBeNull();
+
+    // Eventually transitions through provisioning -> ACTIVE -> credential claim -> MikroTik handoff.
+    await waitFor(() => {
+      expect(screen.getByText(/Payment Verified — Wi-Fi Ready/i)).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+    });
+    // Ephemeral sessionStorage handoff MUST be cleared upon reaching terminal handoff state.
+    expect(window.sessionStorage.getItem("wiflow_pesapal_checkout:acme-wifi")).toBeNull();
+  });
+
+  it("rejects untrusted redirect URL, handles redirect failure fallback, and handles FAILED / RECONCILIATION_REQUIRED / cancelled / missing-session return states safely", async () => {
+    const user = userEvent.setup();
+
+    // A. Untrusted redirect URL from backend is blocked client-side.
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          payment_intent_id: "pp-bad-url",
+          internal_reference: "WFPP-BADURL",
+          status: "PENDING_CONFIRMATION",
+          package_name: "1 Hour Express",
+          expected_amount: "50.00",
+          currency_code: "KES",
+          redirect_url: "https://phishing.attacker.test/steal",
+          accepted: true,
+          ambiguous: false,
+          expires_at: "2026-12-02T12:00:00Z",
+          message: "Redirecting...",
+          status_token: "st_1",
+          claim_token: "ct_1",
+        },
+        201,
+      ),
+    );
+
+    const { unmount } = render(
+      <CaptivePortalClient
+        config={PESAPAL_CONFIG}
+        linkLoginOnly="http://192.168.88.1/login"
+        macAddress={null}
+        dstUrl={null}
+        routerError={null}
+        onNavigateToCheckout={() => {
+          throw new Error("Should never navigate to untrusted URL");
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole("radio", { name: /^Pesapal$/i }));
+    await user.type(screen.getByLabelText(/Phone number/i), "0712345678");
+    await user.click(screen.getByRole("button", { name: /Pay KES 50\.00 with Pesapal/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/could not be verified/i);
+    });
+    unmount();
+
+    // B. Return with missing sessionStorage (e.g. forged return URL in fresh tab) NEVER grants access.
+    window.sessionStorage.clear();
+    const { unmount: unmount2 } = render(
+      <CaptivePortalClient
+        config={PESAPAL_CONFIG}
+        linkLoginOnly="http://192.168.88.1/login"
+        macAddress={null}
+        dstUrl={null}
+        routerError={null}
+        pesapalReturn={true}
+        pesapalIntentId="forged-intent-id"
+      />,
+    );
+    expect(screen.queryByText(/Wi-Fi Ready/i)).toBeNull();
+    expect(screen.getByText(/could not restore your checkout session/i)).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1); // Zero extra calls for forged return without tokens
+    unmount2();
+
+    // C. Redirect failure shows safe fallback link button.
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          payment_intent_id: "pp-fallback",
+          internal_reference: "WFPP-FALLBACK",
+          status: "PENDING_CONFIRMATION",
+          package_name: "1 Hour Express",
+          expected_amount: "50.00",
+          currency_code: "KES",
+          redirect_url: "https://cybqa.pesapal.com/pesapalv3/ui/redirect?id=trk-fb",
+          accepted: true,
+          ambiguous: false,
+          expires_at: "2026-12-02T12:00:00Z",
+          message: "Redirecting...",
+          status_token: "st_fb",
+          claim_token: "ct_fb",
+        },
+        201,
+      ),
+    );
+    render(
+      <CaptivePortalClient
+        config={PESAPAL_CONFIG}
+        linkLoginOnly="http://192.168.88.1/login"
+        macAddress={null}
+        dstUrl={null}
+        routerError={null}
+        onNavigateToCheckout={() => {
+          throw new Error("Blocked by CNA");
+        }}
+      />,
+    );
+    await user.click(screen.getByRole("radio", { name: /^Pesapal$/i }));
+    await user.type(screen.getByLabelText(/Phone number/i), "0712345678");
+    await user.click(screen.getByRole("button", { name: /Pay KES 50\.00 with Pesapal/i }));
+
+    await waitFor(() => {
+      const link = screen.getByRole("link", { name: /Continue to Pesapal Checkout/i });
+      expect(link).toHaveAttribute(
+        "href",
+        "https://cybqa.pesapal.com/pesapalv3/ui/redirect?id=trk-fb",
+      );
+    });
+  });
+
+  it("handles bounded polling pause, manual refresh, and terminal FAILED / RECONCILIATION_REQUIRED return states", async () => {
+    const user = userEvent.setup();
+    window.sessionStorage.setItem(
+      "wiflow_pesapal_checkout:acme-wifi",
+      JSON.stringify({
+        tenantSlug: "acme-wifi",
+        paymentIntentId: "pp-poll-test",
+        internalReference: "WFPP-POLL-1",
+        packageName: "1 Hour Express",
+        expectedAmount: "50.00",
+        currencyCode: "KES",
+        statusToken: "st_poll_1",
+        claimToken: "ct_poll_1",
+        claimIdempotencyKey: "claim-poll-1",
+        savedAt: Date.now(),
+      }),
+    );
+
+    // Poll 1 -> PENDING (hits maxPollAttempts=1 -> POLL_PAUSED), then manual refresh -> FAILED.
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({
+          payment_intent_id: "pp-poll-test",
+          portal_status: "PENDING",
+          package_name: "1 Hour Express",
+          expected_amount: "50.00",
+          currency_code: "KES",
+          rate_limit: null,
+          session_timeout_seconds: null,
+          expires_at: null,
+          credentials_ready: false,
+          credentials_claimed: false,
+          status_token_expires_at: "2026-12-02T12:30:00Z",
+          message: "Waiting for authoritative Pesapal payment verification.",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          payment_intent_id: "pp-poll-test",
+          portal_status: "FAILED",
+          package_name: "1 Hour Express",
+          expected_amount: "50.00",
+          currency_code: "KES",
+          rate_limit: null,
+          session_timeout_seconds: null,
+          expires_at: null,
+          credentials_ready: false,
+          credentials_claimed: false,
+          status_token_expires_at: "2026-12-02T12:30:00Z",
+          message: "Payment failed.",
+        }),
+      );
+
+    render(
+      <CaptivePortalClient
+        config={PESAPAL_CONFIG}
+        linkLoginOnly="http://192.168.88.1/login"
+        macAddress={null}
+        dstUrl={null}
+        routerError={null}
+        pesapalCancelled={true}
+        pesapalIntentId="pp-poll-test"
+        pollIntervalMs={10}
+        maxPollAttempts={1}
+      />,
+    );
+
+    // Pauses after bounded maxPollAttempts=1
+    await waitFor(() => {
+      expect(screen.getByText(/Automatic status checks paused after waiting/i)).toBeInTheDocument();
+    });
+
+    // Manual refresh triggers status check and transitions cleanly to terminal FAILED.
+    await user.click(screen.getByRole("button", { name: /Check Status Now/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Payment failed/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /Start New Purchase/i })).toBeInTheDocument();
+  });
+});

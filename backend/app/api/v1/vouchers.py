@@ -6,15 +6,17 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.api.v1.payments import get_payment_adapter
+from app.api.v1.payments import get_payment_adapter, get_pesapal_adapter
 from app.core.config import Settings, get_settings
 from app.db.tenant_context import VerifiedTenantContext
 from app.integrations.payments.base import PaymentProviderAdapter
+from app.integrations.payments.pesapal.adapter import PesapalAdapter
 from app.modules.identity.dependencies import (
     get_db_session_factory,
     require_tenant_permission,
 )
 from app.modules.identity.service import AuthError
+from app.modules.payments.pesapal_service import initiate_portal_pesapal_checkout
 from app.modules.payments.service import (
     claim_portal_credentials,
     get_portal_payment_status,
@@ -24,6 +26,8 @@ from app.modules.vouchers.models import Voucher, VoucherBatch
 from app.modules.vouchers.schemas import (
     PortalCredentialClaimResponse,
     PortalPaymentStatusResponse,
+    PortalPesapalCheckoutRequest,
+    PortalPesapalCheckoutResponse,
     PortalStkPushRequest,
     PortalStkPushResponse,
     PublicPortalConfigResponse,
@@ -207,11 +211,13 @@ def revoke_voucher_endpoint(
 def portal_config_endpoint(
     tenant_slug: str,
     session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    app_settings: Annotated[Settings, Depends(get_settings)],
 ) -> PublicPortalConfigResponse:
     try:
-        tenant, settings, pkg_rows = get_public_portal_config(
+        tenant, settings, pkg_rows, mpesa_enabled, pesapal_enabled = get_public_portal_config(
             session_factory,
             tenant_slug=tenant_slug,
+            app_settings=app_settings,
         )
     except AuthError as exc:
         _raise_http(exc)
@@ -228,6 +234,8 @@ def portal_config_endpoint(
         support_email=settings.support_email if settings else None,
         support_phone_e164=settings.support_phone_e164 if settings else None,
         currency_code=tenant.currency_code,
+        mpesa_enabled=mpesa_enabled,
+        pesapal_enabled=pesapal_enabled,
         packages=[
             PublicPortalPackageResponse(
                 id=pkg.id,
@@ -382,6 +390,116 @@ def portal_initiate_stk_push_endpoint(
         package_name=result.package_name,
         expected_amount=intent.expected_amount,
         currency_code=intent.currency_code,
+        expires_at=intent.expires_at,
+        message=msg,
+        status_token=result.status_token,
+        claim_token=result.claim_token,
+    )
+
+
+@portal_router.post(
+    "/{tenant_slug}/payments/pesapal/checkout",
+    response_model=PortalPesapalCheckoutResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def portal_initiate_pesapal_checkout_endpoint(
+    tenant_slug: str,
+    payload: PortalPesapalCheckoutRequest,
+    request: Request,
+    response: Response,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PesapalAdapter, Depends(get_pesapal_adapter)],
+    throttler: Annotated[PortalPaymentThrottler, Depends(get_portal_payment_throttler)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> PortalPesapalCheckoutResponse:
+    if not idempotency_key or not idempotency_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "MISSING_IDEMPOTENCY_KEY",
+                "message": "Idempotency-Key header is required.",
+            },
+        )
+
+    contact_key = (
+        payload.payer_phone_e164.strip()
+        if payload.payer_phone_e164
+        else (payload.payer_email.strip().lower() if payload.payer_email else "unknown")
+    )
+    throttle_ip = _client_ip(request) or (request.client.host if request.client else "unknown")
+    try:
+        throttled = throttler.is_throttled(
+            client_ip=throttle_ip,
+            tenant_slug=tenant_slug,
+            normalized_phone_e164=contact_key,
+        )
+    except PortalRateLimiterUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "PORTAL_RATE_LIMITER_UNAVAILABLE",
+                "message": str(exc),
+            },
+        ) from exc
+
+    if throttled:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "PORTAL_RATE_LIMITED",
+                "message": "Too many payment initiation attempts. Please wait and try again.",
+            },
+        )
+
+    try:
+        result = initiate_portal_pesapal_checkout(
+            session_factory,
+            settings=settings,
+            adapter=adapter,
+            tenant_slug=tenant_slug,
+            idempotency_key=idempotency_key,
+            internet_package_id=payload.internet_package_id,
+            callback_url=payload.callback_url,
+            cancellation_url=payload.cancellation_url,
+            payer_phone_e164=payload.payer_phone_e164,
+            payer_email=payload.payer_email,
+            mac_address=payload.mac_address,
+            request_id=request.headers.get("X-Request-ID"),
+            client_ip=_client_ip(request),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    intent = result.intent
+    if intent.status == "PENDING_CONFIRMATION" and result.redirect_url:
+        msg = "Redirecting you to Pesapal hosted checkout..."
+    elif intent.status in ("PENDING_CONFIRMATION", "CONFIRMED") and not result.redirect_url:
+        msg = (
+            "This Pesapal checkout request was already submitted. "
+            "Complete payment in your open checkout tab or contact support with your reference."
+        )
+    elif intent.status == "RECONCILIATION_REQUIRED":
+        msg = (
+            "We could not confirm whether Pesapal accepted the checkout request. "
+            "Please wait or contact support with your reference before retrying."
+        )
+    else:
+        msg = intent.failure_reason or "Unable to initiate Pesapal checkout."
+
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    return PortalPesapalCheckoutResponse(
+        payment_intent_id=intent.id,
+        internal_reference=intent.internal_reference,
+        status=intent.status,
+        package_name=result.package_name,
+        expected_amount=intent.expected_amount,
+        currency_code=intent.currency_code,
+        redirect_url=result.redirect_url,
+        accepted=result.accepted,
+        ambiguous=result.ambiguous,
         expires_at=intent.expires_at,
         message=msg,
         status_token=result.status_token,

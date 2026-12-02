@@ -14,9 +14,13 @@ import {
   claimPortalCredentials,
   fetchPortalPaymentStatus,
   generateOpaqueIdempotencyKey,
+  initiatePortalPesapalCheckout,
   initiatePortalStkPush,
   isSafeHotspotLoginUrl,
   isSafeImageUrl,
+  isSafePesapalRedirectUrl,
+  isSafeRedirectUrl,
+  normalizeBillingEmail,
   normalizePhoneToE164,
   PortalApiError,
   redeemPortalVoucher,
@@ -25,9 +29,11 @@ import {
 } from "@/lib/portal-api";
 
 type PortalTab = "mpesa" | "voucher";
+type PaymentMethod = "MPESA" | "PESAPAL";
 
 type PurchasePhase =
   | "IDLE"
+  | "REDIRECTING"
   | "POLLING"
   | "POLL_PAUSED"
   | "CLAIMING"
@@ -40,22 +46,92 @@ type PurchasePhase =
   | "REPLAY_WITHOUT_TOKENS";
 
 interface PurchaseSession {
+  provider: PaymentMethod;
   phase: PurchasePhase;
   paymentIntentId: string;
   internalReference: string;
   packageName: string;
   expectedAmount: string;
   currencyCode: string;
-  /** Strictly in-memory; NEVER persisted to localStorage, sessionStorage, cookies, or URL. */
+  /** Strictly in-memory (or ephemeral same-tab sessionStorage ONLY during Pesapal redirect). */
   statusToken: string | null;
-  /** Strictly in-memory; NEVER persisted to localStorage, sessionStorage, cookies, or URL. */
+  /** Strictly in-memory (or ephemeral same-tab sessionStorage ONLY during Pesapal redirect). */
   claimToken: string | null;
   /** Stable per-purchase claim nonce so bounded lost-response recovery reuses the exact key. */
   claimIdempotencyKey: string;
   portalStatus: string;
   statusMessage: string;
   pollWarning: string | null;
+  redirectUrl?: string | null;
   claimedCredentials: PortalCredentialClaimResponse | null;
+}
+
+interface StoredPesapalHandoff {
+  tenantSlug: string;
+  paymentIntentId: string;
+  internalReference: string;
+  packageName: string;
+  expectedAmount: string;
+  currencyCode: string;
+  statusToken: string;
+  claimToken: string;
+  claimIdempotencyKey: string;
+  savedAt: number;
+}
+
+const PESAPAL_HANDOFF_TTL_MS = 60 * 60 * 1000;
+
+function pesapalHandoffKey(tenantSlug: string): string {
+  return `wiflow_pesapal_checkout:${tenantSlug}`;
+}
+
+function savePesapalHandoff(handoff: StoredPesapalHandoff): void {
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      window.sessionStorage.setItem(
+        pesapalHandoffKey(handoff.tenantSlug),
+        JSON.stringify(handoff),
+      );
+    }
+  } catch {
+    // Ignore storage quota/private-mode restrictions; return page degrades gracefully.
+  }
+}
+
+function loadPesapalHandoff(tenantSlug: string): StoredPesapalHandoff | null {
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) return null;
+    const raw = window.sessionStorage.getItem(pesapalHandoffKey(tenantSlug));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredPesapalHandoff>;
+    if (
+      parsed.tenantSlug !== tenantSlug ||
+      typeof parsed.paymentIntentId !== "string" ||
+      typeof parsed.statusToken !== "string" ||
+      typeof parsed.claimToken !== "string" ||
+      typeof parsed.claimIdempotencyKey !== "string" ||
+      typeof parsed.savedAt !== "number"
+    ) {
+      return null;
+    }
+    if (Date.now() - parsed.savedAt > PESAPAL_HANDOFF_TTL_MS) {
+      clearPesapalHandoff(tenantSlug);
+      return null;
+    }
+    return parsed as StoredPesapalHandoff;
+  } catch {
+    return null;
+  }
+}
+
+function clearPesapalHandoff(tenantSlug: string): void {
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      window.sessionStorage.removeItem(pesapalHandoffKey(tenantSlug));
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
 }
 
 function formatValidity(minutes: number | null): string {
@@ -102,12 +178,14 @@ function progressStepIndex(portalStatus: string, phase: PurchasePhase): number {
   return 0;
 }
 
-const PROGRESS_STEPS = [
-  "M-Pesa Prompt",
-  "Payment Verified",
-  "Activating Wi-Fi",
-  "Connecting",
-] as const;
+function getProgressSteps(provider: PaymentMethod): readonly [string, string, string, string] {
+  return [
+    provider === "PESAPAL" ? "Pesapal Checkout" : "M-Pesa Prompt",
+    "Payment Verified",
+    "Activating Wi-Fi",
+    "Connecting",
+  ] as const;
+}
 
 export default function CaptivePortalClient({
   config,
@@ -115,6 +193,10 @@ export default function CaptivePortalClient({
   macAddress,
   dstUrl,
   routerError,
+  pesapalReturn = false,
+  pesapalCancelled = false,
+  pesapalIntentId = null,
+  onNavigateToCheckout,
   pollIntervalMs = 2500,
   maxPollAttempts = 360,
   maxConsecutivePollErrors = 5,
@@ -124,12 +206,24 @@ export default function CaptivePortalClient({
   macAddress: string | null;
   dstUrl: string | null;
   routerError: string | null;
+  pesapalReturn?: boolean;
+  pesapalCancelled?: boolean;
+  pesapalIntentId?: string | null;
+  onNavigateToCheckout?: (url: string) => void;
   pollIntervalMs?: number;
   maxPollAttempts?: number;
   maxConsecutivePollErrors?: number;
 }) {
   const hasPackages = config.packages.length > 0;
+  const mpesaAvailable = config.mpesa_enabled !== false;
+  const pesapalAvailable = config.pesapal_enabled === true;
+  const defaultMethod: PaymentMethod = mpesaAvailable
+    ? "MPESA"
+    : pesapalAvailable
+      ? "PESAPAL"
+      : "MPESA";
   const [activeTab, setActiveTab] = useState<PortalTab>(hasPackages ? "mpesa" : "voucher");
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(defaultMethod);
 
   // Voucher state
   const [code, setCode] = useState("");
@@ -137,20 +231,25 @@ export default function CaptivePortalClient({
   const [voucherLoading, setVoucherLoading] = useState(false);
   const [redeemed, setRedeemed] = useState<VoucherRedeemResponse | null>(null);
 
-  // M-Pesa checkout state
+  // Package checkout state (M-Pesa & Pesapal)
   const [selectedPackageId, setSelectedPackageId] = useState<string>(
     config.packages[0]?.id ?? "",
   );
   const [mpesaPhone, setMpesaPhone] = useState("");
+  const [pesapalPhone, setPesapalPhone] = useState("");
+  const [pesapalEmail, setPesapalEmail] = useState("");
   const [stkSubmitting, setStkSubmitting] = useState(false);
+  const [pesapalSubmitting, setPesapalSubmitting] = useState(false);
   const [purchase, setPurchase] = useState<PurchaseSession | null>(null);
   const [pollRestartNonce, setPollRestartNonce] = useState(0);
 
   // Shared error banner
   const [error, setError] = useState<string | null>(routerError);
 
-  // Stable STK Idempotency-Key per (packageId, normalizedPhone, mac) attempt
+  // Stable Idempotency-Keys per logical checkout attempt
   const stkIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
+  const pesapalIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
+  const pesapalReturnHandledRef = useRef(false);
   const mountedRef = useRef(true);
   const sessionGenRef = useRef(0);
   const pollTimerRef = useRef<number | null>(null);
@@ -202,15 +301,89 @@ export default function CaptivePortalClient({
       sessionGenRef.current += 1;
       abortActiveRequests();
       stkIdempotencyRef.current = null;
+      pesapalIdempotencyRef.current = null;
+      pesapalReturnHandledRef.current = false;
       pollAttemptsRef.current = 0;
       consecutivePollErrorsRef.current = 0;
       setPurchase(null);
       setRedeemed(null);
       setSelectedPackageId(config.packages[0]?.id ?? "");
       setActiveTab(config.packages.length > 0 ? "mpesa" : "voucher");
+      setPaymentMethod(defaultMethod);
       setError(routerError);
     }
-  }, [abortActiveRequests, config.packages, config.tenant_slug, routerError]);
+  }, [abortActiveRequests, config.packages, config.tenant_slug, defaultMethod, routerError]);
+
+  // Clear ephemeral Pesapal handoff from sessionStorage once a terminal phase is reached.
+  useEffect(() => {
+    if (
+      purchase &&
+      purchase.provider === "PESAPAL" &&
+      (purchase.phase === "CLAIMED_HANDOFF" ||
+        purchase.phase === "ALREADY_CLAIMED" ||
+        purchase.phase === "FAILED" ||
+        purchase.phase === "TOKEN_EXPIRED" ||
+        purchase.phase === "RECONCILIATION_REQUIRED")
+    ) {
+      clearPesapalHandoff(config.tenant_slug);
+    }
+  }, [config.tenant_slug, purchase]);
+
+  // Resume authoritative polling when returning from Pesapal hosted checkout.
+  // Never trusts browser query parameters as payment confirmation.
+  useEffect(() => {
+    if ((!pesapalReturn && !pesapalCancelled) || pesapalReturnHandledRef.current) {
+      return;
+    }
+    pesapalReturnHandledRef.current = true;
+
+    const stored = loadPesapalHandoff(config.tenant_slug);
+    if (!stored || (pesapalIntentId && stored.paymentIntentId !== pesapalIntentId)) {
+      setPurchase({
+        provider: "PESAPAL",
+        phase: "REPLAY_WITHOUT_TOKENS",
+        paymentIntentId: pesapalIntentId || "",
+        internalReference: pesapalIntentId ? pesapalIntentId.slice(0, 12) : "Unavailable",
+        packageName: "Pesapal Wi-Fi Package",
+        expectedAmount: "",
+        currencyCode: config.currency_code,
+        statusToken: null,
+        claimToken: null,
+        claimIdempotencyKey: generateOpaqueIdempotencyKey("claim"),
+        portalStatus: "PENDING",
+        statusMessage: pesapalCancelled
+          ? "You returned from Pesapal checkout, but this browser tab no longer has the active session tokens. If you completed payment, contact support with your Pesapal receipt."
+          : "We could not restore your checkout session in this browser tab. Payments are verified server-side; if you were charged, contact support before paying again.",
+        pollWarning: null,
+        claimedCredentials: null,
+      });
+      return;
+    }
+
+    sessionGenRef.current += 1;
+    pollAttemptsRef.current = 0;
+    consecutivePollErrorsRef.current = 0;
+    setActiveTab("mpesa");
+    setPaymentMethod("PESAPAL");
+    setPurchase({
+      provider: "PESAPAL",
+      phase: "POLLING",
+      paymentIntentId: stored.paymentIntentId,
+      internalReference: stored.internalReference,
+      packageName: stored.packageName,
+      expectedAmount: stored.expectedAmount,
+      currencyCode: stored.currencyCode,
+      statusToken: stored.statusToken,
+      claimToken: stored.claimToken,
+      claimIdempotencyKey: stored.claimIdempotencyKey,
+      portalStatus: "PENDING",
+      statusMessage: pesapalCancelled
+        ? "You returned from Pesapal checkout before completion. Checking authoritative payment status with Pesapal..."
+        : "Returned from Pesapal. Checking authoritative payment verification status...",
+      pollWarning: null,
+      claimedCredentials: null,
+    });
+  }, [config.currency_code, config.tenant_slug, pesapalCancelled, pesapalIntentId, pesapalReturn]);
 
   const executeClaim = useCallback(
     async (
@@ -376,7 +549,9 @@ export default function CaptivePortalClient({
                 phase: "POLL_PAUSED",
                 pollWarning: null,
                 statusMessage:
-                  "Automatic status checks paused after waiting. Tap Check Status Now if you completed M-Pesa payment.",
+                  prev.provider === "PESAPAL"
+                    ? "Automatic status checks paused after waiting. Tap Check Status Now if you completed your Pesapal payment."
+                    : "Automatic status checks paused after waiting. Tap Check Status Now if you completed M-Pesa payment.",
               }
             : prev,
         );
@@ -507,7 +682,9 @@ export default function CaptivePortalClient({
                   claimToken: null,
                   pollWarning: null,
                   statusMessage:
-                    "Your payment status session expired. If you already paid via M-Pesa, contact support with your reference.",
+                    prev.provider === "PESAPAL"
+                      ? "Your payment status session expired. If you already paid via Pesapal, contact support with your reference."
+                      : "Your payment status session expired. If you already paid via M-Pesa, contact support with your reference.",
                 }
               : prev,
           );
@@ -629,10 +806,219 @@ export default function CaptivePortalClient({
     sessionGenRef.current += 1;
     abortActiveRequests();
     stkIdempotencyRef.current = null;
+    pesapalIdempotencyRef.current = null;
+    clearPesapalHandoff(config.tenant_slug);
     pollAttemptsRef.current = 0;
     consecutivePollErrorsRef.current = 0;
     setPurchase(null);
     setError(null);
+  }
+
+  function buildPesapalReturnUrl(cancelled: boolean): string {
+    const origin =
+      typeof window !== "undefined" && window.location?.origin
+        ? window.location.origin
+        : "https://portal.wiflow.local";
+    const url = new URL(`/p/${encodeURIComponent(config.tenant_slug)}`, origin);
+    url.searchParams.set(cancelled ? "pesapal_cancelled" : "pesapal_return", "1");
+    if (safeLoginUrl) url.searchParams.set("link-login-only", safeLoginUrl);
+    if (safeMacAddress) url.searchParams.set("mac", safeMacAddress);
+    if (dstUrl && isSafeRedirectUrl(dstUrl)) url.searchParams.set("dst", dstUrl);
+    return url.toString();
+  }
+
+  async function handlePesapalSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    if (pesapalSubmitting || !pesapalAvailable) return;
+    setError(null);
+
+    if (!selectedPackage) {
+      setError("Please select an internet package first.");
+      return;
+    }
+
+    const rawPhone = pesapalPhone.trim();
+    const rawEmail = pesapalEmail.trim();
+    const normalizedPhone = rawPhone ? normalizePhoneToE164(rawPhone) : null;
+    const normalizedEmail = rawEmail ? normalizeBillingEmail(rawEmail) : null;
+
+    if (rawPhone && !normalizedPhone) {
+      setError("Enter a valid mobile number (e.g. 0712345678 or +254712345678).");
+      return;
+    }
+    if (rawEmail && !normalizedEmail) {
+      setError("Enter a valid email address (e.g. name@example.com).");
+      return;
+    }
+    if (!normalizedPhone && !normalizedEmail) {
+      setError("Provide your phone number or email address to continue to Pesapal.");
+      return;
+    }
+
+    const signature = `${selectedPackage.id}|${normalizedPhone || ""}|${normalizedEmail || ""}|${safeMacAddress || ""}`;
+    if (!pesapalIdempotencyRef.current || pesapalIdempotencyRef.current.signature !== signature) {
+      pesapalIdempotencyRef.current = {
+        signature,
+        key: generateOpaqueIdempotencyKey("pesapal"),
+      };
+    }
+    const idempotencyKey = pesapalIdempotencyRef.current.key;
+
+    sessionGenRef.current += 1;
+    const expectedGen = sessionGenRef.current;
+    pollAttemptsRef.current = 0;
+    consecutivePollErrorsRef.current = 0;
+
+    setPesapalSubmitting(true);
+    try {
+      const res = await initiatePortalPesapalCheckout(
+        config.tenant_slug,
+        {
+          internet_package_id: selectedPackage.id,
+          payer_phone_e164: normalizedPhone,
+          payer_email: normalizedEmail,
+          callback_url: buildPesapalReturnUrl(false),
+          cancellation_url: buildPesapalReturnUrl(true),
+          mac_address: safeMacAddress,
+        },
+        idempotencyKey,
+      );
+      if (!mountedRef.current || expectedGen !== sessionGenRef.current) return;
+
+      const claimIdempotencyKey = generateOpaqueIdempotencyKey("claim");
+
+      if (res.status === "RECONCILIATION_REQUIRED" || res.ambiguous) {
+        setPurchase({
+          provider: "PESAPAL",
+          phase: "RECONCILIATION_REQUIRED",
+          paymentIntentId: res.payment_intent_id,
+          internalReference: res.internal_reference,
+          packageName: res.package_name,
+          expectedAmount: res.expected_amount,
+          currencyCode: res.currency_code,
+          statusToken: null,
+          claimToken: null,
+          claimIdempotencyKey,
+          portalStatus: "RECONCILIATION_REQUIRED",
+          statusMessage: res.message,
+          pollWarning: null,
+          claimedCredentials: null,
+        });
+        return;
+      }
+
+      if (!res.accepted || res.status === "FAILED" || res.status === "EXPIRED") {
+        pesapalIdempotencyRef.current = null;
+        setPurchase({
+          provider: "PESAPAL",
+          phase: "FAILED",
+          paymentIntentId: res.payment_intent_id,
+          internalReference: res.internal_reference,
+          packageName: res.package_name,
+          expectedAmount: res.expected_amount,
+          currencyCode: res.currency_code,
+          statusToken: null,
+          claimToken: null,
+          claimIdempotencyKey,
+          portalStatus: "FAILED",
+          statusMessage: res.message,
+          pollWarning: null,
+          claimedCredentials: null,
+        });
+        return;
+      }
+
+      if (!res.status_token || !res.claim_token) {
+        setPurchase({
+          provider: "PESAPAL",
+          phase: "REPLAY_WITHOUT_TOKENS",
+          paymentIntentId: res.payment_intent_id,
+          internalReference: res.internal_reference,
+          packageName: res.package_name,
+          expectedAmount: res.expected_amount,
+          currencyCode: res.currency_code,
+          statusToken: null,
+          claimToken: null,
+          claimIdempotencyKey,
+          portalStatus: "PENDING",
+          statusMessage:
+            "This Pesapal checkout was already started. Complete payment in your open checkout tab or contact support with your reference.",
+          pollWarning: null,
+          claimedCredentials: null,
+        });
+        return;
+      }
+
+      if (!isSafePesapalRedirectUrl(res.redirect_url)) {
+        setError(
+          "The payment redirect URL could not be verified as an official Pesapal checkout page. Please contact hotspot support.",
+        );
+        return;
+      }
+
+      savePesapalHandoff({
+        tenantSlug: config.tenant_slug,
+        paymentIntentId: res.payment_intent_id,
+        internalReference: res.internal_reference,
+        packageName: res.package_name,
+        expectedAmount: res.expected_amount,
+        currencyCode: res.currency_code,
+        statusToken: res.status_token,
+        claimToken: res.claim_token,
+        claimIdempotencyKey,
+        savedAt: Date.now(),
+      });
+
+      setPurchase({
+        provider: "PESAPAL",
+        phase: "REDIRECTING",
+        paymentIntentId: res.payment_intent_id,
+        internalReference: res.internal_reference,
+        packageName: res.package_name,
+        expectedAmount: res.expected_amount,
+        currencyCode: res.currency_code,
+        statusToken: res.status_token,
+        claimToken: res.claim_token,
+        claimIdempotencyKey,
+        portalStatus: "PENDING",
+        statusMessage: "Redirecting to Pesapal secure hosted checkout...",
+        pollWarning: null,
+        redirectUrl: res.redirect_url,
+        claimedCredentials: null,
+      });
+
+      try {
+        if (onNavigateToCheckout) {
+          onNavigateToCheckout(res.redirect_url!);
+        } else {
+          window.location.assign(res.redirect_url!);
+        }
+      } catch {
+        setPurchase((prev) =>
+          prev
+            ? {
+                ...prev,
+                phase: "REDIRECTING",
+                pollWarning:
+                  "Automatic redirect was blocked by your browser. Tap Continue to Pesapal Checkout below.",
+              }
+            : prev,
+        );
+      }
+    } catch (err) {
+      if (!mountedRef.current || expectedGen !== sessionGenRef.current) return;
+      if (err instanceof PortalApiError) {
+        setError(err.message);
+      } else {
+        setError(
+          "Network error while starting Pesapal checkout. Tap Continue to Pesapal again to safely retry.",
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setPesapalSubmitting(false);
+      }
+    }
   }
 
   async function handleMpesaSubmit(event: React.FormEvent) {
@@ -682,6 +1068,7 @@ export default function CaptivePortalClient({
 
       if (res.status === "RECONCILIATION_REQUIRED") {
         setPurchase({
+          provider: "MPESA",
           phase: "RECONCILIATION_REQUIRED",
           paymentIntentId: res.payment_intent_id,
           internalReference: res.internal_reference,
@@ -703,6 +1090,7 @@ export default function CaptivePortalClient({
         // Allow a fresh initiation on next attempt
         stkIdempotencyRef.current = null;
         setPurchase({
+          provider: "MPESA",
           phase: "FAILED",
           paymentIntentId: res.payment_intent_id,
           internalReference: res.internal_reference,
@@ -723,6 +1111,7 @@ export default function CaptivePortalClient({
       if (!res.status_token || !res.claim_token) {
         // Idempotency-Key replay does not re-issue plaintext tokens.
         setPurchase({
+          provider: "MPESA",
           phase: "REPLAY_WITHOUT_TOKENS",
           paymentIntentId: res.payment_intent_id,
           internalReference: res.internal_reference,
@@ -742,6 +1131,7 @@ export default function CaptivePortalClient({
       }
 
       setPurchase({
+        provider: "MPESA",
         phase: "POLLING",
         paymentIntentId: res.payment_intent_id,
         internalReference: res.internal_reference,
@@ -924,7 +1314,7 @@ export default function CaptivePortalClient({
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            Buy with M-Pesa
+            {pesapalAvailable ? "Buy Wi-Fi Package" : "Buy with M-Pesa"}
           </button>
           <button
             type="button"
@@ -1012,12 +1402,13 @@ export default function CaptivePortalClient({
           </div>
 
           {/* Step progress bar for active payment/provisioning */}
-          {(purchase.phase === "POLLING" ||
+          {(purchase.phase === "REDIRECTING" ||
+            purchase.phase === "POLLING" ||
             purchase.phase === "POLL_PAUSED" ||
             purchase.phase === "CLAIMING" ||
             purchase.phase === "CLAIM_RETRYABLE") && (
             <ol aria-label="Payment progress" className="mt-4 grid grid-cols-4 gap-1.5">
-              {PROGRESS_STEPS.map((label, idx) => {
+              {getProgressSteps(purchase.provider).map((label, idx) => {
                 const currentIdx = progressStepIndex(purchase.portalStatus, purchase.phase);
                 const done = idx < currentIdx;
                 const active = idx === currentIdx;
@@ -1060,8 +1451,9 @@ export default function CaptivePortalClient({
             <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
               <p className="font-semibold">Do not pay again yet.</p>
               <p className="mt-1">
-                Check your phone for an M-Pesa prompt or confirmation SMS. If money was deducted,
-                share reference{" "}
+                {purchase.provider === "PESAPAL"
+                  ? "Check your Pesapal confirmation receipt or bank/mobile-money SMS. If money was deducted, share reference "
+                  : "Check your phone for an M-Pesa prompt or confirmation SMS. If money was deducted, share reference "}
                 <span className="font-mono font-semibold">{purchase.internalReference}</span> with
                 hotspot support{supportLine ? ` (${supportLine})` : ""}.
               </p>
@@ -1078,6 +1470,19 @@ export default function CaptivePortalClient({
             )}
 
           <div className="mt-4 flex flex-col gap-2">
+            {purchase.phase === "REDIRECTING" &&
+              purchase.redirectUrl &&
+              isSafePesapalRedirectUrl(purchase.redirectUrl) && (
+                <a
+                  href={purchase.redirectUrl}
+                  rel="noopener noreferrer"
+                  style={{ backgroundColor: brandColor }}
+                  className="w-full rounded-lg px-4 py-2.5 text-center text-sm font-semibold text-white"
+                >
+                  Continue to Pesapal Checkout
+                </a>
+              )}
+
             {(purchase.phase === "POLLING" || purchase.phase === "POLL_PAUSED") && (
               <button
                 type="button"
@@ -1126,7 +1531,9 @@ export default function CaptivePortalClient({
                 onClick={handleResetPurchase}
                 className="w-full rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
-                Start New Purchase (Only if No M-Pesa Payment Was Made)
+                {purchase.provider === "PESAPAL"
+                  ? "Start New Purchase (Only if No Pesapal Payment Was Made)"
+                  : "Start New Purchase (Only if No M-Pesa Payment Was Made)"}
               </button>
             )}
           </div>
@@ -1185,51 +1592,170 @@ export default function CaptivePortalClient({
           </div>
 
           {selectedPackage && (
-            <form
-              onSubmit={handleMpesaSubmit}
-              className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm"
-            >
-              <h2 className="text-sm font-semibold text-slate-900">2. Pay with M-Pesa</h2>
-              <p className="mt-1 text-xs text-slate-600">
-                Enter your M-Pesa phone number. You will receive an STK Push prompt for{" "}
-                <span className="font-semibold text-slate-900">
-                  {selectedPackage.currency_code} {selectedPackage.price}
-                </span>
-                .
-              </p>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+              {pesapalAvailable && mpesaAvailable && (
+                <div className="mb-4">
+                  <p className="text-xs font-semibold text-slate-700">Payment Method</p>
+                  <div
+                    role="radiogroup"
+                    aria-label="Payment method"
+                    className="mt-2 grid grid-cols-2 gap-2"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={paymentMethod === "MPESA"}
+                      onClick={() => {
+                        setPaymentMethod("MPESA");
+                        setError(null);
+                      }}
+                      className={`rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                        paymentMethod === "MPESA"
+                          ? "border-sky-600 bg-sky-50 text-sky-900 ring-1 ring-sky-600"
+                          : "border-slate-200 bg-white text-slate-700 hover:border-slate-300"
+                      }`}
+                    >
+                      M-Pesa STK Push
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={paymentMethod === "PESAPAL"}
+                      onClick={() => {
+                        setPaymentMethod("PESAPAL");
+                        setError(null);
+                      }}
+                      className={`rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                        paymentMethod === "PESAPAL"
+                          ? "border-sky-600 bg-sky-50 text-sky-900 ring-1 ring-sky-600"
+                          : "border-slate-200 bg-white text-slate-700 hover:border-slate-300"
+                      }`}
+                    >
+                      Pesapal
+                    </button>
+                  </div>
+                </div>
+              )}
 
-              <div className="mt-3">
-                <label
-                  htmlFor="mpesaPhone"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  M-Pesa phone number
-                </label>
-                <input
-                  id="mpesaPhone"
-                  type="tel"
-                  inputMode="tel"
-                  autoComplete="tel"
-                  required
-                  placeholder="0712345678 or +254712345678"
-                  value={mpesaPhone}
-                  onChange={(e) => setMpesaPhone(e.target.value)}
-                  disabled={stkSubmitting}
-                  className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
-                />
-              </div>
+              {!mpesaAvailable && !pesapalAvailable ? (
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Online Payment Currently Unavailable
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-600">
+                    Online payment methods are not enabled for this hotspot yet. Switch to Redeem
+                    Voucher if you have a voucher code, or contact hotspot support.
+                  </p>
+                </div>
+              ) : paymentMethod === "PESAPAL" && pesapalAvailable ? (
+                <form onSubmit={handlePesapalSubmit} noValidate>
+                  <h2 className="text-sm font-semibold text-slate-900">2. Pay with Pesapal</h2>
+                  <p className="mt-1 text-xs text-slate-600">
+                    You will be redirected to Pesapal secure hosted checkout for{" "}
+                    <span className="font-semibold text-slate-900">
+                      {selectedPackage.currency_code} {selectedPackage.price}
+                    </span>
+                    . Provide your phone number or email address below.
+                  </p>
 
-              <button
-                type="submit"
-                disabled={stkSubmitting}
-                style={{ backgroundColor: brandColor }}
-                className="mt-4 w-full rounded-lg px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:opacity-95 disabled:opacity-50"
-              >
-                {stkSubmitting
-                  ? "Sending M-Pesa prompt..."
-                  : `Pay ${selectedPackage.currency_code} ${selectedPackage.price} with M-Pesa`}
-              </button>
-            </form>
+                  <div className="mt-3 space-y-3">
+                    <div>
+                      <label
+                        htmlFor="pesapalPhone"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Phone number (optional if email provided)
+                      </label>
+                      <input
+                        id="pesapalPhone"
+                        type="tel"
+                        inputMode="tel"
+                        autoComplete="tel"
+                        placeholder="0712345678 or +254712345678"
+                        value={pesapalPhone}
+                        onChange={(e) => setPesapalPhone(e.target.value)}
+                        disabled={pesapalSubmitting}
+                        className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="pesapalEmail"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Email address (optional if phone provided)
+                      </label>
+                      <input
+                        id="pesapalEmail"
+                        type="email"
+                        inputMode="email"
+                        autoComplete="email"
+                        placeholder="you@example.com"
+                        value={pesapalEmail}
+                        onChange={(e) => setPesapalEmail(e.target.value)}
+                        disabled={pesapalSubmitting}
+                        className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={pesapalSubmitting}
+                    style={{ backgroundColor: brandColor }}
+                    className="mt-4 w-full rounded-lg px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:opacity-95 disabled:opacity-50"
+                  >
+                    {pesapalSubmitting
+                      ? "Preparing Pesapal checkout..."
+                      : `Pay ${selectedPackage.currency_code} ${selectedPackage.price} with Pesapal`}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleMpesaSubmit}>
+                  <h2 className="text-sm font-semibold text-slate-900">2. Pay with M-Pesa</h2>
+                  <p className="mt-1 text-xs text-slate-600">
+                    Enter your M-Pesa phone number. You will receive an STK Push prompt for{" "}
+                    <span className="font-semibold text-slate-900">
+                      {selectedPackage.currency_code} {selectedPackage.price}
+                    </span>
+                    .
+                  </p>
+
+                  <div className="mt-3">
+                    <label
+                      htmlFor="mpesaPhone"
+                      className="block text-xs font-medium text-slate-700"
+                    >
+                      M-Pesa phone number
+                    </label>
+                    <input
+                      id="mpesaPhone"
+                      type="tel"
+                      inputMode="tel"
+                      autoComplete="tel"
+                      required
+                      placeholder="0712345678 or +254712345678"
+                      value={mpesaPhone}
+                      onChange={(e) => setMpesaPhone(e.target.value)}
+                      disabled={stkSubmitting}
+                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={stkSubmitting}
+                    style={{ backgroundColor: brandColor }}
+                    className="mt-4 w-full rounded-lg px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:opacity-95 disabled:opacity-50"
+                  >
+                    {stkSubmitting
+                      ? "Sending M-Pesa prompt..."
+                      : `Pay ${selectedPackage.currency_code} ${selectedPackage.price} with M-Pesa`}
+                  </button>
+                </form>
+              )}
+            </div>
           )}
         </section>
       )}

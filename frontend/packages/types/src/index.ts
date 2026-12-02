@@ -127,6 +127,8 @@ export interface PublicPortalConfig {
   support_email: string | null;
   support_phone_e164: string | null;
   currency_code: string;
+  mpesa_enabled?: boolean;
+  pesapal_enabled?: boolean;
   packages: PublicPortalPackage[];
 }
 
@@ -201,6 +203,33 @@ export interface PortalCredentialClaimResponse {
   session_timeout_seconds: number | null;
   expires_at: string | null;
   message: string;
+}
+
+export interface PortalPesapalCheckoutRequest {
+  internet_package_id: string;
+  payer_phone_e164?: string | null;
+  payer_email?: string | null;
+  callback_url: string;
+  cancellation_url?: string | null;
+  mac_address?: string | null;
+}
+
+export interface PortalPesapalCheckoutResponse {
+  payment_intent_id: string;
+  internal_reference: string;
+  status: PortalIntentStatus | string;
+  package_name: string;
+  expected_amount: string;
+  currency_code: string;
+  redirect_url: string | null;
+  accepted: boolean;
+  ambiguous: boolean;
+  expires_at: string;
+  message: string;
+  /** Ephemeral status polling token returned ONLY on initial creation. */
+  status_token: string | null;
+  /** Ephemeral credential claim token returned ONLY on initial creation. */
+  claim_token: string | null;
 }
 
 // ---------------------------------------------------------------------------

@@ -73,6 +73,8 @@ class PublicPortalConfigResponse(BaseModel):
     support_email: str | None
     support_phone_e164: str | None
     currency_code: str
+    mpesa_enabled: bool = True
+    pesapal_enabled: bool = False
     packages: list[PublicPortalPackageResponse]
 
 
@@ -159,3 +161,48 @@ class PortalCredentialClaimResponse(BaseModel):
     session_timeout_seconds: int | None = None
     expires_at: datetime | None = None
     message: str
+
+
+class PortalPesapalCheckoutRequest(BaseModel):
+    """Public captive-portal Pesapal hosted checkout request.
+
+    Strictly forbids extra fields so client-supplied price, currency, gateway_account_id,
+    tenant_id, or customer_id can never be accepted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    internet_package_id: UUID
+    payer_phone_e164: str | None = Field(
+        default=None, max_length=20, pattern=r"^\+[1-9]\d{6,14}$"
+    )
+    payer_email: str | None = Field(default=None, min_length=5, max_length=320)
+    callback_url: str = Field(min_length=8, max_length=500)
+    cancellation_url: str | None = Field(default=None, max_length=500)
+    mac_address: str | None = Field(
+        default=None,
+        max_length=32,
+        pattern=r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$",
+    )
+
+
+class PortalPesapalCheckoutResponse(BaseModel):
+    """Minimal safe public response for captive-portal Pesapal checkout initiation.
+
+    Never exposes customer_id, gateway_account_id, Pesapal credentials, callback secrets,
+    or access tokens. `status_token` and `claim_token` are returned ONLY on initial creation.
+    """
+
+    payment_intent_id: UUID
+    internal_reference: str
+    status: str
+    package_name: str
+    expected_amount: Decimal
+    currency_code: str
+    redirect_url: str | None = None
+    accepted: bool
+    ambiguous: bool = False
+    expires_at: datetime
+    message: str
+    status_token: str | None = None
+    claim_token: str | None = None

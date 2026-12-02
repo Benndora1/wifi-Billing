@@ -3,10 +3,13 @@ import { describe, expect, it, vi } from "vitest";
 import {
   claimPortalCredentials,
   fetchPortalPaymentStatus,
+  initiatePortalPesapalCheckout,
   initiatePortalStkPush,
   isSafeHotspotLoginUrl,
   isSafeImageUrl,
+  isSafePesapalRedirectUrl,
   isSafeRedirectUrl,
+  normalizeBillingEmail,
   normalizePhoneToE164,
   PortalApiError,
   sanitizeHexColor,
@@ -163,5 +166,61 @@ describe("portal-api helpers", () => {
       "claim-idem-1",
     );
     expect(claimInit?.signal).toBe(ac.signal);
+  });
+
+  it("validates Pesapal redirect URLs, billing email, and sends strict Pesapal checkout payload (M13.4)", async () => {
+    expect(isSafePesapalRedirectUrl("https://cybqa.pesapal.com/pesapalv3/ui/redirect?id=1")).toBe(
+      true,
+    );
+    expect(isSafePesapalRedirectUrl("https://pay.pesapal.com/pesapalv3/ui/redirect?id=2")).toBe(
+      true,
+    );
+    expect(isSafePesapalRedirectUrl("http://cybqa.pesapal.com/pesapalv3/ui/redirect")).toBe(false);
+    expect(isSafePesapalRedirectUrl("https://evil.pesapal.com.attacker.test/phish")).toBe(false);
+    expect(isSafePesapalRedirectUrl("https://user:pass@pay.pesapal.com/redirect")).toBe(false);
+    expect(isSafePesapalRedirectUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafePesapalRedirectUrl(null)).toBe(false);
+
+    expect(normalizeBillingEmail("  User@Example.COM ")).toBe("user@example.com");
+    expect(normalizeBillingEmail("not-an-email")).toBeNull();
+    expect(normalizeBillingEmail("")).toBeNull();
+
+    const fetchMock = vi.fn<typeof fetch>();
+    globalThis.fetch = fetchMock;
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          payment_intent_id: "pp-intent-1",
+          internal_reference: "WFPP-1234",
+          status: "PENDING_CONFIRMATION",
+          package_name: "1 Hour Express",
+          expected_amount: "50.00",
+          currency_code: "KES",
+          redirect_url: "https://cybqa.pesapal.com/pesapalv3/ui/redirect?id=trk-1",
+          accepted: true,
+          ambiguous: false,
+          expires_at: "2026-12-02T12:00:00Z",
+          message: "Redirecting...",
+          status_token: "st_pp_1",
+          claim_token: "ct_pp_1",
+        }),
+        { status: 201 },
+      ),
+    );
+
+    const res = await initiatePortalPesapalCheckout(
+      "acme-wifi",
+      {
+        internet_package_id: "pkg-1h",
+        payer_email: "guest@example.com",
+        callback_url: "https://portal.acme.test/p/acme-wifi?pesapal_return=1",
+        cancellation_url: "https://portal.acme.test/p/acme-wifi?pesapal_cancelled=1",
+      },
+      "pesapal-idem-1",
+    );
+    expect(res.payment_intent_id).toBe("pp-intent-1");
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain("/api/v1/portal/acme-wifi/payments/pesapal/checkout");
+    expect((init?.headers as Record<string, string>)["Idempotency-Key"]).toBe("pesapal-idem-1");
   });
 });

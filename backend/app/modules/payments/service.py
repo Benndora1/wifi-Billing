@@ -890,8 +890,10 @@ def get_portal_payment_status(
     Statefulness note: When payment is CONFIRMED and the claim is still UNCLAIMED, this
     endpoint deliberately slides `status_token_expires_at` / `claim_token_expires_at` forward
     by 15 minutes up to a hard ceiling of `payment.received_at + 60 minutes` under `FOR UPDATE`
-    so delayed provisioning never locks out a paying customer. Zero payment or provisioning
-    records are mutated.
+    so delayed provisioning never locks out a paying customer. For `PENDING_CONFIRMATION` Pesapal
+    intents, it also race-safely ensures a durable `PaymentVerificationJob` exists (`ON CONFLICT
+    DO NOTHING`) so delayed IPNs are still verified. Zero payment or provisioning records are
+    mutated.
     """
     clean_token = status_token.strip()
     if not clean_token:
@@ -941,6 +943,34 @@ def get_portal_payment_status(
             session, tenant_id=portal_ctx.tenant_id, intent=intent
         )
 
+        # If a Pesapal intent is still PENDING_CONFIRMATION on customer return, race-safely
+        # ensure a durable verification job exists so delayed IPNs are still reconciled.
+        if (
+            intent.provider_code == "PESAPAL"
+            and intent.status == "PENDING_CONFIRMATION"
+            and intent.provider_checkout_request_id
+        ):
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            from app.modules.payments.models import PaymentVerificationJob
+
+            session.execute(
+                pg_insert(PaymentVerificationJob)
+                .values(
+                    id=uuid4(),
+                    tenant_id=portal_ctx.tenant_id,
+                    gateway_account_id=intent.gateway_account_id,
+                    payment_intent_id=intent.id,
+                    provider_code="PESAPAL",
+                    provider_checkout_id=intent.provider_checkout_request_id,
+                    status="PENDING",
+                    attempts=0,
+                    max_attempts=5,
+                    next_attempt_at=db_now,
+                )
+                .on_conflict_do_nothing(constraint="uq_payment_verification_jobs_tenant_intent")
+            )
+
         # Bounded sliding token renewal ONLY after payment confirmation while unclaimed.
         if (
             intent.status == "CONFIRMED"
@@ -972,8 +1002,13 @@ def get_portal_payment_status(
         pkg_name = snapshot.package_name if snapshot is not None else "Wi-Fi Package"
         sub_expires = sub.expires_at if sub is not None else None
 
+        pending_msg = (
+            "Waiting for authoritative Pesapal payment verification."
+            if intent.provider_code == "PESAPAL"
+            else "Waiting for M-Pesa payment confirmation."
+        )
         msg_map = {
-            "PENDING": "Waiting for M-Pesa payment confirmation.",
+            "PENDING": pending_msg,
             "CONFIRMED": "Payment verified. Preparing your Wi-Fi access...",
             "PROVISIONING": "Provisioning your Wi-Fi session...",
             "ACTIVE": "Wi-Fi access is ready. Claim credentials to connect.",

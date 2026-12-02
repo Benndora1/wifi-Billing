@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
+from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, or_, select, text
@@ -30,11 +31,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings
 from app.core.encryption import decrypt_secret, encrypt_secret
 from app.db.tenant_context import (
+    PublicPortalTenantContext,
     VerifiedTenantContext,
+    public_portal_tenant_transaction,
     tenant_scoped_transaction,
 )
 from app.integrations.payments.base import (
     CheckoutInitiationRequest,
+    CheckoutInitiationResult,
     PesapalCredentialsConfig,
 )
 from app.integrations.payments.pesapal.adapter import (
@@ -43,7 +47,10 @@ from app.integrations.payments.pesapal.adapter import (
     PesapalIpnMethod,
 )
 from app.modules.audit.models import AuditLog
+from app.modules.customers.models import Customer
 from app.modules.identity.service import AuthError, _internal_auth_system_tx
+from app.modules.packages.models import InternetPackage, PackageSnapshot
+from app.modules.packages.service import create_package_snapshot_in_tx
 from app.modules.payments.models import (
     Payment,
     PaymentCallback,
@@ -52,6 +59,7 @@ from app.modules.payments.models import (
     PaymentReconciliation,
     PaymentRefund,
     PaymentVerificationJob,
+    PortalCredentialClaim,
 )
 from app.modules.payments.service import (
     _hash_secret,
@@ -2641,3 +2649,420 @@ def get_pesapal_operations_summary(
                 and settings.celery_schedule_m13_pesapal_verification_enabled
             ),
         }
+
+
+# ---------------------------------------------------------------------------
+# Milestone 13.4: Public Captive Portal Pesapal Hosted Checkout
+# ---------------------------------------------------------------------------
+
+_SIMPLE_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _validate_portal_return_url(
+    raw_url: str,
+    *,
+    require_https: bool,
+    field_name: str,
+) -> str:
+    clean = (raw_url or "").strip()
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise AuthError(
+            f"{field_name} must be a valid HTTP(S) URL.",
+            status_code=400,
+            code="INVALID_RETURN_URL",
+        )
+    if parsed.username or parsed.password:
+        raise AuthError(
+            f"{field_name} must not contain embedded credentials.",
+            status_code=400,
+            code="INVALID_RETURN_URL",
+        )
+    if require_https and parsed.scheme != "https":
+        raise AuthError(
+            f"{field_name} must use HTTPS in production.",
+            status_code=400,
+            code="INVALID_RETURN_URL",
+        )
+    return clean
+
+
+@dataclass(frozen=True, slots=True)
+class PortalPesapalCheckoutResult:
+    intent: PaymentIntent
+    package_name: str
+    redirect_url: str | None
+    accepted: bool
+    ambiguous: bool = False
+    error_message: str | None = None
+    status_token: str | None = None
+    claim_token: str | None = None
+
+
+def initiate_portal_pesapal_checkout(
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Settings,
+    adapter: PesapalAdapter,
+    tenant_slug: str,
+    idempotency_key: str,
+    internet_package_id: UUID,
+    callback_url: str,
+    cancellation_url: str | None = None,
+    payer_phone_e164: str | None = None,
+    payer_email: str | None = None,
+    mac_address: str | None = None,
+    request_id: str | None = None,
+    client_ip: str | None = None,
+) -> PortalPesapalCheckoutResult:
+    """Initiate a public captive-portal Pesapal hosted checkout under strict tenant RLS.
+
+    Security invariants:
+      - Resolves tenant strictly from `tenant_slug` server-side (never trusts client tenant ID).
+      - Resolves package price and currency strictly server-side from ACTIVE `InternetPackage`.
+      - Requires gateway readiness (`SANDBOX_READY` or `PRODUCTION_READY`) and enforces the
+        `pesapal_production_saas_approval_granted` production gate.
+      - Creates two distinct opaque bearer tokens (`status_token`, `claim_token`) in
+        `PortalCredentialClaim` (returned ONLY on initial creation; omitted on replays).
+      - Never executes external Pesapal HTTP calls while holding an open DB transaction.
+      - Never activates subscriptions or issues RADIUS credentials on checkout acceptance.
+    """
+    from app.modules.vouchers.service import _resolve_active_public_tenant
+
+    clean_idem = (idempotency_key or "").strip()
+    if not clean_idem or len(clean_idem) > 128:
+        raise AuthError("A valid Idempotency-Key header is required.", status_code=400)
+
+    clean_phone = (
+        payer_phone_e164.strip() if payer_phone_e164 and payer_phone_e164.strip() else None
+    )
+    clean_email = payer_email.strip().lower() if payer_email and payer_email.strip() else None
+    if not clean_phone and not clean_email:
+        raise AuthError(
+            "Pesapal checkout requires a valid phone number or email address.",
+            status_code=400,
+            code="BILLING_CONTACT_REQUIRED",
+        )
+    if clean_email and not _SIMPLE_EMAIL_RE.match(clean_email):
+        raise AuthError(
+            "Enter a valid email address.",
+            status_code=400,
+            code="INVALID_BILLING_EMAIL",
+        )
+
+    clean_mac = mac_address.strip().upper() if mac_address and mac_address.strip() else None
+
+    # Resolve active public tenant strictly from trusted server-side tenant_slug.
+    with _internal_auth_system_tx(session_factory) as session:
+        tenant = _resolve_active_public_tenant(session, tenant_slug)
+        portal_ctx = PublicPortalTenantContext(tenant_id=tenant.id, tenant_slug=tenant.slug)
+
+    now = datetime.now(UTC)
+
+    # TX1: Validate package, gateway readiness, idempotency, and persist INITIATING intent + claim.
+    with public_portal_tenant_transaction(session_factory, portal_ctx) as session:
+        pkg = session.scalar(
+            select(InternetPackage).where(
+                InternetPackage.tenant_id == portal_ctx.tenant_id,
+                InternetPackage.id == internet_package_id,
+                InternetPackage.status == "ACTIVE",
+            )
+        )
+        if pkg is None:
+            raise AuthError(
+                "Selected internet package is unavailable.",
+                status_code=404,
+                code="PACKAGE_NOT_AVAILABLE",
+            )
+        quantized_amount = Decimal(pkg.price).quantize(Decimal("0.01"))
+        if quantized_amount <= 0:
+            raise AuthError(
+                "Selected package does not support paid checkout.",
+                status_code=400,
+                code="INVALID_PACKAGE_PRICE",
+            )
+        clean_curr = (pkg.currency_code or "KES").strip().upper()
+        if len(clean_curr) != 3:
+            raise AuthError(
+                "Package currency configuration is invalid.",
+                status_code=400,
+                code="INVALID_PACKAGE_CURRENCY",
+            )
+        pkg_name = pkg.name
+
+        # Resolve tenant's Pesapal gateway account (strictly tenant-scoped under RLS).
+        gateways = session.scalars(
+            select(PaymentGatewayAccount)
+            .where(
+                PaymentGatewayAccount.tenant_id == portal_ctx.tenant_id,
+                PaymentGatewayAccount.provider_code == "PESAPAL",
+            )
+            .order_by(
+                PaymentGatewayAccount.is_active.desc(),
+                PaymentGatewayAccount.created_at.desc(),
+            )
+        ).all()
+        if not gateways:
+            raise AuthError(
+                "Pesapal payment is not enabled for this Wi-Fi hotspot.",
+                status_code=400,
+                code="PESAPAL_GATEWAY_NOT_READY",
+            )
+
+        # Prefer a ready gateway; otherwise report the specific blocking readiness state.
+        chosen_gateway: PaymentGatewayAccount | None = None
+        chosen_readiness: PesapalGatewayReadiness | None = None
+        for gw in gateways:
+            readiness = _compute_pesapal_gateway_readiness(gw, settings=settings)
+            if readiness.checkout_allowed:
+                chosen_gateway = gw
+                chosen_readiness = readiness
+                break
+            if chosen_gateway is None:
+                chosen_gateway = gw
+                chosen_readiness = readiness
+
+        assert chosen_gateway is not None and chosen_readiness is not None
+        if chosen_readiness.status == "PRODUCTION_PENDING_APPROVAL":
+            raise AuthError(
+                "Pesapal production checkout is blocked pending Pesapal SaaS/multi-tenant "
+                "production approval.",
+                status_code=403,
+                code="PESAPAL_PRODUCTION_APPROVAL_REQUIRED",
+            )
+        if not chosen_readiness.checkout_allowed:
+            raise AuthError(
+                f"Pesapal gateway is not ready for checkout ({chosen_readiness.status}).",
+                status_code=400,
+                code="PESAPAL_GATEWAY_NOT_READY",
+            )
+
+        require_https = chosen_gateway.environment == "PRODUCTION"
+        clean_cb = _validate_portal_return_url(
+            callback_url, require_https=require_https, field_name="callback_url"
+        )
+        clean_cancel = (
+            _validate_portal_return_url(
+                cancellation_url, require_https=require_https, field_name="cancellation_url"
+            )
+            if cancellation_url and cancellation_url.strip()
+            else None
+        )
+
+        fingerprint = hashlib.sha256(
+            (
+                f"PORTAL_PESAPAL|{portal_ctx.tenant_id}|{chosen_gateway.id}|{pkg.id}|"
+                f"{quantized_amount}|{clean_curr}|{clean_phone or ''}|{clean_email or ''}|"
+                f"{clean_mac or ''}"
+            ).encode()
+        ).hexdigest()
+
+        # Serialize concurrent duplicate submissions for the same (tenant_id, idempotency_key).
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": f"portal_pesapal:{portal_ctx.tenant_id}:{clean_idem}"},
+        )
+
+        existing = session.scalar(
+            select(PaymentIntent)
+            .where(
+                PaymentIntent.tenant_id == portal_ctx.tenant_id,
+                PaymentIntent.idempotency_key == clean_idem,
+            )
+            .with_for_update()
+        )
+        if existing is not None:
+            if existing.request_fingerprint != fingerprint:
+                raise AuthError(
+                    "Idempotency-Key was already used with different checkout parameters.",
+                    status_code=409,
+                    code="IDEMPOTENCY_CONFLICT",
+                )
+            existing_pkg_name = pkg_name
+            if existing.package_snapshot_id is not None:
+                snap = session.get(PackageSnapshot, existing.package_snapshot_id)
+                if snap is not None:
+                    existing_pkg_name = snap.package_name
+            session.expunge(existing)
+            return PortalPesapalCheckoutResult(
+                intent=existing,
+                package_name=existing_pkg_name,
+                redirect_url=None,
+                accepted=existing.status in ("PENDING_CONFIRMATION", "CONFIRMED"),
+                ambiguous=existing.status == "RECONCILIATION_REQUIRED",
+                status_token=None,
+                claim_token=None,
+            )
+
+        pesapal_cfg = _decrypt_pesapal_gateway_config(chosen_gateway, settings=settings)
+        if not pesapal_cfg.ipn_id:
+            raise AuthError(
+                "Pesapal gateway has no registered ipn_id.",
+                status_code=400,
+                code="PESAPAL_GATEWAY_NOT_READY",
+            )
+
+        # Isolated GUEST customer per captive-portal purchase.
+        guest_label = (
+            clean_phone[-4:] if clean_phone else (clean_email[:24] if clean_email else "Guest")
+        )
+        guest = Customer(
+            tenant_id=portal_ctx.tenant_id,
+            full_name=f"Portal Guest {guest_label}",
+            primary_phone_e164=clean_phone,
+            email=clean_email,
+            customer_type="GUEST",
+            status="ACTIVE",
+            notes=(
+                f"Captive portal Pesapal purchase ({clean_mac})"
+                if clean_mac
+                else "Captive portal Pesapal guest"
+            ),
+        )
+        session.add(guest)
+        session.flush()
+
+        snapshot = create_package_snapshot_in_tx(
+            session,
+            tenant_id=portal_ctx.tenant_id,
+            package_id=pkg.id,
+            actor_user_id=None,
+            request_id=request_id,
+        )
+
+        internal_ref = f"WFPP-{uuid4().hex[:16].upper()}"
+        intent_expires_at = now + timedelta(minutes=INTENT_EXPIRY_MINUTES)
+        intent = PaymentIntent(
+            tenant_id=portal_ctx.tenant_id,
+            gateway_account_id=chosen_gateway.id,
+            customer_id=guest.id,
+            package_snapshot_id=snapshot.id,
+            idempotency_key=clean_idem,
+            request_fingerprint=fingerprint,
+            internal_reference=internal_ref,
+            expected_amount=quantized_amount,
+            currency_code=clean_curr,
+            payer_phone_e164=clean_phone,
+            payer_email=clean_email,
+            provider_code="PESAPAL",
+            status="INITIATING",
+            expires_at=intent_expires_at,
+        )
+        session.add(intent)
+        session.flush()
+
+        raw_status_token = secrets.token_urlsafe(32)
+        raw_claim_token = secrets.token_urlsafe(32)
+        claim = PortalCredentialClaim(
+            tenant_id=portal_ctx.tenant_id,
+            payment_intent_id=intent.id,
+            status="UNCLAIMED",
+            status_token_hash=_hash_secret(raw_status_token),
+            claim_token_hash=_hash_secret(raw_claim_token),
+            status_token_expires_at=intent_expires_at,
+            claim_token_expires_at=intent_expires_at,
+        )
+        session.add(claim)
+        session.flush()
+        intent_id = intent.id
+        description = f"Wi-Fi {pkg_name}"[:100]
+
+    # Step 2: External Pesapal SubmitOrderRequest strictly OUTSIDE any open DB transaction.
+    checkout_req = CheckoutInitiationRequest(
+        amount=quantized_amount,
+        currency_code=clean_curr,
+        internal_reference=internal_ref,
+        description=description,
+        payer_phone_e164=clean_phone,
+        payer_email=clean_email,
+        callback_url=clean_cb,
+        cancellation_url=clean_cancel,
+    )
+    try:
+        init_res = adapter.initiate_checkout(pesapal_cfg, checkout_req)
+    except Exception as exc:
+        init_res = CheckoutInitiationResult(
+            accepted=False,
+            checkout_mode="HOSTED_REDIRECT",
+            ambiguous=True,
+            error_message=f"Ambiguous Pesapal checkout initiation error: {type(exc).__name__}",
+        )
+
+    # Step 3 (TX2): Persist Pesapal tracking ID and status under tenant RLS.
+    with public_portal_tenant_transaction(session_factory, portal_ctx) as session:
+        locked_intent = session.scalar(
+            select(PaymentIntent)
+            .where(
+                PaymentIntent.tenant_id == portal_ctx.tenant_id,
+                PaymentIntent.id == intent_id,
+            )
+            .with_for_update()
+        )
+        if locked_intent is None:
+            raise AuthError("Payment intent disappeared during initiation.", status_code=500)
+
+        if init_res.accepted and init_res.provider_checkout_id and init_res.redirect_url:
+            locked_intent.provider_checkout_request_id = init_res.provider_checkout_id
+            locked_intent.provider_merchant_request_id = (
+                init_res.provider_merchant_ref or internal_ref
+            )
+            locked_intent.status = "PENDING_CONFIRMATION"
+            locked_intent.failure_reason = None
+        elif init_res.ambiguous or (
+            init_res.accepted
+            and (not init_res.redirect_url or not init_res.provider_checkout_id)
+        ):
+            locked_intent.status = "RECONCILIATION_REQUIRED"
+            locked_intent.failure_reason = (
+                init_res.error_message or "Ambiguous Pesapal checkout response"
+            )[:500]
+            _open_reconciliation_if_missing(
+                session,
+                tenant_id=portal_ctx.tenant_id,
+                payment_intent_id=locked_intent.id,
+                currency_code=locked_intent.currency_code,
+                reconciliation_type="VERIFICATION_FAILURE",
+                dedup_key=f"PORTAL_PESAPAL_AMBIGUOUS_INIT:{locked_intent.id}",
+                reason=f"PESAPAL_PORTAL_AMBIGUOUS_INIT: {locked_intent.failure_reason}",
+                request_id=request_id,
+            )
+        else:
+            locked_intent.status = "FAILED"
+            locked_intent.failure_reason = (
+                init_res.error_message or "Pesapal checkout rejected"
+            )[:500]
+
+        is_accepted = locked_intent.status == "PENDING_CONFIRMATION"
+        session.add(
+            AuditLog(
+                tenant_id=portal_ctx.tenant_id,
+                actor_user_id=None,
+                action="portal.pesapal_checkout_initiated",
+                resource_type="payment_intent",
+                resource_id=str(locked_intent.id),
+                request_id=request_id,
+                ip_address=client_ip,
+                metadata_json={
+                    "actor_type": "CAPTIVE_PORTAL_GUEST",
+                    "tenant_slug": portal_ctx.tenant_slug,
+                    "status": locked_intent.status,
+                    "internal_reference": locked_intent.internal_reference,
+                    "expected_amount": str(locked_intent.expected_amount),
+                    "currency_code": locked_intent.currency_code,
+                    "order_tracking_id": locked_intent.provider_checkout_request_id,
+                    "ambiguous": locked_intent.status == "RECONCILIATION_REQUIRED",
+                },
+            )
+        )
+        session.flush()
+        session.expunge(locked_intent)
+        return PortalPesapalCheckoutResult(
+            intent=locked_intent,
+            package_name=pkg_name,
+            redirect_url=init_res.redirect_url if is_accepted else None,
+            accepted=is_accepted,
+            ambiguous=locked_intent.status == "RECONCILIATION_REQUIRED",
+            error_message=init_res.error_message,
+            status_token=raw_status_token,
+            claim_token=raw_claim_token,
+        )

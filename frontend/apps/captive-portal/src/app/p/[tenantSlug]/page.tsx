@@ -60,6 +60,9 @@ export default async function TenantCaptivePortalPage({
       macAddress={pick("mac")}
       dstUrl={pick("dst")}
       routerError={pick("error")}
+      pesapalReturn={pick("pesapal_return") === "1"}
+      pesapalCancelled={pick("pesapal_cancelled") === "1"}
+      pesapalIntentId={pick("intent_id")}
     />
   );
 }
