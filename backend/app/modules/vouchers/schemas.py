@@ -167,7 +167,8 @@ class PortalPesapalCheckoutRequest(BaseModel):
     """Public captive-portal Pesapal hosted checkout request.
 
     Strictly forbids extra fields so client-supplied price, currency, gateway_account_id,
-    tenant_id, or customer_id can never be accepted.
+    tenant_id, customer_id, callback_url, or cancellation_url can never be accepted.
+    Return URLs are constructed exclusively server-side from trusted configuration.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -177,13 +178,13 @@ class PortalPesapalCheckoutRequest(BaseModel):
         default=None, max_length=20, pattern=r"^\+[1-9]\d{6,14}$"
     )
     payer_email: str | None = Field(default=None, min_length=5, max_length=320)
-    callback_url: str = Field(min_length=8, max_length=500)
-    cancellation_url: str | None = Field(default=None, max_length=500)
     mac_address: str | None = Field(
         default=None,
         max_length=32,
         pattern=r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$",
     )
+    link_login_only: str | None = Field(default=None, max_length=500)
+    dst_url: str | None = Field(default=None, max_length=500)
 
 
 class PortalPesapalCheckoutResponse(BaseModel):

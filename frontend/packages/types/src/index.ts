@@ -209,9 +209,9 @@ export interface PortalPesapalCheckoutRequest {
   internet_package_id: string;
   payer_phone_e164?: string | null;
   payer_email?: string | null;
-  callback_url: string;
-  cancellation_url?: string | null;
   mac_address?: string | null;
+  link_login_only?: string | null;
+  dst_url?: string | null;
 }
 
 export interface PortalPesapalCheckoutResponse {

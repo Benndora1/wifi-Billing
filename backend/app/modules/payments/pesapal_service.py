@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import re
@@ -21,7 +22,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, or_, select, text
@@ -600,6 +601,24 @@ def initiate_pesapal_checkout(
                 status_code=400,
             )
 
+        require_https = gateway.environment == "PRODUCTION"
+        clean_cb = _validate_trusted_return_url(
+            clean_cb,
+            settings=settings,
+            require_https=require_https,
+            field_name="callback_url",
+        )
+        clean_cancel = (
+            _validate_trusted_return_url(
+                cancellation_url,
+                settings=settings,
+                require_https=require_https,
+                field_name="cancellation_url",
+            )
+            if cancellation_url and cancellation_url.strip()
+            else None
+        )
+
         internal_ref = f"WFPP-{uuid4().hex[:16].upper()}"
         intent = PaymentIntent(
             tenant_id=tenant_ctx.tenant_id,
@@ -630,7 +649,7 @@ def initiate_pesapal_checkout(
         payer_phone_e164=clean_phone,
         payer_email=clean_email,
         callback_url=clean_cb,
-        cancellation_url=cancellation_url.strip() if cancellation_url else None,
+        cancellation_url=clean_cancel,
     )
     init_res = adapter.initiate_checkout(pesapal_cfg, checkout_req)
 
@@ -2658,13 +2677,31 @@ def get_pesapal_operations_summary(
 _SIMPLE_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
-def _validate_portal_return_url(
+def _has_ascii_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _validate_trusted_return_url(
     raw_url: str,
     *,
+    settings: Settings,
     require_https: bool,
     field_name: str,
+    expected_path_prefix: str | None = None,
 ) -> str:
+    """Validate that a Pesapal browser return URL belongs to a server-trusted origin.
+
+    Rejects unsafe schemes, embedded credentials, malformed/encoded traversal paths,
+    non-HTTPS in production, and any origin not present in
+    `settings.trusted_pesapal_return_origins`.
+    """
     clean = (raw_url or "").strip()
+    if not clean or _has_ascii_control_chars(clean):
+        raise AuthError(
+            f"{field_name} must be a valid HTTP(S) URL.",
+            status_code=400,
+            code="INVALID_RETURN_URL",
+        )
     parsed = urlparse(clean)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise AuthError(
@@ -2672,9 +2709,21 @@ def _validate_portal_return_url(
             status_code=400,
             code="INVALID_RETURN_URL",
         )
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username or parsed.password:
         raise AuthError(
             f"{field_name} must not contain embedded credentials.",
+            status_code=400,
+            code="INVALID_RETURN_URL",
+        )
+    decoded_path = unquote(parsed.path)
+    if (
+        "\\" in parsed.path
+        or "\\" in decoded_path
+        or ".." in parsed.path.split("/")
+        or ".." in decoded_path.split("/")
+    ):
+        raise AuthError(
+            f"{field_name} contains a malformed path.",
             status_code=400,
             code="INVALID_RETURN_URL",
         )
@@ -2684,7 +2733,172 @@ def _validate_portal_return_url(
             status_code=400,
             code="INVALID_RETURN_URL",
         )
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    if origin not in settings.trusted_pesapal_return_origins:
+        raise AuthError(
+            f"{field_name} origin is not in the server-approved return origin allowlist.",
+            status_code=400,
+            code="UNTRUSTED_RETURN_ORIGIN",
+        )
+    if expected_path_prefix is not None and parsed.path != expected_path_prefix:
+        raise AuthError(
+            f"{field_name} path does not match the expected portal path.",
+            status_code=400,
+            code="INVALID_RETURN_PATH",
+        )
     return clean
+
+
+def _validate_hotspot_login_handoff_url(
+    raw_url: str | None,
+    *,
+    settings: Settings,
+    allow_loopback: bool,
+) -> str | None:
+    """Validate optional MikroTik `link-login-only` handoff URL.
+
+    Permits private/CGNAT/link-local router IPs, configured `portal_allowed_hotspot_hosts`
+    (parity with frontend `NEXT_PUBLIC_ALLOWED_HOTSPOT_HOSTS`), or loopback in dev/test.
+    """
+    if not raw_url or not raw_url.strip():
+        return None
+    clean = raw_url.strip()
+    if _has_ascii_control_chars(clean):
+        raise AuthError(
+            "Invalid hotspot login handoff URL.",
+            status_code=400,
+            code="INVALID_HOTSPOT_LOGIN_URL",
+        )
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise AuthError(
+            "Hotspot login handoff URL must use HTTP or HTTPS.",
+            status_code=400,
+            code="INVALID_HOTSPOT_LOGIN_URL",
+        )
+    if "@" in parsed.netloc or parsed.username or parsed.password:
+        raise AuthError(
+            "Hotspot login handoff URL must not contain embedded credentials.",
+            status_code=400,
+            code="INVALID_HOTSPOT_LOGIN_URL",
+        )
+    host = parsed.hostname.lower()
+    if host in settings.portal_allowed_hotspot_host_list:
+        return clean
+    if allow_loopback and host in ("localhost", "127.0.0.1"):
+        return clean
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise AuthError(
+            "Hotspot login handoff URL must target a private local router IP or approved host.",
+            status_code=400,
+            code="INVALID_HOTSPOT_LOGIN_URL",
+        ) from exc
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+        raise AuthError(
+            "Hotspot login handoff URL must target a private local router IP or approved host.",
+            status_code=400,
+            code="INVALID_HOTSPOT_LOGIN_URL",
+        )
+    is_cgnat = isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.IPv4Network(
+        "100.64.0.0/10"
+    )
+    if not (ip.is_private or ip.is_link_local or is_cgnat):
+        raise AuthError(
+            "Hotspot login handoff URL must target a private local router IP or approved host.",
+            status_code=400,
+            code="INVALID_HOTSPOT_LOGIN_URL",
+        )
+    return clean
+
+
+def _validate_hotspot_dst_url(raw_url: str | None) -> str | None:
+    """Validate optional post-login redirect (`dst`) URL: HTTP(S), no embedded credentials."""
+    if not raw_url or not raw_url.strip():
+        return None
+    clean = raw_url.strip()
+    if _has_ascii_control_chars(clean):
+        raise AuthError(
+            "Invalid post-login destination URL.",
+            status_code=400,
+            code="INVALID_DST_URL",
+        )
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise AuthError(
+            "Post-login destination URL must use HTTP or HTTPS.",
+            status_code=400,
+            code="INVALID_DST_URL",
+        )
+    if "@" in parsed.netloc or parsed.username or parsed.password:
+        raise AuthError(
+            "Post-login destination URL must not contain embedded credentials.",
+            status_code=400,
+            code="INVALID_DST_URL",
+        )
+    return clean
+
+
+def _build_trusted_portal_return_url(
+    *,
+    settings: Settings,
+    tenant_slug: str,
+    require_https: bool,
+    cancelled: bool,
+    link_login_only: str | None,
+    mac_address: str | None,
+    dst_url: str | None,
+) -> str:
+    """Construct Pesapal captive-portal return/cancellation URLs strictly server-side.
+
+    Origin comes exclusively from `settings.portal_public_base_url`. Never includes status
+    tokens, claim tokens, gateway credentials, or callback secrets.
+    """
+    base_raw = (settings.portal_public_base_url or "").strip().rstrip("/")
+    parsed_base = urlparse(base_raw)
+    if (
+        parsed_base.scheme not in ("http", "https")
+        or not parsed_base.netloc
+        or "@" in parsed_base.netloc
+        or parsed_base.username
+        or parsed_base.password
+        or parsed_base.path not in ("", "/")
+        or parsed_base.query
+        or parsed_base.fragment
+    ):
+        raise AuthError(
+            "Server portal_public_base_url configuration is invalid.",
+            status_code=500,
+            code="INVALID_PORTAL_ORIGIN_CONFIG",
+        )
+    if require_https and parsed_base.scheme != "https":
+        raise AuthError(
+            "Production Pesapal checkout requires an HTTPS portal_public_base_url.",
+            status_code=400,
+            code="INVALID_RETURN_URL",
+        )
+
+    expected_path = f"/p/{quote(tenant_slug, safe='')}"
+    params: list[tuple[str, str]] = [
+        ("pesapal_cancelled" if cancelled else "pesapal_return", "1")
+    ]
+    if link_login_only:
+        params.append(("link-login-only", link_login_only))
+    if mac_address:
+        params.append(("mac", mac_address))
+    if dst_url:
+        params.append(("dst", dst_url))
+
+    origin = f"{parsed_base.scheme.lower()}://{parsed_base.netloc.lower()}"
+    built = f"{origin}{expected_path}?{urlencode(params)}"
+    return _validate_trusted_return_url(
+        built,
+        settings=settings,
+        require_https=require_https,
+        field_name="cancellation_url" if cancelled else "callback_url",
+        expected_path_prefix=expected_path,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2707,11 +2921,11 @@ def initiate_portal_pesapal_checkout(
     tenant_slug: str,
     idempotency_key: str,
     internet_package_id: UUID,
-    callback_url: str,
-    cancellation_url: str | None = None,
     payer_phone_e164: str | None = None,
     payer_email: str | None = None,
     mac_address: str | None = None,
+    link_login_only: str | None = None,
+    dst_url: str | None = None,
     request_id: str | None = None,
     client_ip: str | None = None,
 ) -> PortalPesapalCheckoutResult:
@@ -2838,15 +3052,28 @@ def initiate_portal_pesapal_checkout(
             )
 
         require_https = chosen_gateway.environment == "PRODUCTION"
-        clean_cb = _validate_portal_return_url(
-            callback_url, require_https=require_https, field_name="callback_url"
+        allow_loopback = settings.app_env.lower() in ("development", "test")
+        safe_login_handoff = _validate_hotspot_login_handoff_url(
+            link_login_only, settings=settings, allow_loopback=allow_loopback
         )
-        clean_cancel = (
-            _validate_portal_return_url(
-                cancellation_url, require_https=require_https, field_name="cancellation_url"
-            )
-            if cancellation_url and cancellation_url.strip()
-            else None
+        safe_dst_handoff = _validate_hotspot_dst_url(dst_url)
+        clean_cb = _build_trusted_portal_return_url(
+            settings=settings,
+            tenant_slug=portal_ctx.tenant_slug,
+            require_https=require_https,
+            cancelled=False,
+            link_login_only=safe_login_handoff,
+            mac_address=clean_mac,
+            dst_url=safe_dst_handoff,
+        )
+        clean_cancel = _build_trusted_portal_return_url(
+            settings=settings,
+            tenant_slug=portal_ctx.tenant_slug,
+            require_https=require_https,
+            cancelled=True,
+            link_login_only=safe_login_handoff,
+            mac_address=clean_mac,
+            dst_url=safe_dst_handoff,
         )
 
         fingerprint = hashlib.sha256(

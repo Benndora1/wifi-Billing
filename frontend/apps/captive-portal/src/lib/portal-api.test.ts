@@ -213,8 +213,8 @@ describe("portal-api helpers", () => {
       {
         internet_package_id: "pkg-1h",
         payer_email: "guest@example.com",
-        callback_url: "https://portal.acme.test/p/acme-wifi?pesapal_return=1",
-        cancellation_url: "https://portal.acme.test/p/acme-wifi?pesapal_cancelled=1",
+        link_login_only: "http://192.168.88.1/login",
+        dst_url: "https://example.com",
       },
       "pesapal-idem-1",
     );
@@ -222,5 +222,9 @@ describe("portal-api helpers", () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toContain("/api/v1/portal/acme-wifi/payments/pesapal/checkout");
     expect((init?.headers as Record<string, string>)["Idempotency-Key"]).toBe("pesapal-idem-1");
+    const sentBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    expect(sentBody).not.toHaveProperty("callback_url");
+    expect(sentBody).not.toHaveProperty("cancellation_url");
+    expect(sentBody.link_login_only).toBe("http://192.168.88.1/login");
   });
 });

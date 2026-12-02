@@ -302,6 +302,7 @@ def m132_env(m132_engine: Engine) -> Iterator[M132Env]:
         app_secret_key="test-secret-key-at-least-32-bytes-long-012345",
         cookie_secure=False,
         auth_expose_dev_tokens=True,
+        pesapal_allowed_return_origins="https://app.wiflow.test,https://dashboard.wiflow.test",
     )
     app = create_app(settings)
     app.dependency_overrides[get_db_session_factory] = lambda: session_factory

@@ -266,9 +266,9 @@ export async function initiatePortalPesapalCheckout(
         internet_package_id: payload.internet_package_id,
         payer_phone_e164: payload.payer_phone_e164 ?? null,
         payer_email: payload.payer_email ?? null,
-        callback_url: payload.callback_url,
-        cancellation_url: payload.cancellation_url ?? null,
         mac_address: payload.mac_address ?? null,
+        link_login_only: payload.link_login_only ?? null,
+        dst_url: payload.dst_url ?? null,
       }),
     },
   );

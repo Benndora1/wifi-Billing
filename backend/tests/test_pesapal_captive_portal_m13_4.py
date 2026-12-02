@@ -121,6 +121,7 @@ def m134_env() -> Iterator[dict[str, Any]]:
         app_secret_key="test-secret-key-at-least-32-bytes-long-012345",
         cookie_secure=False,
         auth_expose_dev_tokens=True,
+        portal_public_base_url="https://portal.wiflow.test",
     )
     session_factory = get_session_factory()
     app = create_app(settings)
@@ -290,7 +291,6 @@ def test_portal_pesapal_readiness_production_gate_validation_and_idempotency(
         json={
             "internet_package_id": pkg_a_id,
             "payer_phone_e164": "+254712345678",
-            "callback_url": "https://portal.wiflow.test/p/ret",
         },
     )
     assert blocked_no_gw.status_code == 400
@@ -314,7 +314,6 @@ def test_portal_pesapal_readiness_production_gate_validation_and_idempotency(
         json={
             "internet_package_id": pkg_a_id,
             "payer_phone_e164": "+254712345678",
-            "callback_url": "https://portal.wiflow.test/p/ret",
         },
     )
     assert blocked_prod.status_code == 403
@@ -345,7 +344,6 @@ def test_portal_pesapal_readiness_production_gate_validation_and_idempotency(
         json={
             "internet_package_id": pkg_a_id,
             "payer_phone_e164": "+254712345678",
-            "callback_url": "https://portal.wiflow.test/p/ret",
             "expected_amount": "1.00",
         },
     )
@@ -358,7 +356,6 @@ def test_portal_pesapal_readiness_production_gate_validation_and_idempotency(
         json={
             "internet_package_id": pkg_b_id,
             "payer_phone_e164": "+254712345678",
-            "callback_url": "https://portal.wiflow.test/p/ret",
         },
     )
     assert cross_pkg.status_code == 404
@@ -369,7 +366,6 @@ def test_portal_pesapal_readiness_production_gate_validation_and_idempotency(
         headers={"Idempotency-Key": "portal-no-contact"},
         json={
             "internet_package_id": pkg_a_id,
-            "callback_url": "https://portal.wiflow.test/p/ret",
         },
     )
     assert no_contact.status_code == 400
@@ -382,8 +378,6 @@ def test_portal_pesapal_readiness_production_gate_validation_and_idempotency(
         json={
             "internet_package_id": pkg_a_id,
             "payer_email": "guest@example.com",
-            "callback_url": "https://portal.wiflow.test/p/ret",
-            "cancellation_url": "https://portal.wiflow.test/p/cancel",
         },
     )
     assert ok_resp.status_code == 201, ok_resp.text
@@ -409,8 +403,6 @@ def test_portal_pesapal_readiness_production_gate_validation_and_idempotency(
         json={
             "internet_package_id": pkg_a_id,
             "payer_email": "guest@example.com",
-            "callback_url": "https://portal.wiflow.test/p/ret",
-            "cancellation_url": "https://portal.wiflow.test/p/cancel",
         },
     )
     assert replay.status_code == 201
@@ -424,7 +416,6 @@ def test_portal_pesapal_readiness_production_gate_validation_and_idempotency(
         json={
             "internet_package_id": pkg_a_id,
             "payer_email": "other@example.com",
-            "callback_url": "https://portal.wiflow.test/p/ret",
         },
     )
     assert conflict.status_code == 409
@@ -437,7 +428,6 @@ def test_portal_pesapal_readiness_production_gate_validation_and_idempotency(
         json={
             "internet_package_id": pkg_a_id,
             "payer_phone_e164": "+254712345678",
-            "callback_url": "https://portal.wiflow.test/p/ret",
         },
     )
     assert to_resp.status_code == 201
@@ -514,7 +504,6 @@ def test_portal_pesapal_end_to_end_authoritative_provisioning_and_daraja_regress
         json={
             "internet_package_id": pkg_a_id,
             "payer_phone_e164": "+254711111222",
-            "callback_url": "https://portal.wiflow.test/p/ret",
         },
     )
     assert ck.status_code == 201

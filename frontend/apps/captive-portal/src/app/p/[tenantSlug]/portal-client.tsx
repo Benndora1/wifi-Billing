@@ -814,19 +814,6 @@ export default function CaptivePortalClient({
     setError(null);
   }
 
-  function buildPesapalReturnUrl(cancelled: boolean): string {
-    const origin =
-      typeof window !== "undefined" && window.location?.origin
-        ? window.location.origin
-        : "https://portal.wiflow.local";
-    const url = new URL(`/p/${encodeURIComponent(config.tenant_slug)}`, origin);
-    url.searchParams.set(cancelled ? "pesapal_cancelled" : "pesapal_return", "1");
-    if (safeLoginUrl) url.searchParams.set("link-login-only", safeLoginUrl);
-    if (safeMacAddress) url.searchParams.set("mac", safeMacAddress);
-    if (dstUrl && isSafeRedirectUrl(dstUrl)) url.searchParams.set("dst", dstUrl);
-    return url.toString();
-  }
-
   async function handlePesapalSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (pesapalSubmitting || !pesapalAvailable) return;
@@ -871,15 +858,16 @@ export default function CaptivePortalClient({
 
     setPesapalSubmitting(true);
     try {
+      const safeDst = dstUrl && isSafeRedirectUrl(dstUrl) ? dstUrl : null;
       const res = await initiatePortalPesapalCheckout(
         config.tenant_slug,
         {
           internet_package_id: selectedPackage.id,
           payer_phone_e164: normalizedPhone,
           payer_email: normalizedEmail,
-          callback_url: buildPesapalReturnUrl(false),
-          cancellation_url: buildPesapalReturnUrl(true),
           mac_address: safeMacAddress,
+          link_login_only: safeLoginUrl,
+          dst_url: safeDst,
         },
         idempotencyKey,
       );

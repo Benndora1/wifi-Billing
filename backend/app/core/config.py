@@ -125,6 +125,10 @@ class Settings(BaseSettings):
     celery_schedule_m13_pesapal_verification_interval_seconds: int = 30
     # Mandatory production-readiness gate: written Pesapal SaaS direct-merchant approval.
     pesapal_production_saas_approval_granted: bool = False
+    # Milestone 13.5: Server-trusted portal base URL and allowed Pesapal return origins.
+    portal_public_base_url: str = "http://localhost:3001"
+    pesapal_allowed_return_origins: str = ""
+    portal_allowed_hotspot_hosts: str = ""
 
     @field_validator("recovery_max_replay_generations")
     @classmethod
@@ -158,6 +162,35 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def trusted_pesapal_return_origins(self) -> list[str]:
+        from urllib.parse import urlparse
+
+        candidates = [self.portal_public_base_url] + [
+            o.strip() for o in self.pesapal_allowed_return_origins.split(",") if o.strip()
+        ]
+        origins: list[str] = []
+        for raw in candidates:
+            parsed = urlparse(raw.strip())
+            if (
+                parsed.scheme in ("http", "https")
+                and parsed.netloc
+                and "@" not in parsed.netloc
+                and not (parsed.username or parsed.password)
+            ):
+                norm = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+                if norm not in origins:
+                    origins.append(norm)
+        return origins
+
+    @property
+    def portal_allowed_hotspot_host_list(self) -> list[str]:
+        return [
+            host.strip().lower()
+            for host in self.portal_allowed_hotspot_hosts.split(",")
+            if host.strip()
+        ]
 
     @property
     def is_production(self) -> bool:

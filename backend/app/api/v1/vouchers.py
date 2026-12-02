@@ -460,11 +460,11 @@ def portal_initiate_pesapal_checkout_endpoint(
             tenant_slug=tenant_slug,
             idempotency_key=idempotency_key,
             internet_package_id=payload.internet_package_id,
-            callback_url=payload.callback_url,
-            cancellation_url=payload.cancellation_url,
             payer_phone_e164=payload.payer_phone_e164,
             payer_email=payload.payer_email,
             mac_address=payload.mac_address,
+            link_login_only=payload.link_login_only,
+            dst_url=payload.dst_url,
             request_id=request.headers.get("X-Request-ID"),
             client_ip=_client_ip(request),
         )
