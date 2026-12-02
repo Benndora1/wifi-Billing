@@ -24,6 +24,14 @@ vi.mock("@/lib/api/analytics", () => ({
   fetchAnalyticsOverview: () => mockFetchAnalytics(),
 }));
 
+vi.mock("@/lib/api/payments", () => ({
+  listPayments: vi.fn().mockResolvedValue({ ok: true, status: 200, data: [], error: null, errorCode: null }),
+}));
+
+vi.mock("@/lib/api/subscriptions", () => ({
+  listSubscriptions: vi.fn().mockResolvedValue({ ok: true, status: 200, data: [], error: null, errorCode: null }),
+}));
+
 function makeAuth(overrides: Partial<AuthState> = {}): AuthState {
   return {
     user: {
@@ -445,7 +453,7 @@ describe("Analytics overview section on the executive dashboard (M12.12-C3)", ()
     render(<DashboardOverviewPage />);
 
     await waitFor(() => {
-      expect(screen.getByText("KES 9,500.00")).toBeInTheDocument();
+      expect(screen.getAllByText("KES 9,500.00").length).toBeGreaterThanOrEqual(1);
     });
     expect(screen.getAllByText("$300.00").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/30-day totals: 11 new customers · 15 activations/i)).toBeInTheDocument();
