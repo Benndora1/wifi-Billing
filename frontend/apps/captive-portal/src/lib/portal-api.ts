@@ -120,6 +120,7 @@ export function isSafePesapalRedirectUrl(rawUrl: string | null): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:") return false;
+    if (parsed.port !== "" && parsed.port !== "443") return false;
     if (parsed.username || parsed.password) return false;
     return ALLOWED_PESAPAL_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {

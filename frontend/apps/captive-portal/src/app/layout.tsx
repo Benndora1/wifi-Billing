@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Wi-Fi Captive Portal — WiFiFlow",
+  title: "Wi-Fi Captive Portal — WiFlow",
   description: "Connect to Wi-Fi with a voucher or internet package",
 };
 

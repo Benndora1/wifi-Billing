@@ -1174,14 +1174,14 @@ export default function OperationsPage() {
           {selectedFinding && (
             <div className="space-y-4">
               {reviewError && <ErrorBanner message={reviewError} />}
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs">
-                <p className="font-medium text-slate-900">{selectedFinding.summary}</p>
-                <p className="mt-2 font-mono text-slate-600">
+              <div className="rounded-lg border border-border-subtle bg-surface-subtle p-4 text-xs">
+                <p className="font-medium text-ink-primary">{selectedFinding.summary}</p>
+                <p className="mt-2 font-mono text-ink-secondary">
                   Expected: {selectedFinding.expected_value ?? "—"} · Actual:{" "}
                   {selectedFinding.actual_value ?? "—"}{" "}
                   {selectedFinding.currency_code ? `(${selectedFinding.currency_code})` : ""}
                 </p>
-                <p className="mt-1 font-mono text-slate-500">
+                <p className="mt-1 font-mono text-ink-muted">
                   Resource: {selectedFinding.resource_type} / {selectedFinding.resource_id}
                 </p>
               </div>
@@ -1189,7 +1189,7 @@ export default function OperationsPage() {
               {canReconcile && (
                 <form onSubmit={handleReviewFinding} className="space-y-3">
                   <div>
-                    <label htmlFor="rev-status" className="block text-xs font-medium text-slate-700">
+                    <label htmlFor="rev-status" className="block text-xs font-medium text-ink-secondary">
                       Review status
                     </label>
                     <select
@@ -1200,7 +1200,7 @@ export default function OperationsPage() {
                           e.target.value as "OPEN" | "ACKNOWLEDGED" | "RESOLVED" | "DISMISSED"
                         )
                       }
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+                      className="mt-1 block w-full rounded-lg border border-border-strong bg-surface-card px-3 py-1.5 text-sm text-ink-primary"
                     >
                       <option value="ACKNOWLEDGED">Acknowledged</option>
                       <option value="RESOLVED">Resolved</option>
@@ -1209,7 +1209,7 @@ export default function OperationsPage() {
                     </select>
                   </div>
                   <div>
-                    <label htmlFor="rev-notes" className="block text-xs font-medium text-slate-700">
+                    <label htmlFor="rev-notes" className="block text-xs font-medium text-ink-secondary">
                       Review notes (optional)
                     </label>
                     <textarea
@@ -1217,21 +1217,21 @@ export default function OperationsPage() {
                       rows={3}
                       value={reviewNotes}
                       onChange={(e) => setReviewNotes(e.target.value)}
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                      className="mt-1 block w-full rounded-lg border border-border-strong bg-surface-card px-3 py-2 text-sm text-ink-primary"
                     />
                   </div>
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
                       onClick={() => setSelectedFinding(null)}
-                      className="rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700"
+                      className="rounded-lg border border-border-strong bg-surface-card px-3.5 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
                       disabled={reviewSubmitting}
-                      className="rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                      className="rounded-lg bg-brand-600 px-4 py-2 text-xs font-medium text-white hover:bg-brand-700 disabled:opacity-50"
                     >
                       {reviewSubmitting ? "Saving..." : "Save review"}
                     </button>
@@ -1252,24 +1252,24 @@ export default function OperationsPage() {
         >
           {opEventsError && <ErrorBanner message={opEventsError} className="mb-3" />}
           {opEventsLoading ? (
-            <p className="py-4 text-xs text-slate-500">Loading append-only recovery events...</p>
+            <p className="py-4 text-xs text-ink-muted">Loading append-only recovery events...</p>
           ) : opEvents.length === 0 ? (
-            <p className="py-4 text-xs text-slate-500">No recovery events recorded for this operation.</p>
+            <p className="py-4 text-xs text-ink-muted">No recovery events recorded for this operation.</p>
           ) : (
-            <div className="max-h-80 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200 text-xs">
+            <div className="max-h-80 divide-y divide-border-subtle overflow-y-auto rounded-lg border border-border-subtle text-xs">
               {opEvents.map((ev) => (
                 <div key={ev.id} className="p-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-900">{ev.event_type}</span>
-                    <span className="text-slate-500">
+                    <span className="font-semibold text-ink-primary">{ev.event_type}</span>
+                    <span className="text-ink-muted">
                       {new Date(ev.created_at).toLocaleString()}
                     </span>
                   </div>
-                  <p className="mt-0.5 text-slate-600">
+                  <p className="mt-0.5 text-ink-secondary">
                     {ev.status_before || "—"} → {ev.status_after || "—"} · Actor: {ev.actor_type}
                   </p>
                   {ev.error_message && (
-                    <p className="mt-1 font-mono text-rose-700">{ev.error_message}</p>
+                    <p className="mt-1 font-mono text-rose-600 dark:text-rose-400">{ev.error_message}</p>
                   )}
                 </div>
               ))}
@@ -1287,7 +1287,7 @@ export default function OperationsPage() {
           {cancelError && <ErrorBanner message={cancelError} className="mb-3" />}
           <form onSubmit={handleRequestCancelConfirm} className="space-y-4">
             <div>
-              <label htmlFor="cancel-reason" className="block text-sm font-medium text-slate-700">
+              <label htmlFor="cancel-reason" className="block text-sm font-medium text-ink-secondary">
                 Cancellation reason (required, min 3 chars)
               </label>
               <textarea
@@ -1297,14 +1297,14 @@ export default function OperationsPage() {
                 minLength={3}
                 value={cancelReason}
                 onChange={(e) => setCancelReason(e.target.value)}
-                className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                className="mt-1 block w-full rounded-lg border border-border-strong bg-surface-card px-3 py-2 text-sm text-ink-primary"
               />
             </div>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setOpToCancel(null)}
-                className="rounded-lg border border-slate-300 px-3.5 py-2 text-sm font-medium text-slate-700"
+                className="rounded-lg border border-border-strong bg-surface-card px-3.5 py-2 text-sm font-medium text-ink-secondary hover:bg-surface-hover"
               >
                 Back
               </button>
@@ -1340,7 +1340,7 @@ export default function OperationsPage() {
           {replayError && <ErrorBanner message={replayError} className="mb-3" />}
           <form onSubmit={handleRequestReplayConfirm} className="space-y-4">
             <div>
-              <label htmlFor="replay-reason" className="block text-sm font-medium text-slate-700">
+              <label htmlFor="replay-reason" className="block text-sm font-medium text-ink-secondary">
                 Approval reason (required, min 3 chars)
               </label>
               <textarea
@@ -1351,10 +1351,10 @@ export default function OperationsPage() {
                 value={replayReason}
                 onChange={(e) => setReplayReason(e.target.value)}
                 placeholder="Verified root cause resolved; safe to replay"
-                className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                className="mt-1 block w-full rounded-lg border border-border-strong bg-surface-card px-3 py-2 text-sm text-ink-primary"
               />
             </div>
-            <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+            <label className="inline-flex items-center gap-2 text-xs text-ink-secondary">
               <input
                 type="checkbox"
                 checked={replayExecuteNow}
@@ -1366,7 +1366,7 @@ export default function OperationsPage() {
               <button
                 type="button"
                 onClick={() => setItemToReplay(null)}
-                className="rounded-lg border border-slate-300 px-3.5 py-2 text-sm font-medium text-slate-700"
+                className="rounded-lg border border-border-strong bg-surface-card px-3.5 py-2 text-sm font-medium text-ink-secondary hover:bg-surface-hover"
               >
                 Cancel
               </button>
