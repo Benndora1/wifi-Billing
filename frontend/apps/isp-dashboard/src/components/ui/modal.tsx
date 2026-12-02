@@ -38,7 +38,7 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/50 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-navy-950/60 p-4 backdrop-blur-[1px]"
       role="presentation"
       onClick={() => {
         if (!disabled) onClose();
@@ -50,14 +50,14 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className={`my-8 w-full ${maxWidthClass} rounded-xl border border-slate-200 bg-white p-6 shadow-xl`}
+        className={`my-8 w-full ${maxWidthClass} rounded-xl border border-border-subtle bg-surface-card p-6 shadow-xl`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
+        <div className="flex items-start justify-between gap-3 border-b border-border-subtle pb-4">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">{title}</h2>
+            <h2 className="text-base font-semibold text-ink-primary">{title}</h2>
             {description && (
-              <p className="mt-0.5 text-xs text-slate-500">{description}</p>
+              <p className="mt-0.5 text-xs text-ink-muted">{description}</p>
             )}
           </div>
           <button
@@ -66,7 +66,7 @@ export function Modal({
             disabled={disabled}
             onClick={onClose}
             aria-label="Close modal"
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 disabled:opacity-50"
+            className="rounded-lg p-1 text-ink-muted hover:bg-surface-hover hover:text-ink-primary disabled:opacity-50"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>

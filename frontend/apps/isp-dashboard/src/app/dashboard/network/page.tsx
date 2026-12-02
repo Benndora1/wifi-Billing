@@ -57,6 +57,8 @@ import {
   syncRouterNas,
 } from "@/lib/api/network";
 
+import { NETWORK_ROUTE_PERMISSIONS } from "@/lib/navigation";
+
 type NetworkTab = "fleet" | "sites" | "sessions";
 
 const ROUTERS_PAGE_SIZE = 20;
@@ -89,7 +91,7 @@ export default function NetworkPage() {
   const canManageSites = hasPermission("network.sites.manage");
 
   const defaultTab: NetworkTab =
-    canReadOps || canReadRouters ? "fleet" : canReadSites ? "sites" : "fleet";
+    canReadOps || canReadRouters ? "fleet" : canReadSites || canManageSites ? "sites" : "fleet";
   const [activeTab, setActiveTab] = useState<NetworkTab>(defaultTab);
 
   // Fleet & Inventory data
@@ -705,13 +707,7 @@ export default function NetworkPage() {
 
   return (
     <PermissionGate
-      anyOf={[
-        "network.routers.read",
-        "network.routers.manage",
-        "network.routers.check",
-        "network.sites.read",
-        "ops.read",
-      ]}
+      anyOf={[...NETWORK_ROUTE_PERMISSIONS]}
       showForbidden
     >
       <div className="space-y-6">

@@ -18,20 +18,20 @@ export function ErrorBanner({
   return (
     <div
       role="alert"
-      className={`flex flex-wrap items-start justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 ${className}`}
+      className={`flex flex-wrap items-start justify-between gap-3 rounded-xl border border-[var(--wf-status-danger-border)] bg-[var(--wf-status-danger-bg)] px-4 py-3 text-sm text-[var(--wf-status-danger-fg)] ${className}`}
     >
       <div className="flex items-start gap-2.5">
-        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
+        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
         <div>
-          <p className="font-medium text-rose-900">{title}</p>
-          <p className="mt-0.5 text-rose-700">{message}</p>
+          <p className="font-semibold">{title}</p>
+          <p className="mt-0.5 opacity-90">{message}</p>
         </div>
       </div>
       {onRetry && (
         <button
           type="button"
           onClick={onRetry}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--wf-status-danger-border)] bg-surface-card px-3 py-1.5 text-xs font-medium text-[var(--wf-status-danger-fg)] hover:bg-surface-hover"
         >
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
           Retry
@@ -51,13 +51,13 @@ export function ForbiddenState({
   return (
     <div
       role="alert"
-      className="flex flex-col items-center justify-center rounded-xl border border-amber-200 bg-amber-50/70 px-6 py-12 text-center"
+      className="flex flex-col items-center justify-center rounded-xl border border-[var(--wf-status-warning-border)] bg-[var(--wf-status-warning-bg)] px-6 py-12 text-center"
     >
-      <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-amber-100 text-amber-700">
+      <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-[var(--wf-status-warning-border)] text-[var(--wf-status-warning-fg)]">
         <ShieldAlert className="h-5 w-5" aria-hidden="true" />
       </div>
-      <h2 className="text-base font-semibold text-slate-900">{title}</h2>
-      <p className="mt-1 max-w-md text-sm text-slate-600">{description}</p>
+      <h2 className="text-base font-semibold text-ink-primary">{title}</h2>
+      <p className="mt-1 max-w-md text-sm text-ink-secondary">{description}</p>
     </div>
   );
 }

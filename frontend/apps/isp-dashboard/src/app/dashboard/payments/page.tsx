@@ -38,6 +38,7 @@ import {
   registerGatewayAccount,
 } from "@/lib/api/payments";
 import { createAllocatedRefund } from "@/lib/api/subscriptions";
+import { PAYMENTS_ROUTE_PERMISSIONS } from "@/lib/navigation";
 
 type PaymentsTab = "ledger" | "reconciliations" | "gateways" | "outbox";
 
@@ -569,7 +570,7 @@ export default function PaymentsPage() {
 
   return (
     <PermissionGate
-      anyOf={["payments.read", "payments.manage", "payments.refund", "payments.reconcile"]}
+      anyOf={[...PAYMENTS_ROUTE_PERMISSIONS]}
       showForbidden
     >
       <div className="space-y-6">

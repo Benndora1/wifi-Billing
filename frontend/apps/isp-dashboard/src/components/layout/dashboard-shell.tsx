@@ -27,7 +27,13 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { ErrorBanner, Skeleton, StatusBadge, toneForStatus } from "@/components/ui";
+import {
+  ErrorBanner,
+  Skeleton,
+  StatusBadge,
+  ThemeToggle,
+  toneForStatus,
+} from "@/components/ui";
 import { useAuth } from "@/context/auth-context";
 import { listInAppInbox } from "@/lib/api/incidents";
 import { useFocusTrap } from "@/lib/focus-trap";
@@ -84,13 +90,15 @@ function SidebarNavList({
             title={collapsed ? item.label : undefined}
             className={`group flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
               active
-                ? "bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-200/70"
-                : "text-slate-700 hover:bg-slate-100 hover:text-slate-900"
+                ? "bg-[var(--wf-status-info-bg)] text-[var(--wf-status-info-fg)] ring-1 ring-inset ring-[var(--wf-status-info-border)]"
+                : "text-ink-secondary hover:bg-surface-hover hover:text-ink-primary"
             } ${collapsed ? "justify-center px-2" : ""}`}
           >
             <Icon
               className={`h-4 w-4 shrink-0 ${
-                active ? "text-sky-600" : "text-slate-400 group-hover:text-slate-600"
+                active
+                  ? "text-brand-600 dark:text-brand-500"
+                  : "text-ink-muted group-hover:text-ink-primary"
               }`}
               aria-hidden="true"
             />
@@ -175,13 +183,13 @@ export function DashboardShell({ children }: { children: ReactNode }) {
   );
 
   const brandName =
-    workspace?.settings.brand_name || workspace?.tenant.name || "WiFiFlow ISP";
+    workspace?.settings.brand_name || workspace?.tenant.name || "WiFlow ISP";
   const brandColor = sanitizeHexColor(workspace?.settings.primary_color);
 
   if (loading) {
     return (
-      <div className="flex min-h-screen bg-slate-50">
-        <div className="hidden w-64 border-r border-slate-200 bg-white p-5 lg:block">
+      <div className="flex min-h-screen bg-surface-page">
+        <div className="hidden w-64 border-r border-border-subtle bg-surface-card p-5 lg:block">
           <Skeleton className="h-7 w-32" />
           <div className="mt-8 space-y-3">
             {Array.from({ length: 8 }).map((_, idx) => (
@@ -216,29 +224,30 @@ export function DashboardShell({ children }: { children: ReactNode }) {
     return null;
   }
 
-  const userInitials = auth.user.full_name
-    .split(" ")
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() || "")
-    .join("") || "U";
+  const userInitials =
+    auth.user.full_name
+      .split(" ")
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part[0]?.toUpperCase() || "")
+      .join("") || "U";
 
   return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-900">
+    <div className="flex min-h-screen bg-surface-page text-ink-primary">
       <a
         href="#dashboard-main"
-        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-sky-600 focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-white"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-brand-600 focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-white"
       >
         Skip to main content
       </a>
 
       {/* Desktop Sidebar */}
       <aside
-        className={`hidden shrink-0 flex-col border-r border-slate-200 bg-white transition-[width] duration-200 lg:flex ${
+        className={`hidden shrink-0 flex-col border-r border-border-subtle bg-surface-card transition-[width] duration-200 lg:flex ${
           sidebarCollapsed ? "w-[72px]" : "w-64"
         }`}
       >
-        <div className="flex h-16 items-center justify-between border-b border-slate-200 px-3.5">
+        <div className="flex h-16 items-center justify-between border-b border-border-subtle px-3.5">
           <Link
             href="/dashboard"
             className={`flex items-center gap-2.5 overflow-hidden ${
@@ -253,11 +262,11 @@ export function DashboardShell({ children }: { children: ReactNode }) {
             </div>
             {!sidebarCollapsed && (
               <div className="min-w-0">
-                <p className="truncate text-sm font-semibold text-slate-900">
+                <p className="truncate text-sm font-semibold text-ink-primary">
                   {brandName}
                 </p>
-                <p className="truncate text-[11px] font-medium text-slate-500">
-                  WiFiFlow Console
+                <p className="truncate text-[11px] font-medium text-ink-muted">
+                  WiFlow Console
                 </p>
               </div>
             )}
@@ -267,7 +276,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
             type="button"
             onClick={() => setSidebarCollapsed((v) => !v)}
             aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+            className="rounded-lg p-1.5 text-ink-muted hover:bg-surface-hover hover:text-ink-primary"
           >
             {sidebarCollapsed ? (
               <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
@@ -286,10 +295,13 @@ export function DashboardShell({ children }: { children: ReactNode }) {
         </div>
 
         {!sidebarCollapsed && (
-          <div className="border-t border-slate-200 p-3.5 text-xs text-slate-500">
+          <div className="border-t border-border-subtle p-3.5 text-xs text-ink-muted">
             <div className="flex items-center gap-2">
-              <ShieldCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-              <span className="truncate font-medium text-slate-700">
+              <ShieldCheck
+                className="h-4 w-4 text-[var(--wf-status-success-dot)]"
+                aria-hidden="true"
+              />
+              <span className="truncate font-medium text-ink-secondary">
                 {workspace?.tenant.status || "Authenticated"}
               </span>
               {workspace?.subscription && (
@@ -312,16 +324,16 @@ export function DashboardShell({ children }: { children: ReactNode }) {
           aria-label="Mobile navigation"
         >
           <div
-            className="fixed inset-0 bg-slate-950/50 backdrop-blur-[1px]"
+            className="fixed inset-0 bg-navy-950/60 backdrop-blur-[1px]"
             aria-hidden="true"
             onClick={() => setMobileMenuOpen(false)}
           />
           <div
             ref={mobileDrawerRef}
             tabIndex={-1}
-            className="relative z-50 flex w-72 max-w-[85vw] flex-col bg-white shadow-xl"
+            className="relative z-50 flex w-72 max-w-[85vw] flex-col border-r border-border-subtle bg-surface-card shadow-xl"
           >
-            <div className="flex h-16 items-center justify-between border-b border-slate-200 px-4">
+            <div className="flex h-16 items-center justify-between border-b border-border-subtle px-4">
               <div className="flex items-center gap-2.5">
                 <div
                   className="flex h-9 w-9 items-center justify-center rounded-lg text-white"
@@ -330,11 +342,11 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                   <Wifi className="h-5 w-5" aria-hidden="true" />
                 </div>
                 <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold text-slate-900">
+                  <p className="truncate text-sm font-semibold text-ink-primary">
                     {brandName}
                   </p>
-                  <p className="truncate text-[11px] text-slate-500">
-                    WiFiFlow Console
+                  <p className="truncate text-[11px] text-ink-muted">
+                    WiFlow Console
                   </p>
                 </div>
               </div>
@@ -343,7 +355,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
                 aria-label="Close navigation menu"
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+                className="rounded-lg p-1.5 text-ink-muted hover:bg-surface-hover"
               >
                 <X className="h-5 w-5" aria-hidden="true" />
               </button>
@@ -363,13 +375,13 @@ export function DashboardShell({ children }: { children: ReactNode }) {
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-slate-200 bg-white/95 px-4 backdrop-blur-xs sm:px-6">
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-border-subtle bg-surface-card/95 px-4 backdrop-blur-xs sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className="rounded-lg p-2 text-slate-600 hover:bg-slate-100 lg:hidden"
+              className="rounded-lg p-2 text-ink-secondary hover:bg-surface-hover lg:hidden"
             >
               <Menu className="h-5 w-5" aria-hidden="true" />
             </button>
@@ -390,7 +402,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                       void switchTenant(e.target.value);
                     }
                   }}
-                  className="max-w-[200px] truncate rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-sm font-medium text-slate-800 hover:bg-white focus:border-sky-500 focus:bg-white focus:outline-none focus:ring-1 focus:ring-sky-500 disabled:opacity-50 sm:max-w-[260px]"
+                  className="max-w-[200px] truncate rounded-lg border border-border-strong bg-surface-subtle px-3 py-1.5 text-sm font-medium text-ink-primary hover:bg-surface-hover focus:border-brand-500 focus:bg-surface-card focus:outline-none focus:ring-1 focus:ring-brand-500 disabled:opacity-50 sm:max-w-[260px]"
                 >
                   {!auth.active_tenant_id && (
                     <option value="">Select tenant...</option>
@@ -406,6 +418,8 @@ export function DashboardShell({ children }: { children: ReactNode }) {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3">
+            <ThemeToggle compact />
+
             {/* Notification Area */}
             <div className="relative">
               <button
@@ -416,7 +430,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                 }}
                 aria-label="Notifications"
                 aria-expanded={notificationsOpen}
-                className="relative rounded-lg p-2 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                className="relative rounded-lg p-2 text-ink-secondary hover:bg-surface-hover hover:text-ink-primary"
               >
                 <Bell className="h-5 w-5" aria-hidden="true" />
                 {visibleUnreadAlerts.length > 0 && (
@@ -433,10 +447,10 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                 <div
                   role="region"
                   aria-label="Notification center"
-                  className="absolute right-0 mt-2 w-80 rounded-xl border border-slate-200 bg-white p-4 shadow-lg"
+                  className="absolute right-0 mt-2 w-80 rounded-xl border border-border-subtle bg-surface-card p-4 shadow-lg"
                 >
-                  <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
-                    <p className="text-sm font-semibold text-slate-900">
+                  <div className="flex items-center justify-between border-b border-border-subtle pb-2.5">
+                    <p className="text-sm font-semibold text-ink-primary">
                       NOC Inbox
                     </p>
                     <StatusBadge
@@ -449,25 +463,28 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                     />
                   </div>
                   {!canReadNocInbox ? (
-                    <p className="mt-3 text-xs leading-relaxed text-slate-600">
+                    <p className="mt-3 text-xs leading-relaxed text-ink-secondary">
                       Requires the <code className="font-mono">ops.read</code>{" "}
                       permission to inspect shared NOC incident alerts.
                     </p>
                   ) : visibleUnreadAlerts.length === 0 ? (
-                    <p className="mt-3 text-xs leading-relaxed text-slate-600">
+                    <p className="mt-3 text-xs leading-relaxed text-ink-secondary">
                       No unread in-app NOC incident notifications for this tenant.
                     </p>
                   ) : (
-                    <ul className="mt-2.5 max-h-60 divide-y divide-slate-100 overflow-y-auto text-xs">
+                    <ul className="mt-2.5 max-h-60 divide-y divide-border-subtle overflow-y-auto text-xs">
                       {visibleUnreadAlerts.slice(0, 5).map((n) => (
                         <li key={n.id} className="py-2">
-                          <p className="font-medium text-slate-900">
+                          <p className="font-medium text-ink-primary">
                             {n.event_type}
                           </p>
-                          <p className="mt-0.5 truncate text-slate-600">
-                            {String(n.payload_json?.title || `Incident ${n.incident_id.slice(0, 8)}`)}
+                          <p className="mt-0.5 truncate text-ink-secondary">
+                            {String(
+                              n.payload_json?.title ||
+                                `Incident ${n.incident_id.slice(0, 8)}`
+                            )}
                           </p>
-                          <p className="mt-0.5 text-[11px] text-slate-400">
+                          <p className="mt-0.5 text-[11px] text-ink-muted">
                             {new Date(n.created_at).toLocaleString()}
                           </p>
                         </li>
@@ -475,11 +492,11 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                     </ul>
                   )}
                   {canReadNocInbox && (
-                    <div className="mt-3 border-t border-slate-100 pt-2.5 text-right">
+                    <div className="mt-3 border-t border-border-subtle pt-2.5 text-right">
                       <Link
                         href="/dashboard/incidents"
                         onClick={() => setNotificationsOpen(false)}
-                        className="text-xs font-medium text-sky-700 hover:underline"
+                        className="text-xs font-medium text-brand-600 hover:underline dark:text-brand-500"
                       >
                         Open Incidents &amp; NOC →
                       </Link>
@@ -499,27 +516,30 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                 }}
                 aria-expanded={profileOpen}
                 aria-label="User account menu"
-                className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm hover:bg-slate-50"
+                className="flex items-center gap-2 rounded-lg border border-border-subtle bg-surface-card px-2.5 py-1.5 text-sm hover:bg-surface-hover"
               >
-                <span className="flex h-7 w-7 items-center justify-center rounded-full bg-sky-100 text-xs font-semibold text-sky-800">
+                <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--wf-status-info-bg)] text-xs font-semibold text-[var(--wf-status-info-fg)]">
                   {userInitials}
                 </span>
-                <span className="hidden max-w-[140px] truncate text-left text-xs font-medium text-slate-800 sm:block">
+                <span className="hidden max-w-[140px] truncate text-left text-xs font-medium text-ink-primary sm:block">
                   {auth.user.full_name}
                 </span>
-                <ChevronDown className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                <ChevronDown
+                  className="h-3.5 w-3.5 text-ink-muted"
+                  aria-hidden="true"
+                />
               </button>
 
               {profileOpen && (
                 <div
                   role="menu"
-                  className="absolute right-0 mt-2 w-64 rounded-xl border border-slate-200 bg-white p-2 shadow-lg"
+                  className="absolute right-0 mt-2 w-64 rounded-xl border border-border-subtle bg-surface-card p-2 shadow-lg"
                 >
-                  <div className="border-b border-slate-100 px-3 py-2">
-                    <p className="truncate text-sm font-semibold text-slate-900">
+                  <div className="border-b border-border-subtle px-3 py-2">
+                    <p className="truncate text-sm font-semibold text-ink-primary">
                       {auth.user.full_name}
                     </p>
-                    <p className="truncate text-xs text-slate-500">
+                    <p className="truncate text-xs text-ink-muted">
                       {auth.user.email}
                     </p>
                   </div>
@@ -527,18 +547,18 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                     href="/dashboard/settings"
                     role="menuitem"
                     onClick={() => setProfileOpen(false)}
-                    className="mt-1 flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100"
+                    className="mt-1 flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-ink-secondary hover:bg-surface-hover hover:text-ink-primary"
                   >
-                    <Settings className="h-4 w-4 text-slate-400" aria-hidden="true" />
-                    Workspace & Sessions
+                    <Settings className="h-4 w-4 text-ink-muted" aria-hidden="true" />
+                    Workspace &amp; Sessions
                   </Link>
                   <button
                     type="button"
                     role="menuitem"
                     onClick={() => void logout()}
-                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-rose-700 hover:bg-rose-50"
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-[var(--wf-status-danger-fg)] hover:bg-[var(--wf-status-danger-bg)]"
                   >
-                    <LogOut className="h-4 w-4 text-rose-500" aria-hidden="true" />
+                    <LogOut className="h-4 w-4" aria-hidden="true" />
                     Sign out
                   </button>
                 </div>

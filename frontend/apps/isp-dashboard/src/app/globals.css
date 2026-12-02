@@ -1,32 +1,144 @@
 @import "tailwindcss";
 
-@theme {
-  --color-brand-50: #f0f9ff;
-  --color-brand-100: #e0f2fe;
-  --color-brand-500: #0ea5e9;
-  --color-brand-600: #0284c7;
-  --color-brand-700: #0369a1;
-  --color-surface: #ffffff;
-  --color-surface-muted: #f8fafc;
-  --color-border-subtle: #e2e8f0;
-  --color-ink-primary: #0f172a;
-  --color-ink-secondary: #475569;
-  --color-ink-muted: #64748b;
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  color-scheme: light;
+
+  /* WiFlow Brand Identity */
+  --wf-navy-950: #060b16;
+  --wf-navy-900: #0b1222;
+  --wf-navy-800: #13203b;
+  --wf-brand-50: #f0f9ff;
+  --wf-brand-100: #e0f2fe;
+  --wf-brand-500: #0ea5e9;
+  --wf-brand-600: #0284c7;
+  --wf-brand-700: #0369a1;
+
+  /* Light Surfaces & Borders */
+  --wf-surface-page: #f8fafc;
+  --wf-surface-card: #ffffff;
+  --wf-surface-elevated: #ffffff;
+  --wf-surface-subtle: #f1f5f9;
+  --wf-surface-hover: #f1f5f9;
+  --wf-border-subtle: #e2e8f0;
+  --wf-border-strong: #cbd5e1;
+
+  /* Light Typography */
+  --wf-ink-primary: #0f172a;
+  --wf-ink-secondary: #475569;
+  --wf-ink-muted: #64748b;
+
+  /* Interactive & Focus */
+  --wf-focus-ring: #0284c7;
+
+  /* Semantic Status Tokens (Light) */
+  --wf-status-success-bg: #ecfdf5;
+  --wf-status-success-fg: #047857;
+  --wf-status-success-border: rgba(5, 150, 105, 0.22);
+  --wf-status-success-dot: #10b981;
+
+  --wf-status-warning-bg: #fffbeb;
+  --wf-status-warning-fg: #b45309;
+  --wf-status-warning-border: rgba(217, 119, 6, 0.24);
+  --wf-status-warning-dot: #f59e0b;
+
+  --wf-status-danger-bg: #fff1f2;
+  --wf-status-danger-fg: #be123c;
+  --wf-status-danger-border: rgba(225, 29, 72, 0.22);
+  --wf-status-danger-dot: #f43f5e;
+
+  --wf-status-info-bg: #f0f9ff;
+  --wf-status-info-fg: #0369a1;
+  --wf-status-info-border: rgba(2, 132, 199, 0.24);
+  --wf-status-info-dot: #0ea5e9;
+
+  --wf-status-neutral-bg: #f1f5f9;
+  --wf-status-neutral-fg: #334155;
+  --wf-status-neutral-border: rgba(100, 116, 139, 0.24);
+  --wf-status-neutral-dot: #94a3b8;
+}
+
+.dark,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Dark Surfaces & Borders (WiFlow Deep Navy) */
+  --wf-surface-page: #060b16;
+  --wf-surface-card: #0b1222;
+  --wf-surface-elevated: #13203b;
+  --wf-surface-subtle: #0f172a;
+  --wf-surface-hover: #172544;
+  --wf-border-subtle: #1e293b;
+  --wf-border-strong: #334155;
+
+  /* Dark Typography */
+  --wf-ink-primary: #f8fafc;
+  --wf-ink-secondary: #cbd5e1;
+  --wf-ink-muted: #94a3b8;
+
+  /* Interactive & Focus */
+  --wf-focus-ring: #0ea5e9;
+
+  /* Semantic Status Tokens (Dark) */
+  --wf-status-success-bg: rgba(16, 185, 129, 0.14);
+  --wf-status-success-fg: #6ee7b7;
+  --wf-status-success-border: rgba(16, 185, 129, 0.32);
+  --wf-status-success-dot: #34d399;
+
+  --wf-status-warning-bg: rgba(245, 158, 11, 0.14);
+  --wf-status-warning-fg: #fcd34d;
+  --wf-status-warning-border: rgba(245, 158, 11, 0.32);
+  --wf-status-warning-dot: #fbbf24;
+
+  --wf-status-danger-bg: rgba(244, 63, 94, 0.14);
+  --wf-status-danger-fg: #fda4af;
+  --wf-status-danger-border: rgba(244, 63, 94, 0.32);
+  --wf-status-danger-dot: #fb7185;
+
+  --wf-status-info-bg: rgba(14, 165, 233, 0.14);
+  --wf-status-info-fg: #7dd3fc;
+  --wf-status-info-border: rgba(14, 165, 233, 0.32);
+  --wf-status-info-dot: #38bdf8;
+
+  --wf-status-neutral-bg: rgba(148, 163, 184, 0.14);
+  --wf-status-neutral-fg: #cbd5e1;
+  --wf-status-neutral-border: rgba(148, 163, 184, 0.28);
+  --wf-status-neutral-dot: #94a3b8;
+}
+
+@theme inline {
+  --color-navy-950: var(--wf-navy-950);
+  --color-navy-900: var(--wf-navy-900);
+  --color-navy-800: var(--wf-navy-800);
+  --color-brand-50: var(--wf-brand-50);
+  --color-brand-100: var(--wf-brand-100);
+  --color-brand-500: var(--wf-brand-500);
+  --color-brand-600: var(--wf-brand-600);
+  --color-brand-700: var(--wf-brand-700);
+  --color-surface: var(--wf-surface-card);
+  --color-surface-page: var(--wf-surface-page);
+  --color-surface-card: var(--wf-surface-card);
+  --color-surface-elevated: var(--wf-surface-elevated);
+  --color-surface-muted: var(--wf-surface-subtle);
+  --color-surface-subtle: var(--wf-surface-subtle);
+  --color-surface-hover: var(--wf-surface-hover);
+  --color-border-subtle: var(--wf-border-subtle);
+  --color-border-strong: var(--wf-border-strong);
+  --color-ink-primary: var(--wf-ink-primary);
+  --color-ink-secondary: var(--wf-ink-secondary);
+  --color-ink-muted: var(--wf-ink-muted);
 }
 
 @layer base {
-  html {
-    color-scheme: light;
-  }
-
   body {
-    background-color: var(--color-surface-muted);
-    color: var(--color-ink-primary);
+    background-color: var(--wf-surface-page);
+    color: var(--wf-ink-primary);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
   :focus-visible {
-    outline: 2px solid var(--color-brand-600);
+    outline: 2px solid var(--wf-focus-ring);
     outline-offset: 2px;
   }
 }

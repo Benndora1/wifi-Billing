@@ -55,7 +55,7 @@ export function DataTable<T>({
 
   if (loading) {
     return (
-      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
+      <div className="overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-xs">
         <TableSkeleton rows={5} columns={Math.max(columns.length, 3)} />
       </div>
     );
@@ -76,17 +76,17 @@ export function DataTable<T>({
     : 1;
 
   return (
-    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
+    <div className="overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-xs">
       <div className="overflow-x-auto">
-        <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
+        <table className="min-w-full divide-y divide-border-subtle text-left text-sm">
           {caption && <caption className="sr-only">{caption}</caption>}
-          <thead className="bg-slate-50/80">
+          <thead className="bg-surface-subtle">
             <tr>
               {columns.map((col) => (
                 <th
                   key={col.key}
                   scope="col"
-                  className={`whitespace-nowrap px-4 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500 ${
+                  className={`whitespace-nowrap px-4 py-3 text-xs font-semibold uppercase tracking-wide text-ink-muted ${
                     col.align === "right"
                       ? "text-right"
                       : col.align === "center"
@@ -99,13 +99,16 @@ export function DataTable<T>({
               ))}
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-100 bg-white">
+          <tbody className="divide-y divide-border-subtle bg-surface-card">
             {rows.map((row) => (
-              <tr key={rowKey(row)} className="transition-colors hover:bg-slate-50/70">
+              <tr
+                key={rowKey(row)}
+                className="transition-colors hover:bg-surface-hover"
+              >
                 {columns.map((col) => (
                   <td
                     key={col.key}
-                    className={`whitespace-nowrap px-4 py-3 text-slate-700 ${
+                    className={`whitespace-nowrap px-4 py-3 text-ink-secondary ${
                       col.align === "right"
                         ? "text-right"
                         : col.align === "center"
@@ -123,18 +126,19 @@ export function DataTable<T>({
       </div>
 
       {pagination && pagination.totalItems > pagination.pageSize && (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/50 px-4 py-3 text-xs text-slate-600">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle bg-surface-subtle px-4 py-3 text-xs text-ink-secondary">
           <p>
-            Page <span className="font-semibold text-slate-900">{pagination.page}</span> of{" "}
-            <span className="font-semibold text-slate-900">{totalPages}</span> ({pagination.totalItems}{" "}
-            total)
+            Page{" "}
+            <span className="font-semibold text-ink-primary">{pagination.page}</span> of{" "}
+            <span className="font-semibold text-ink-primary">{totalPages}</span> (
+            {pagination.totalItems} total)
           </p>
           <div className="flex items-center gap-2">
             <button
               type="button"
               disabled={pagination.page <= 1}
               onClick={() => pagination.onPageChange(pagination.page - 1)}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-lg border border-border-strong bg-surface-card px-2.5 py-1.5 font-medium text-ink-secondary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
               <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
               Previous
@@ -143,7 +147,7 @@ export function DataTable<T>({
               type="button"
               disabled={pagination.page >= totalPages}
               onClick={() => pagination.onPageChange(pagination.page + 1)}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-lg border border-border-strong bg-surface-card px-2.5 py-1.5 font-medium text-ink-secondary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
               Next
               <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />

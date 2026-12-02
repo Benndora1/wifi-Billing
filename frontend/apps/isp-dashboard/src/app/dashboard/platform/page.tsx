@@ -12,16 +12,24 @@ import {
   toneForStatus,
   type DataTableColumn,
 } from "@/components/ui";
+import { useAuth } from "@/context/auth-context";
 import { apiRequest } from "@/lib/api-client";
 
 export default function PlatformTenantsPage() {
+  const { auth } = useAuth();
+  const isPlatformAdmin = Boolean(auth?.user.is_platform_admin);
+
   const [tenants, setTenants] = useState<TenantSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(isPlatformAdmin);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("ALL");
 
   const loadTenants = useCallback(async () => {
+    if (!isPlatformAdmin) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     const res = await apiRequest<TenantSummary[]>("/api/v1/platform/tenants");
@@ -31,9 +39,12 @@ export default function PlatformTenantsPage() {
       return;
     }
     setTenants(res.data);
-  }, []);
+  }, [isPlatformAdmin]);
 
   useEffect(() => {
+    if (!isPlatformAdmin) {
+      return;
+    }
     let active = true;
     async function fetchInitial() {
       const res = await apiRequest<TenantSummary[]>("/api/v1/platform/tenants");
@@ -49,7 +60,7 @@ export default function PlatformTenantsPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [isPlatformAdmin]);
 
   const filteredTenants = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -69,15 +80,17 @@ export default function PlatformTenantsPage() {
       header: "ISP Tenant",
       render: (t) => (
         <div>
-          <p className="font-medium text-slate-900">{t.name}</p>
-          <p className="font-mono text-xs text-slate-500">{t.slug}</p>
+          <p className="font-medium text-ink-primary">{t.name}</p>
+          <p className="font-mono text-xs text-ink-muted">{t.slug}</p>
         </div>
       ),
     },
     {
       key: "status",
       header: "Status",
-      render: (t) => <StatusBadge label={t.status} tone={toneForStatus(t.status)} dot />,
+      render: (t) => (
+        <StatusBadge label={t.status} tone={toneForStatus(t.status)} dot />
+      ),
     },
     {
       key: "plan",
@@ -85,21 +98,23 @@ export default function PlatformTenantsPage() {
       render: (t) =>
         t.subscription ? (
           <div className="flex items-center gap-2">
-            <span className="font-medium text-slate-800">{t.subscription.plan_name}</span>
+            <span className="font-medium text-ink-primary">
+              {t.subscription.plan_name}
+            </span>
             <StatusBadge
               label={t.subscription.status}
               tone={toneForStatus(t.subscription.status)}
             />
           </div>
         ) : (
-          <span className="text-xs text-slate-400">Unassigned</span>
+          <span className="text-xs text-ink-muted">Unassigned</span>
         ),
     },
     {
       key: "region",
       header: "Currency / Timezone",
       render: (t) => (
-        <span className="text-xs text-slate-600">
+        <span className="text-xs text-ink-secondary">
           {t.currency_code} · {t.timezone}
         </span>
       ),
@@ -145,7 +160,7 @@ export default function PlatformTenantsPage() {
           columns={columns}
           rows={filteredTenants}
           rowKey={(t) => t.id}
-          loading={loading}
+          loading={isPlatformAdmin && loading}
           error={error}
           onRetry={() => void loadTenants()}
           emptyTitle="No matching tenants"
