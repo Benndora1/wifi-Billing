@@ -107,15 +107,26 @@ def map_pesapal_status_code(status_code: int) -> PesapalStatusLabel:
 
 
 def validate_pesapal_redirect_url(redirect_url: str, environment: str) -> str:
-    """Ensure redirect_url is HTTPS with no credentials and targets Pesapal's official host."""
-    cleaned = (redirect_url or "").strip()
+    """Ensure redirect_url is HTTPS (port 443/default) with no credentials on Pesapal's host."""
+    raw = redirect_url or ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("Pesapal redirect_url contains invalid control characters.")
+    cleaned = raw.strip()
     if not cleaned:
         raise ValueError("Pesapal redirect_url is empty.")
-    parsed = urlparse(cleaned)
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("Pesapal redirect_url contains invalid whitespace characters.")
+    try:
+        parsed = urlparse(cleaned)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Pesapal redirect_url is malformed.") from exc
     if parsed.scheme != "https":
         raise ValueError("Pesapal redirect_url must use HTTPS.")
-    if parsed.username or parsed.password:
+    if parsed.username or parsed.password or "@" in parsed.netloc:
         raise ValueError("Pesapal redirect_url must not contain embedded credentials.")
+    if port not in (None, 443):
+        raise ValueError("Pesapal redirect_url must use the default HTTPS port (443).")
     host = (parsed.hostname or "").lower()
     allowed = PESAPAL_ALLOWED_REDIRECT_HOSTS.get(environment, frozenset())
     if host not in allowed:

@@ -16,21 +16,35 @@ import logging
 import os
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import redis
 from celery import Celery, signals  # type: ignore[import-untyped]
+from sqlalchemy import select
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_engine, get_session_factory
-from app.db.tenant_context import VerifiedPlatformWorkerContext
+from app.db.tenant_context import (
+    VerifiedPlatformWorkerContext,
+    VerifiedTenantContext,
+    tenant_scoped_transaction,
+)
 from app.integrations.payments.pesapal.adapter import PesapalAdapter
 from app.integrations.radius.coa import RadclientCoaAdapter
-from app.modules.monitoring.alerting_service import deliver_platform_notifications
+from app.integrations.routers.mikrotik.adapter import MikroTikRouterAdapter
+from app.modules.monitoring.alerting_service import (
+    deliver_platform_notifications,
+    deliver_tenant_notifications,
+)
 from app.modules.monitoring.incident_service import (
     evaluate_platform_sla_escalations,
+    evaluate_tenant_sla_escalations,
     expire_platform_suppressed_incidents,
+    expire_tenant_suppressed_incidents,
 )
+from app.modules.monitoring.network_monitoring_service import poll_tenant_routers_health
+from app.modules.monitoring.reconciliation_service import run_tenant_reconciliation
+from app.modules.monitoring.recovery_service import run_tenant_recovery_sweep
 from app.modules.monitoring.worker_lifecycle import attach_celery_lifecycle_hooks
 from app.modules.payments.pesapal_service import process_due_pesapal_verification_jobs
 from app.modules.subscriptions.service import (
@@ -39,11 +53,13 @@ from app.modules.subscriptions.service import (
     process_tenant_outbox_events,
     sweep_due_subscriptions_for_tenant,
 )
+from app.modules.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TASK_SOFT_TIME_LIMIT_SECONDS = 120
 DEFAULT_TASK_TIME_LIMIT_SECONDS = 180
+MAX_INCIDENT_SWEEP_ITEMS = 200
 
 
 class TenantSweepFailureError(RuntimeError):
@@ -308,3 +324,226 @@ def sweep_pesapal_verification_jobs_task(limit: int = 50) -> dict[str, int]:
         adapter=PesapalAdapter(),
         limit=limit,
     )
+
+
+def _validate_and_bound_max_items(max_items: int) -> int:
+    """Validate max_items is a positive integer (rejecting booleans) and clamp to [1, 200]."""
+    if isinstance(max_items, bool) or not isinstance(max_items, int) or max_items < 1:
+        raise ValueError("max_items must be a positive integer.")
+    return min(max_items, MAX_INCIDENT_SWEEP_ITEMS)
+
+
+def _resolve_verified_tenant_worker_context(tenant_id: str) -> VerifiedTenantContext | None:
+    """Parse tenant_id and verify ACTIVE tenant existence under tenant-scoped FORCE RLS."""
+    try:
+        parsed_tid = UUID(str(tenant_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("Invalid tenant_id format.") from exc
+
+    candidate_ctx = VerifiedTenantContext(
+        tenant_id=parsed_tid,
+        user_id=UUID(int=0),
+        membership_id=UUID(int=0),
+    )
+    session_factory = get_session_factory()
+    with tenant_scoped_transaction(session_factory, candidate_ctx) as session:
+        status = session.scalar(select(Tenant.status).where(Tenant.id == parsed_tid))
+        if status != "ACTIVE":
+            return None
+    return candidate_ctx
+
+
+@celery_app.task(name="wiflow.reconcile_tenant")  # type: ignore[misc]
+def reconcile_tenant_task(
+    tenant_id: str,
+    batch_size: int = 200,
+    stale_run_timeout_seconds: int = 1800,
+) -> dict[str, Any]:
+    """Run on-demand tenant-scoped read-only reconciliation (no Beat schedule)."""
+    settings = get_settings()
+    session_factory = get_session_factory()
+    ctx = VerifiedTenantContext(
+        tenant_id=UUID(str(tenant_id)),
+        user_id=UUID(int=0),
+        membership_id=UUID(int=0),
+    )
+    run = run_tenant_reconciliation(
+        session_factory,
+        tenant_ctx=ctx,
+        settings=settings,
+        batch_size=batch_size,
+        trigger_source="CELERY_SCHEDULED",
+        stale_run_timeout_seconds=stale_run_timeout_seconds,
+    )
+    return {
+        "run_id": str(run.id),
+        "tenant_id": str(run.tenant_id),
+        "status": run.status,
+        "records_inspected": run.records_inspected,
+        "findings_created": run.findings_created,
+        "findings_updated": run.findings_updated,
+        "findings_reopened": run.findings_reopened,
+    }
+
+
+@celery_app.task(name="wiflow.poll_tenant_routers_health")  # type: ignore[misc]
+def poll_tenant_routers_health_task(
+    tenant_id: str,
+    batch_size: int = 20,
+    max_routers: int = 100,
+    max_concurrency: int = 4,
+) -> dict[str, Any]:
+    """Run bounded on-demand tenant-scoped router health polling (no Beat schedule)."""
+    settings = get_settings()
+    session_factory = get_session_factory()
+    ctx = VerifiedTenantContext(
+        tenant_id=UUID(str(tenant_id)),
+        user_id=UUID(int=0),
+        membership_id=UUID(int=0),
+    )
+    sweep = poll_tenant_routers_health(
+        session_factory,
+        settings=settings,
+        adapter=MikroTikRouterAdapter(),
+        tenant_ctx=ctx,
+        batch_size=batch_size,
+        max_routers=max_routers,
+        max_concurrency=max_concurrency,
+    )
+    return {
+        "tenant_id": str(sweep["tenant_id"]),
+        "total_eligible": sweep["total_eligible"],
+        "polled": sweep["polled"],
+        "online": sweep["online"],
+        "degraded": sweep["degraded"],
+        "offline": sweep["offline"],
+        "skipped_in_progress": sweep["skipped_in_progress"],
+        "skipped_lock_unavailable": sweep["skipped_lock_unavailable"],
+        "errors": sweep["errors"],
+        "truncated_by_limit": sweep["truncated_by_limit"],
+    }
+
+
+@celery_app.task(name="wiflow.recover_tenant")  # type: ignore[misc]
+def recover_tenant_task(
+    tenant_id: str,
+    max_operations: int = 25,
+) -> dict[str, Any]:
+    """Run bounded on-demand tenant-scoped recovery sweep (strictly no Beat schedule)."""
+    settings = get_settings()
+    session_factory = get_session_factory()
+    ctx = VerifiedTenantContext(
+        tenant_id=UUID(str(tenant_id)),
+        user_id=UUID(int=0),
+        membership_id=UUID(int=0),
+    )
+    report = run_tenant_recovery_sweep(
+        session_factory,
+        settings=settings,
+        coa_adapter=RadclientCoaAdapter(),
+        router_adapter=MikroTikRouterAdapter(),
+        tenant_ctx=ctx,
+        trigger_source="AUTO_SWEEP",
+        max_operations=max_operations,
+    )
+    return {
+        "tenant_id": str(report["tenant_id"]),
+        "supersession": report["supersession"],
+        "detection": report["detection"],
+        "execution": report["execution"],
+    }
+
+
+@celery_app.task(name="wiflow.deliver_tenant_notifications")  # type: ignore[misc]
+def deliver_tenant_notifications_task(
+    tenant_id: str,
+    batch_size: int = 20,
+) -> dict[str, Any]:
+    """Run bounded on-demand tenant-scoped notification delivery (strictly no Beat schedule)."""
+    settings = get_settings()
+    session_factory = get_session_factory()
+    ctx = VerifiedTenantContext(
+        tenant_id=UUID(str(tenant_id)),
+        user_id=UUID(int=0),
+        membership_id=UUID(int=0),
+    )
+    report = deliver_tenant_notifications(
+        session_factory,
+        settings=settings,
+        tenant_ctx=ctx,
+        batch_size=max(1, min(batch_size, 100)),
+    )
+    return {
+        "tenant_id": str(report["tenant_id"]),
+        "claimed": report["claimed"],
+        "sent": report["sent"],
+        "retry_scheduled": report["retry_scheduled"],
+        "dead_lettered": report["dead_lettered"],
+        "suppressed_disabled": report["suppressed_disabled"],
+        "deferred_quiet_hours": report["deferred_quiet_hours"],
+        "lease_lost": report["lease_lost"],
+    }
+
+
+@celery_app.task(name="wiflow.evaluate_tenant_incident_sla_and_suppressions")  # type: ignore[misc]
+def evaluate_tenant_incident_sla_and_suppressions_task(
+    tenant_id: str,
+    max_items: int = 100,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Bounded on-demand tenant SLA escalation & suppression-expiry task (no Beat schedule)."""
+    safe_tid = "invalid"
+    try:
+        bounded_max = _validate_and_bound_max_items(max_items)
+        ctx = _resolve_verified_tenant_worker_context(tenant_id)
+        if ctx is None:
+            parsed_tid = UUID(str(tenant_id))
+            safe_tid = str(parsed_tid)
+            return {
+                "scope": "TENANT",
+                "tenant_id": safe_tid,
+                "tenant_active": False,
+                "max_items": bounded_max,
+                "suppressions_evaluated": 0,
+                "suppressions_expired_reopened": 0,
+                "escalations_evaluated": 0,
+                "escalated_level_1": 0,
+                "escalated_level_2": 0,
+            }
+
+        safe_tid = str(ctx.tenant_id)
+        settings = get_settings()
+        session_factory = get_session_factory()
+        exp_report = expire_tenant_suppressed_incidents(
+            session_factory,
+            settings=settings,
+            tenant_ctx=ctx,
+            max_items=bounded_max,
+            request_id=request_id,
+        )
+        esc_report = evaluate_tenant_sla_escalations(
+            session_factory,
+            settings=settings,
+            tenant_ctx=ctx,
+            max_items=bounded_max,
+            request_id=request_id,
+        )
+        return {
+            "scope": "TENANT",
+            "tenant_id": safe_tid,
+            "tenant_active": True,
+            "max_items": bounded_max,
+            "suppressions_evaluated": exp_report["evaluated"],
+            "suppressions_expired_reopened": exp_report["expired_reopened"],
+            "escalations_evaluated": esc_report["evaluated"],
+            "escalated_level_1": esc_report["escalated_level_1"],
+            "escalated_level_2": esc_report["escalated_level_2"],
+        }
+    except Exception as exc:
+        logger.error(
+            "Tenant incident SLA/suppression task failed: tenant_id=%s request_id=%s error_type=%s",
+            safe_tid,
+            request_id,
+            type(exc).__name__,
+        )
+        raise
