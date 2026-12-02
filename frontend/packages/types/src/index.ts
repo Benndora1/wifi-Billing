@@ -695,9 +695,10 @@ export interface GatewayAccount {
   tenant_id: string;
   provider_code: string;
   environment: string;
-  shortcode: string;
-  shortcode_type: string;
+  shortcode: string | null;
+  shortcode_type: string | null;
   callback_base_url: string;
+  provider_config_json?: Record<string, unknown> | null;
   key_version: number;
   is_active: boolean;
   created_at: string;
@@ -791,9 +792,22 @@ export interface PaymentReconciliation {
   discrepancy_amount: string | null;
   currency_code: string;
   reason: string;
+  dedup_key?: string | null;
+  resolution_notes?: string | null;
   resolved_by_user_id: string | null;
   resolved_at: string | null;
   created_at: string;
+}
+
+export type ReconciliationUpdateStatus =
+  | "INVESTIGATING"
+  | "RESOLVED"
+  | "DISMISSED"
+  | "DISPUTED";
+
+export interface ReconciliationUpdatePayload {
+  status: ReconciliationUpdateStatus;
+  resolution_notes?: string | null;
 }
 
 export interface ManualReconciliationPayload {
@@ -839,6 +853,99 @@ export interface PaymentOutboxEvent {
   next_attempt_at: string | null;
   published_at: string | null;
   created_at: string;
+}
+
+// ---------------------------------------------------------------------------
+// Pesapal API 3.0 Gateway Onboarding, Readiness & Operations (M13.2–M13.3)
+// ---------------------------------------------------------------------------
+
+export interface PesapalGatewayCreatePayload {
+  environment: "SANDBOX" | "PRODUCTION";
+  consumer_key: string;
+  consumer_secret: string;
+  callback_base_url: string;
+  ipn_notification_type?: "GET" | "POST";
+  branch?: string | null;
+  register_ipn_immediately?: boolean;
+}
+
+export interface PesapalCredentialRotatePayload {
+  consumer_key: string;
+  consumer_secret: string;
+  validate_with_provider?: boolean;
+}
+
+export type PesapalGatewayReadinessStatus =
+  | "CONFIGURATION_INCOMPLETE"
+  | "CREDENTIALS_INVALID"
+  | "IPN_REGISTRATION_MISSING"
+  | "IPN_REGISTRATION_FAILED"
+  | "SANDBOX_READY"
+  | "PRODUCTION_PENDING_APPROVAL"
+  | "PRODUCTION_READY";
+
+export interface PesapalGatewayReadiness {
+  gateway_account_id: string;
+  environment: string;
+  status: PesapalGatewayReadinessStatus | string;
+  checkout_allowed: boolean;
+  is_active: boolean;
+  has_ipn_id: boolean;
+  ipn_id: string | null;
+  ipn_notification_type: string | null;
+  ipn_last_error: string | null;
+  production_approval_granted: boolean;
+  key_version: number;
+  reason: string;
+}
+
+export interface PesapalVerificationJob {
+  id: string;
+  tenant_id: string;
+  gateway_account_id: string;
+  payment_intent_id: string;
+  provider_code: string;
+  provider_checkout_id: string;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  next_attempt_at: string;
+  claimed_at: string | null;
+  claimed_by: string | null;
+  lease_expires_at: string | null;
+  last_error: string | null;
+  last_provider_status: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PesapalVerificationJobCounts {
+  PENDING: number;
+  RUNNING: number;
+  COMPLETED: number;
+  FAILED: number;
+  DEAD_LETTER: number;
+  stale_running: number;
+  last_completed_at: string | null;
+}
+
+export interface PesapalReconciliationCounts {
+  OPEN: number;
+  INVESTIGATING: number;
+  RESOLVED: number;
+  DISMISSED: number;
+  DISPUTED: number;
+}
+
+export interface PesapalOperationsSummary {
+  gateways: PesapalGatewayReadiness[];
+  verification_jobs: PesapalVerificationJobCounts;
+  reconciliations: PesapalReconciliationCounts;
+  provider_reversals_count: number;
+  last_reversal_at: string | null;
+  production_approval_granted: boolean;
+  verification_schedule_enabled: boolean;
 }
 
 // ---------------------------------------------------------------------------
