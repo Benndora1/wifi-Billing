@@ -24,15 +24,15 @@ import { WorkflowShowcase } from "@/components/WorkflowShowcase";
 export const metadata: Metadata = {
   title: "WiFlow — Multi-Tenant Wi-Fi Billing & ISP Operations Platform",
   description:
-    "Automate M-Pesa Wi-Fi checkout, branded captive portals, MikroTik and FreeRADIUS provisioning, financial reconciliation, and NOC alerting in one enterprise ISP platform.",
+    "Automate M-Pesa and Pesapal Wi-Fi checkout, branded captive portals, MikroTik and FreeRADIUS provisioning, financial reconciliation, and NOC alerting in one enterprise ISP platform.",
 };
 
 const CORE_FEATURES = [
   {
     icon: CreditCard,
-    title: "M-Pesa STK Push & Immutable Ledger",
+    title: "M-Pesa, Pesapal & Immutable Ledger",
     description:
-      "Idempotent Daraja STK Push initiation, verified callback settlement, append-only payment records, receipts, and guarded refund allocation.",
+      "Idempotent Daraja STK Push and Pesapal API 3.0 direct-merchant checkout, authoritative server-side verification, append-only payment records, receipts, and guarded refund tracking.",
   },
   {
     icon: Smartphone,
@@ -107,9 +107,9 @@ export default function HomePage() {
               Run Your Entire Wi-Fi ISP Business on One Reliable Platform
             </h1>
             <p className="mt-5 text-base leading-relaxed text-slate-300 sm:text-lg">
-              WiFlow unifies branded captive portals, automated M-Pesa billing, voucher management,
-              MikroTik and FreeRADIUS provisioning, financial reconciliation, and NOC alerting —
-              engineered for operational accuracy.
+              WiFlow unifies branded captive portals, automated M-Pesa and Pesapal billing, voucher
+              management, MikroTik and FreeRADIUS provisioning, financial reconciliation, and NOC
+              alerting — engineered for operational accuracy.
             </p>
             <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
               <Link
@@ -141,7 +141,7 @@ export default function HomePage() {
             PostgreSQL FORCE RLS Isolation
           </div>
           <div className="rounded-lg bg-white px-3 py-2.5 shadow-2xs ring-1 ring-slate-200/80">
-            Native Safaricom Daraja M-Pesa
+            M-Pesa Daraja &amp; Pesapal API 3.0
           </div>
           <div className="rounded-lg bg-white px-3 py-2.5 shadow-2xs ring-1 ring-slate-200/80">
             MikroTik RouterOS &amp; FreeRADIUS

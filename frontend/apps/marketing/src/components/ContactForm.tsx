@@ -29,6 +29,30 @@ export function ContactForm() {
   const [form, setForm] = useState<EnquiryFormState>(INITIAL_STATE);
   const [error, setError] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState<EnquiryFormState | null>(null);
+  const [copiedSummary, setCopiedSummary] = useState(false);
+
+  async function handleCopySummary(summary: EnquiryFormState) {
+    if (typeof navigator === "undefined" || !navigator.clipboard) return;
+    const text = [
+      `WiFlow Demo / Quote Enquiry`,
+      `Name: ${summary.fullName}`,
+      `Organization: ${summary.companyName}`,
+      `Email: ${summary.email}`,
+      summary.phone ? `Phone: ${summary.phone}` : null,
+      `Network Size: ${summary.routerScale}`,
+      `Primary Interest: ${summary.focusArea}`,
+      summary.message ? `Notes: ${summary.message}` : null,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedSummary(true);
+      window.setTimeout(() => setCopiedSummary(false), 2500);
+    } catch {
+      // Clipboard unavailable in restricted browser context; ignore gracefully.
+    }
+  }
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -107,16 +131,26 @@ export function ContactForm() {
           sales inbox in production.
         </p>
 
-        <button
-          type="button"
-          onClick={() => {
-            setSubmitted(null);
-            setForm(INITIAL_STATE);
-          }}
-          className="mt-5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2"
-        >
-          Submit Another Enquiry
-        </button>
+        <div className="mt-5 flex flex-wrap gap-2.5">
+          <button
+            type="button"
+            onClick={() => void handleCopySummary(submitted)}
+            className="min-h-[44px] rounded-xl bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2"
+          >
+            {copiedSummary ? "Enquiry Summary Copied" : "Copy Enquiry Summary"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSubmitted(null);
+              setCopiedSummary(false);
+              setForm(INITIAL_STATE);
+            }}
+            className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2"
+          >
+            Submit Another Enquiry
+          </button>
+        </div>
       </div>
     );
   }

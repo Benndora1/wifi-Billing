@@ -94,6 +94,20 @@ export function SolutionsTabs() {
         role="tablist"
         aria-label="ISP solution segments"
         className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+        onKeyDown={(e) => {
+          const idx = SOLUTIONS.findIndex((s) => s.id === current.id);
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            const nextId = SOLUTIONS[(idx + 1) % SOLUTIONS.length].id;
+            setSelectedId(nextId);
+            document.getElementById(`solutions-tab-${nextId}`)?.focus();
+          } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            const nextId = SOLUTIONS[(idx - 1 + SOLUTIONS.length) % SOLUTIONS.length].id;
+            setSelectedId(nextId);
+            document.getElementById(`solutions-tab-${nextId}`)?.focus();
+          }
+        }}
       >
         {SOLUTIONS.map((sol) => {
           const active = sol.id === current.id;
@@ -101,11 +115,13 @@ export function SolutionsTabs() {
           return (
             <button
               key={sol.id}
+              id={`solutions-tab-${sol.id}`}
               type="button"
               role="tab"
               aria-selected={active}
+              aria-controls="solutions-tabpanel"
               onClick={() => setSelectedId(sol.id)}
-              className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-3 text-xs font-semibold transition sm:text-sm ${
+              className={`flex min-h-[44px] items-center justify-center gap-2 rounded-xl border px-3 py-3 text-xs font-semibold transition sm:text-sm ${
                 active
                   ? "border-sky-600 bg-sky-50 text-sky-800 shadow-xs"
                   : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900"
@@ -119,7 +135,9 @@ export function SolutionsTabs() {
       </div>
 
       <div
+        id="solutions-tabpanel"
         role="tabpanel"
+        aria-labelledby={`solutions-tab-${current.id}`}
         className="mt-8 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8"
       >
         <div className="flex items-start gap-4">
