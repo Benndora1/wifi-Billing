@@ -1,9 +1,9 @@
 # WiFlow Engineering State
 
 **Last Updated:** 2026-12-03  
-**Completed Programmes:** **M14** (M14.1–M14.9 accepted); **M19.1** (accepted); **M19.2** (`9b7af75` + `7c21d4b`, accepted); **M19.3 Stage A** (`920d48d`, accepted)  
-**Active Milestone:** **M19.4 — Network & Infrastructure Hardening** (`feat/milestone-19-4-network-infra-hardening`, complete and ready for review)  
-**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (complete) → M19.5 (Staging integration rehearsal) → M19.6 (Pesapal — harness parked at `8f024d7`) → M19.7 (M-Pesa Daraja) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
+**Completed Programmes:** **M14** (M14.1–M14.9 accepted); **M19.1** (accepted); **M19.2** (`9b7af75` + `7c21d4b`, accepted); **M19.3 Stage A** (`920d48d`, accepted); **M19.4** (`8e9c6d3`, accepted)  
+**Active Milestone:** **M19.5 — Staging Integration Rehearsal** (`feat/milestone-19-5-staging-integration-rehearsal`, complete and ready for review)  
+**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (accepted) → M19.5 (complete) → M19.6 (Pesapal — harness parked at `8f024d7`) → M19.7 (M-Pesa Daraja) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
 
 ---
 
@@ -32,7 +32,8 @@
 | M19.2-B (`feat/milestone-19-2-integration-hardening`) | `7c21d4b` | Formally Accepted |
 | M19.6 Parked (`feat/milestone-19-3-pesapal-sandbox-validation`) | `8f024d7` | Parked — Pesapal Sandbox Validator Harness |
 | M19.3 Stage A (`feat/milestone-19-3-freeradius-mikrotik-validation`) | `920d48d` | Formally Accepted |
-| M19.4 (`feat/milestone-19-4-network-infra-hardening`) | *(Active branch)* | Complete — Container, Worker, Beat Singleton & 100% Green Suite |
+| M19.4 (`feat/milestone-19-4-network-infra-hardening`) | `8e9c6d3` | Formally Accepted |
+| M19.5 (`feat/milestone-19-5-staging-integration-rehearsal`) | *(Active branch)* | Complete — Live 6-Service Staging Rehearsal & Scenarios A–F |
 
 ---
 
@@ -102,11 +103,26 @@
 
 ---
 
-## 7. Remaining Integration Programme Priorities (M19.3 Stage B & M19.5–M19.8)
-1. **M19.3 Stage B (Separate Authorization):** Physical MikroTik RouterOS v7 or CHR VM lab validation (if available).
-2. **M19.4 — Network & Infrastructure Hardening:** Worker reliability, provisioning, recovery, monitoring, and operational readiness.
-3. **M19.5 — Staging Integration Rehearsal:** Validate full subscriber lifecycle and identify remaining gaps.
-4. **M19.6 — Pesapal API 3.0 Sandbox (Parked harness `8f024d7`):** Written Pesapal SaaS commercial approval gate remains `false`.
-5. **M19.7 — M-Pesa Daraja Sandbox:** BuyGoods `PartyB`, OAuth caching, STK status-query reconciliation, and live sandbox callbacks.
-6. **M19.8 — Final End-to-End Validation:** Full subscriber purchase-to-internet-access journey.
-7. **Working-Tree Hygiene:** Keep pre-existing unrelated working-tree items out of feature commits.
+## 7. M19.5 Completed Staging Integration Rehearsal (`feat/milestone-19-5-staging-integration-rehearsal`)
+- **Automated End-to-End Acceptance Suite (`backend/tests/test_m19_5_staging_rehearsal.py`):**
+  - Validated all 6 acceptance scenarios (Scenarios A–F) using isolated test-only adapters (`_DeterministicStagingDarajaAdapter`, `_RecordingCoaAdapter`, `_StubRouterAdapter`) with zero production application code modified and zero live payment-provider calls:
+    - **Scenario A:** Full subscriber lifecycle (SaaS plan → tenant onboarding → site/router/NAS sync → bandwidth profile & package → subscriber & network account → synthetic verified payment → outbox activation → `ACTIVE` subscription → RADIUS `Access-Accept` with `Mikrotik-Rate-Limit: 5000k/10000k` → accounting → `NetworkSession` closure & `UsageAggregate`).
+    - **Scenario B:** Failed STK callback (`ResultCode: 1032`) → zero payments/subscriptions created → RADIUS `Access-Reject`.
+    - **Scenario C:** Expired subscription + active session → expiry sweep → `EXPIRED` status, `Auth-Type := Reject`, CoA Disconnect recorded, and RADIUS `Access-Reject`.
+    - **Scenario D:** Multi-tenant API/RLS isolation (`[]` cross-tenant subscriptions/payments) and overlapping RADIUS username across two tenants with independent passwords/rate limits and cross-tenant rejection.
+    - **Scenario E:** Alert channel, reconciliation, incident detection, notification delivery, bounded recovery sweep, and incident acknowledgement with verified zero financial mutation (row counts AND immutable `(id, status, amount)` snapshots unchanged).
+    - **Scenario F:** Idempotency under duplicate payment callbacks, duplicate outbox sweeps, duplicate expiry sweeps, and duplicate accounting bridge syncs.
+- **Live 6-Service Docker Staging Rehearsal (`infrastructure/scripts/rehearse_staging_m19_5.sh`):**
+  - Booted isolated `wiflow-m195-staging` stack (`postgres`, `redis`, `migrate`, `backend`, `celery-worker`, `celery-beat`, `freeradius`) under `NOSUPERUSER NOBYPASSRLS` runtime roles and non-root UID `10001`; verified all 6 services healthy, live HTTP API onboarding & cross-tenant `404` isolation, live FreeRADIUS UDP 1812 multi-tenant `Access-Accept` (with `5000k/10000k` and `1000k/2000k`) + cross-tenant `Access-Reject`, live UDP 1813 `Start`/`Stop` accounting → idempotent Celery worker `wiflow.sync_radacct_sessions`, and clean scoped teardown.
+- **Full Regression & Frontend Quality Gates:**
+  - Backend: **217/217 `pytest` passed** (0 failed), Ruff & Mypy clean on M19.5 files, `docker compose config --quiet` valid.
+  - Frontend: `typecheck` (4/4 packages), `lint`, production `build` (3/3 Next.js apps: `isp-dashboard`, `captive-portal`, `marketing`), and unit tests all passed (`@wiflow/captive-portal` 3/3 files, `@wiflow/marketing` 5/5 files, `@wiflow/isp-dashboard` 20/20 files / 80/80 tests with `network-page.test.tsx` requiring >5s jsdom margin at 7.9s).
+
+---
+
+## 8. Remaining Integration Programme Priorities (M19.3 Stage B & M19.6–M19.8)
+1. **M19.3 Stage B (Separate Authorization):** Physical MikroTik RouterOS v7 or CHR VM lab validation (real NAS Auth/Acct, live UDP 3799 CoA Disconnect/CoA-Request, Hotspot walled-garden/captive portal redirect).
+2. **M19.6 — Pesapal API 3.0 Sandbox (Parked harness `8f024d7`):** Live sandbox OAuth, IPN, checkout, status verification & reconciliation; written Pesapal SaaS commercial approval gate remains `false`.
+3. **M19.7 — M-Pesa Daraja Sandbox:** BuyGoods `PartyB`, OAuth caching, STK status-query reconciliation, and live sandbox callbacks.
+4. **M19.8 — Final End-to-End Validation:** Full subscriber purchase-to-internet-access journey across real browser captive portal, live sandbox payment providers, FreeRADIUS, and RouterOS.
+5. **Working-Tree Hygiene:** Keep pre-existing unrelated working-tree items out of feature commits.
