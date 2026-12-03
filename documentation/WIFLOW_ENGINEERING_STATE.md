@@ -1,9 +1,9 @@
 # WiFlow Engineering State
 
 **Last Updated:** 2026-12-03  
-**Completed Programmes:** **M14 — Complete WiFlow User Interface** (M14.1–M14.9 formally accepted); **M19.1 — Integration Readiness Audit** (formally accepted)  
-**Active Milestone:** **M19.2 — Integration Hardening & Infrastructure Wiring** (`feat/milestone-19-2-integration-hardening`: M19.2-A + M19.2-B complete, pending final review)  
-**Next Milestones:** **M19.3 — Pesapal Sandbox Validation**, **M19.4 — M-Pesa Daraja Sandbox Validation**, **M19.5 — FreeRADIUS & MikroTik Lab Validation**.
+**Completed Programmes:** **M14 — Complete WiFlow User Interface** (M14.1–M14.9 formally accepted); **M19.1 — Integration Readiness Audit** (accepted); **M19.2 — Integration Hardening & Infrastructure Wiring** (accepted: `9b7af75` + `7c21d4b`)  
+**Active Milestone:** **M19.3 Stage A — Isolated FreeRADIUS & PostgreSQL Validation** (`feat/milestone-19-3-freeradius-mikrotik-validation`, complete and ready for review)  
+**Revised M19 Sequence:** M19.3 (FreeRADIUS local validation, Stage B MikroTik lab separate) → M19.4 (Network & infra hardening) → M19.5 (Staging rehearsal) → M19.6 (Pesapal — harness parked at `8f024d7`) → M19.7 (M-Pesa Daraja) → M19.8 (Final E2E validation).
 
 ---
 
@@ -28,8 +28,10 @@
 | M14.8 (`feat/milestone-14-8-marketing-interactive-demo`) | `3a4e4329f2632ba5c9c5f4826eda2cb83a308580` | Formally Accepted |
 | M14.9 (`feat/milestone-14-9-captive-portal-ux`) | `c10df16d3c3194ddfbc8398d5debf4efe263fd06` | Formally Accepted |
 | M19.1 (Integration Readiness Audit) | *(Read-only audit)* | Formally Accepted |
-| M19.2-A (`feat/milestone-19-2-integration-hardening`) | `9b7af75` | Complete — Payment Security & Runtime Hardening |
-| M19.2-B (`feat/milestone-19-2-integration-hardening`) | *(Active branch)* | Complete — FreeRADIUS Alpine Wiring, `radacct` Bridge & Runtime Roles |
+| M19.2-A (`feat/milestone-19-2-integration-hardening`) | `9b7af75` | Formally Accepted |
+| M19.2-B (`feat/milestone-19-2-integration-hardening`) | `7c21d4b` | Formally Accepted |
+| M19.6 Parked (`feat/milestone-19-3-pesapal-sandbox-validation`) | `8f024d7` | Parked — Pesapal Sandbox Validator Harness |
+| M19.3 Stage A (`feat/milestone-19-3-freeradius-mikrotik-validation`) | *(Active branch)* | Complete — Isolated FreeRADIUS & PostgreSQL Validation |
 
 ---
 
@@ -77,9 +79,20 @@
 
 ---
 
-## 5. Remaining Integration Programme Priorities (M19.3–M19.5)
-1. **Commercial Gate (Pesapal):** Written confirmation from Pesapal approving the direct-merchant multi-tenant SaaS model (`pesapal_production_saas_approval_granted` remains `False`).
-2. **M19.3 — Pesapal Sandbox Validation:** Live Pesapal API 3.0 sandbox OAuth token renewal, IPN registration, hosted checkout, 3DS/CDN walled-garden inspection, callback verification, and reconciliation.
-3. **M19.4 — M-Pesa Daraja Sandbox Validation:** Daraja BuyGoods `PartyB` handling, OAuth token caching, STK status-query reconciliation, and live sandbox callback verification.
-4. **M19.5 — FreeRADIUS & MikroTik Lab Validation:** Live MikroTik RouterOS v7 + FreeRADIUS lab testing (`radcheck`/`radreply` provisioning, CoA disconnect via `radclient`, walled-garden leakage test, and `link-login-only` POST handoff).
-5. **Working-Tree Hygiene:** Keep pre-existing unrelated working-tree items out of feature commits.
+## 5. M19.3 Stage A Completed Validation (`feat/milestone-19-3-freeradius-mikrotik-validation`)
+- **Live Isolated Docker FreeRADIUS + PostgreSQL Lab (`wiflow-m193-lab`, torn down cleanly):**
+  - Caught and fixed FreeRADIUS `authorize {}` ordering bug in `infrastructure/freeradius/sites-available/default` (`pap` moved after `sql`, `expiration`, `logintime` so PAP `Cleartext-Password` authenticates properly while preserving `Auth-Type := Reject`, `Expiration`, `CHAP`, and `MS-CHAP`).
+  - Validated 10/10 live UDP 1812 Auth scenarios (valid active, invalid password, suspended, expired, unknown user, unknown NAS `NO_REPLY`, same-username dual-tenant NAS isolation with distinct `Mikrotik-Rate-Limit` replies, and cross-tenant rejection).
+  - Validated 7/7 live UDP 1813 Accounting scenarios (`Start`, duplicate `Start`, 64-bit `Interim-Update` gigawords, `Stop`, out-of-order delayed `Interim-Update` after `Stop`, `Stop`-before-`Start` + late `Start`) through `radius.radacct` → `sync_radacct_to_network_sessions` → `network.network_sessions` + `UsageAggregate` under `NOSUPERUSER NOBYPASSRLS` runtime roles (`wiflow_app`, `wiflow_worker`, `wiflow_radius`).
+  - Hardened `RadclientCoaAdapter` (`backend/app/integrations/radius/coa.py`): fixed FreeRADIUS 3.2.7 silent `rc=1` timeout classification (`TIMED_OUT`, `-r 1` single attempt, zero blind retries), added allowlisted `send_coa` (`CoA-Request`), strict IPv4 parsing on `Framed-IP-Address`, ASCII uint32 bounds on `Session-Timeout`/`Idle-Timeout`, and `nas_ip_address`/`timeout_seconds` defense-in-depth validation.
+
+---
+
+## 6. Remaining Integration Programme Priorities (M19.3 Stage B & M19.4–M19.8)
+1. **M19.3 Stage B (Separate Authorization):** Physical MikroTik RouterOS v7 or CHR VM lab validation (if available).
+2. **M19.4 — Network & Infrastructure Hardening:** Worker reliability, provisioning, recovery, monitoring, and operational readiness.
+3. **M19.5 — Staging Integration Rehearsal:** Validate full subscriber lifecycle and identify remaining gaps.
+4. **M19.6 — Pesapal API 3.0 Sandbox (Parked harness `8f024d7`):** Written Pesapal SaaS commercial approval gate remains `false`.
+5. **M19.7 — M-Pesa Daraja Sandbox:** BuyGoods `PartyB`, OAuth caching, STK status-query reconciliation, and live sandbox callbacks.
+6. **M19.8 — Final End-to-End Validation:** Full subscriber purchase-to-internet-access journey.
+7. **Working-Tree Hygiene:** Keep pre-existing unrelated working-tree items out of feature commits.
