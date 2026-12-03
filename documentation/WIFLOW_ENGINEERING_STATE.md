@@ -1,9 +1,9 @@
 # WiFlow Engineering State
 
 **Last Updated:** 2026-12-03  
-**Completed Programmes:** **M14 — Complete WiFlow User Interface** (M14.1–M14.9 formally accepted); **M19.1 — Integration Readiness Audit** (accepted); **M19.2 — Integration Hardening & Infrastructure Wiring** (accepted: `9b7af75` + `7c21d4b`)  
-**Active Milestone:** **M19.3 Stage A — Isolated FreeRADIUS & PostgreSQL Validation** (`feat/milestone-19-3-freeradius-mikrotik-validation`, complete and ready for review)  
-**Revised M19 Sequence:** M19.3 (FreeRADIUS local validation, Stage B MikroTik lab separate) → M19.4 (Network & infra hardening) → M19.5 (Staging rehearsal) → M19.6 (Pesapal — harness parked at `8f024d7`) → M19.7 (M-Pesa Daraja) → M19.8 (Final E2E validation).
+**Completed Programmes:** **M14** (M14.1–M14.9 accepted); **M19.1** (accepted); **M19.2** (`9b7af75` + `7c21d4b`, accepted); **M19.3 Stage A** (`920d48d`, accepted)  
+**Active Milestone:** **M19.4 — Network & Infrastructure Hardening** (`feat/milestone-19-4-network-infra-hardening`, complete and ready for review)  
+**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (complete) → M19.5 (Staging integration rehearsal) → M19.6 (Pesapal — harness parked at `8f024d7`) → M19.7 (M-Pesa Daraja) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
 
 ---
 
@@ -31,7 +31,8 @@
 | M19.2-A (`feat/milestone-19-2-integration-hardening`) | `9b7af75` | Formally Accepted |
 | M19.2-B (`feat/milestone-19-2-integration-hardening`) | `7c21d4b` | Formally Accepted |
 | M19.6 Parked (`feat/milestone-19-3-pesapal-sandbox-validation`) | `8f024d7` | Parked — Pesapal Sandbox Validator Harness |
-| M19.3 Stage A (`feat/milestone-19-3-freeradius-mikrotik-validation`) | *(Active branch)* | Complete — Isolated FreeRADIUS & PostgreSQL Validation |
+| M19.3 Stage A (`feat/milestone-19-3-freeradius-mikrotik-validation`) | `920d48d` | Formally Accepted |
+| M19.4 (`feat/milestone-19-4-network-infra-hardening`) | *(Active branch)* | Complete — Container, Worker, Beat Singleton & 100% Green Suite |
 
 ---
 
@@ -88,7 +89,20 @@
 
 ---
 
-## 6. Remaining Integration Programme Priorities (M19.3 Stage B & M19.4–M19.8)
+## 6. M19.4 Completed Network & Infrastructure Hardening (`feat/milestone-19-4-network-infra-hardening`)
+- **Container & Runtime Hardening:**
+  - Switched `infrastructure/docker/backend.Dockerfile` to non-root `USER wiflow` (uid `10001`) while preserving `radclient` `-S` tempfiles, Alembic migrations, Uvicorn, Celery worker, and Celery Beat.
+  - Added `stop_grace_period: 30s` across `backend`, `celery-worker`, `celery-beat`, and `freeradius` in `docker-compose.yml`, moved `celery-beat` pid/schedule files to `/tmp`, raised `celery-beat` healthcheck timeout to `10s`, and added a live `freeradius` healthcheck verifying `radiusd` + UDP 1812 (`:0714`) and UDP 1813 (`:0715`).
+- **Worker & Beat Singleton Reliability:**
+  - Implemented Redis-backed `BeatSingletonLock` (`SET NX EX` + atomic Lua compare-and-renew/delete + `atexit` release) wired to `signals.beat_init` in `backend/app/celery_app.py`, failing closed (`DuplicateBeatSchedulerError`) if a second Beat scheduler starts concurrently.
+  - Verified all 6 core services (`postgres`, `redis`, `backend`, `celery-worker`, `celery-beat`, `freeradius`) report `healthy` together under UID `10001`, live `worker_heartbeats` registration (`IDLE`), and zero automatic scheduling of recovery/reconciliation/alerting tasks.
+- **Bounded Baseline Technical Debt Resolved (100% Green Backend Suite: 216/216):**
+  - Fixed `test_analytics_m12_12.py` (added required `concurrent_session_limit` on `PackageSnapshot`, flushed `PaymentIntent`, added `provider_code`/`gateway_account_id`/`provider_transaction_ref` on `Payment`).
+  - Fixed `test_alerting_delivery_workers_m11_7_4_3.py` and `test_alerting_inapp_sms_e2e_m11_7_4_5.py` (bounded platform queue drain + `finally` disabling of test-created platform channels, with zero assertions weakened).
+
+---
+
+## 7. Remaining Integration Programme Priorities (M19.3 Stage B & M19.5–M19.8)
 1. **M19.3 Stage B (Separate Authorization):** Physical MikroTik RouterOS v7 or CHR VM lab validation (if available).
 2. **M19.4 — Network & Infrastructure Hardening:** Worker reliability, provisioning, recovery, monitoring, and operational readiness.
 3. **M19.5 — Staging Integration Rehearsal:** Validate full subscriber lifecycle and identify remaining gaps.

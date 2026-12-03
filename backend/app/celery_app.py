@@ -12,8 +12,10 @@ Reliability & prefork safety (M12.10.2-R2):
   attached lazily on `worker_ready`.
 """
 
+import atexit
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -61,10 +63,151 @@ logger = logging.getLogger(__name__)
 DEFAULT_TASK_SOFT_TIME_LIMIT_SECONDS = 120
 DEFAULT_TASK_TIME_LIMIT_SECONDS = 180
 MAX_INCIDENT_SWEEP_ITEMS = 200
+BEAT_SINGLETON_LOCK_KEY = "wiflow:celery:beat:singleton"
+BEAT_SINGLETON_LOCK_TTL_SECONDS = 60
+
+_BEAT_LOCK_RELEASE_LUA = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
+
+_BEAT_LOCK_RENEW_LUA = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('expire', KEYS[1], ARGV[2])
+end
+return 0
+"""
 
 
 class TenantSweepFailureError(RuntimeError):
     """Raised when every discovered tenant fails during a multi-tenant sweep task."""
+
+
+class DuplicateBeatSchedulerError(RuntimeError):
+    """Raised when a second Celery Beat instance attempts to start concurrently."""
+
+
+class BeatSingletonLock:
+    """Redis-backed fail-closed singleton lock preventing duplicate Celery Beat schedulers."""
+
+    def __init__(
+        self,
+        *,
+        redis_url: str,
+        lock_key: str = BEAT_SINGLETON_LOCK_KEY,
+        ttl_seconds: int = BEAT_SINGLETON_LOCK_TTL_SECONDS,
+        instance_token: str | None = None,
+    ) -> None:
+        self._redis_url = redis_url
+        self._lock_key = lock_key
+        self._ttl_seconds = max(15, int(ttl_seconds))
+        self.instance_token = instance_token or f"beat-{os.getpid()}-{uuid4().hex[:12]}"
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._acquired = False
+        self.lock_lost = False
+
+    def acquire(self) -> None:
+        client = redis.Redis.from_url(
+            self._redis_url, socket_connect_timeout=3, socket_timeout=3
+        )
+        try:
+            acquired = bool(
+                client.set(self._lock_key, self.instance_token, nx=True, ex=self._ttl_seconds)
+            )
+        finally:
+            client.close()  # type: ignore[no-untyped-call]
+
+        if not acquired:
+            raise DuplicateBeatSchedulerError(
+                f"Another Celery Beat scheduler already holds {self._lock_key!r}; "
+                "refusing duplicate scheduler startup."
+            )
+        self._acquired = True
+        self.lock_lost = False
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._renew_loop,
+            name="celery-beat-singleton-lock",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _renew_loop(self) -> None:
+        interval = max(5.0, self._ttl_seconds / 3.0)
+        while not self._stop_event.wait(timeout=interval):
+            try:
+                client = redis.Redis.from_url(
+                    self._redis_url, socket_connect_timeout=3, socket_timeout=3
+                )
+                try:
+                    renewed = int(
+                        client.eval(  # type: ignore[arg-type]
+                            _BEAT_LOCK_RENEW_LUA,
+                            1,
+                            self._lock_key,
+                            self.instance_token,
+                            str(self._ttl_seconds),
+                        )
+                    )
+                    if renewed == 0:
+                        self.lock_lost = True
+                        self._acquired = False
+                        self._stop_event.set()
+                        logger.error("Celery Beat singleton lock lost for key=%s", self._lock_key)
+                finally:
+                    client.close()  # type: ignore[no-untyped-call]
+            except Exception:
+                logger.warning("Failed to renew Celery Beat singleton lock key=%s", self._lock_key)
+
+    def release(self) -> bool:
+        self._stop_event.set()
+        if not self._acquired:
+            return False
+        self._acquired = False
+        try:
+            client = redis.Redis.from_url(
+                self._redis_url, socket_connect_timeout=3, socket_timeout=3
+            )
+            try:
+                deleted = int(
+                    client.eval(  # type: ignore[arg-type]
+                        _BEAT_LOCK_RELEASE_LUA,
+                        1,
+                        self._lock_key,
+                        self.instance_token,
+                    )
+                )
+                return deleted == 1
+            finally:
+                client.close()  # type: ignore[no-untyped-call]
+        except Exception:
+            logger.warning("Failed to release Celery Beat singleton lock key=%s", self._lock_key)
+            return False
+
+
+_ACTIVE_BEAT_LOCK: BeatSingletonLock | None = None
+
+
+def _on_beat_init(**_kwargs: Any) -> None:
+    """Enforce single active Celery Beat scheduler via Redis NX lock on Beat boot.
+
+    Celery's `signal.send()` catches `Exception` subclasses and continues booting Beat;
+    raising `SystemExit(1)` (a `BaseException`) guarantees fail-closed termination of any
+    duplicate scheduler instance.
+    """
+    global _ACTIVE_BEAT_LOCK
+    target_redis_url = os.environ.get("REDIS_URL") or get_settings().redis_url
+    lock = BeatSingletonLock(redis_url=target_redis_url)
+    try:
+        lock.acquire()
+    except DuplicateBeatSchedulerError as exc:
+        logger.critical("%s", exc)
+        raise SystemExit(1) from exc
+    _ACTIVE_BEAT_LOCK = lock
+    atexit.register(lock.release)
 
 
 def is_celery_beat_cmdline(raw_cmdline: bytes) -> bool:
@@ -185,6 +328,11 @@ def register_celery_worker_signals() -> None:
     signals.worker_ready.connect(
         _on_worker_ready,
         dispatch_uid="wiflow.celery_app.worker_ready",
+        weak=False,
+    )
+    signals.beat_init.connect(
+        _on_beat_init,
+        dispatch_uid="wiflow.celery_app.beat_init",
         weak=False,
     )
 

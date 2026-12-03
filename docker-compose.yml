@@ -56,6 +56,7 @@ services:
       context: ./backend
       dockerfile: ../infrastructure/docker/backend.Dockerfile
     restart: unless-stopped
+    stop_grace_period: 30s
     env_file:
       - .env
     environment:
@@ -83,6 +84,7 @@ services:
       context: ./backend
       dockerfile: ../infrastructure/docker/backend.Dockerfile
     restart: unless-stopped
+    stop_grace_period: 30s
     env_file:
       - .env
     environment:
@@ -113,6 +115,7 @@ services:
       context: ./backend
       dockerfile: ../infrastructure/docker/backend.Dockerfile
     restart: unless-stopped
+    stop_grace_period: 30s
     env_file:
       - .env
     environment:
@@ -124,7 +127,16 @@ services:
       CELERY_SCHEDULE_M10_SUBSCRIPTIONS_ENABLED: ${CELERY_SCHEDULE_M10_SUBSCRIPTIONS_ENABLED:-false}
       CELERY_SCHEDULE_M13_PESAPAL_VERIFICATION_ENABLED: ${CELERY_SCHEDULE_M13_PESAPAL_VERIFICATION_ENABLED:-false}
       CELERY_SCHEDULE_M19_RADACCT_BRIDGE_ENABLED: ${CELERY_SCHEDULE_M19_RADACCT_BRIDGE_ENABLED:-false}
-    command: ["celery", "-A", "app.celery_app", "beat", "--loglevel=info"]
+    command:
+      [
+        "celery",
+        "-A",
+        "app.celery_app",
+        "beat",
+        "--loglevel=info",
+        "--pidfile=/tmp/celerybeat.pid",
+        "--schedule=/tmp/celerybeat-schedule",
+      ]
     depends_on:
       postgres:
         condition: service_healthy
@@ -143,9 +155,9 @@ services:
           "python -c \"from app.celery_app import verify_celery_beat_health; verify_celery_beat_health()\"",
         ]
       interval: 15s
-      timeout: 5s
+      timeout: 10s
       retries: 5
-      start_period: 10s
+      start_period: 15s
 
   frontend:
     build:
@@ -182,6 +194,7 @@ services:
       context: ./infrastructure/docker
       dockerfile: freeradius.Dockerfile
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       RADIUS_DB_HOST: ${FREERADIUS_DB_HOST:-postgres}
       RADIUS_DB_PORT: ${FREERADIUS_DB_PORT:-5432}
@@ -203,6 +216,17 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    healthcheck:
+      # Verify radiusd process is alive and bound to UDP 1812 (0x0714) and UDP 1813 (0x0715).
+      test:
+        [
+          "CMD-SHELL",
+          "pidof radiusd >/dev/null && grep -qi ':0714 ' /proc/net/udp && grep -qi ':0715 ' /proc/net/udp",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
 
 volumes:
   postgres_data:

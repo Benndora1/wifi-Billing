@@ -20,6 +20,12 @@ COPY migrations ./migrations
 COPY alembic.ini ./alembic.ini
 COPY pyproject.toml ./pyproject.toml
 
+# Run runtime processes (API, Celery worker/beat, migrations) as least-privilege non-root user.
+RUN adduser --disabled-password --gecos "" --uid 10001 wiflow \
+    && chown -R wiflow:wiflow /app
+
+USER wiflow
+
 EXPOSE 8000
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
