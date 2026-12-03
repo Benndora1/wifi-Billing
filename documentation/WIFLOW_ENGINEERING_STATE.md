@@ -1,9 +1,9 @@
 # WiFlow Engineering State
 
 **Last Updated:** 2026-12-03  
-**Completed Programmes:** **M14** (M14.1–M14.9 accepted); **M19.1** (accepted); **M19.2** (`9b7af75` + `7c21d4b`, accepted); **M19.3 Stage A** (`920d48d`, accepted); **M19.4** (`8e9c6d3`, accepted)  
-**Active Milestone:** **M19.5 — Staging Integration Rehearsal** (`feat/milestone-19-5-staging-integration-rehearsal`, complete and ready for review)  
-**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (accepted) → M19.5 (complete) → M19.6 (Pesapal — harness parked at `8f024d7`) → M19.7 (M-Pesa Daraja) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
+**Completed Programmes:** **M14** (M14.1–M14.9 accepted); **M19.1** (accepted); **M19.2** (`9b7af75` + `7c21d4b`, accepted); **M19.3 Stage A** (`920d48d`, accepted); **M19.4** (`8e9c6d3`, accepted); **M19.5** (`d8b3c42`, accepted)  
+**Active Milestone:** **M19.6 — Pesapal API 3.0 Sandbox Validation** (`feat/milestone-19-6-pesapal-sandbox-validation`, Stage A0 credential-independent readiness complete; live Stage A/B paused pending local sandbox credentials)  
+**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (accepted) → M19.5 (accepted) → M19.6 (Stage A0 complete; live Stage A/B pending credentials) → M19.7 (M-Pesa Daraja) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
 
 ---
 
@@ -33,7 +33,8 @@
 | M19.6 Parked (`feat/milestone-19-3-pesapal-sandbox-validation`) | `8f024d7` | Parked — Pesapal Sandbox Validator Harness |
 | M19.3 Stage A (`feat/milestone-19-3-freeradius-mikrotik-validation`) | `920d48d` | Formally Accepted |
 | M19.4 (`feat/milestone-19-4-network-infra-hardening`) | `8e9c6d3` | Formally Accepted |
-| M19.5 (`feat/milestone-19-5-staging-integration-rehearsal`) | *(Active branch)* | Complete — Live 6-Service Staging Rehearsal & Scenarios A–F |
+| M19.5 (`feat/milestone-19-5-staging-integration-rehearsal`) | `d8b3c42` | Formally Accepted |
+| M19.6 (`feat/milestone-19-6-pesapal-sandbox-validation`) | *(Active branch)* | Stage A0 Complete — Credential-Independent Readiness (Live Stage A/B Pending Credentials) |
 
 ---
 
@@ -120,7 +121,19 @@
 
 ---
 
-## 8. Remaining Integration Programme Priorities (M19.3 Stage B & M19.6–M19.8)
+## 8. M19.6 Stage A0 — Credential-Independent Pesapal Readiness (`feat/milestone-19-6-pesapal-sandbox-validation`)
+- **Reused Parked Harness (`d2fda75` from `8f024d7`):** Brought forward `backend/app/integrations/payments/pesapal/sandbox_validator.py` and `backend/tests/test_m19_3_pesapal_sandbox_validator.py` cleanly without modifying production application code or the parked branch.
+- **Gap-Filling Stage A0 Suite (`backend/tests/test_m19_6_pesapal_readiness_a0.py`):**
+  - Proven fail-closed missing-credential guard (`load_sandbox_credentials` raises `RuntimeError` with zero outbound HTTP calls) and `PESAPAL_PRODUCTION_SAAS_APPROVAL_GRANTED=false` fail-closed `403` on production checkout.
+  - Proven complete mocked Pesapal-to-RADIUS lifecycle (`PaymentIntent` → `SubmitOrderRequest` → `OrderTrackingId` → pending `status_code=0` → duplicate IPN deduplication with zero synchronous outbound HTTP → background verification `status_code=1` → 1 `CONFIRMED` `Payment` & `PaymentAllocation` → `process_tenant_outbox_events` → `Subscription ACTIVE` → RADIUS `Access-Accept` with `Mikrotik-Rate-Limit: 5000k/10000k`).
+  - Proven negative paths (unknown tracking ID, `FAILED`, amount mismatch `499.00` vs `500.00`, currency mismatch `UGX` vs `KES`) never create `CONFIRMED` payments, allocations, subscriptions, or RADIUS access.
+  - Proven append-only post-settlement reversal (`status_code=3` IPN + verification worker appends `PaymentRefund` while leaving confirmed `Payment` immutable) and dual-ISP independent Pesapal merchant isolation (cross-tenant IPN rejection, API `[]`/`404`, and cross-tenant RADIUS `Access-Reject`).
+- **Verification & Audit:** **26/26 Pesapal tests passed** (M13.1–M13.5, M19.3 validator, M19.6 Stage A0), Ruff & Mypy clean, independent read-only audit **PASS WITH NOTES** (0 blockers, 0 material findings).
+- **Live Sandbox Prerequisite (Unverified):** Live `cybqa.pesapal.com` Stage A/B calls have **not** been executed; awaiting `PESAPAL_SANDBOX_CONSUMER_KEY` and `PESAPAL_SANDBOX_CONSUMER_SECRET` in local Git-ignored `.env`. Commercial SaaS approval gate remains `PESAPAL_PRODUCTION_SAAS_APPROVAL_GRANTED=false`.
+
+---
+
+## 9. Remaining Integration Programme Priorities (M19.3 Stage B & M19.6–M19.8)
 1. **M19.3 Stage B (Separate Authorization):** Physical MikroTik RouterOS v7 or CHR VM lab validation (real NAS Auth/Acct, live UDP 3799 CoA Disconnect/CoA-Request, Hotspot walled-garden/captive portal redirect).
 2. **M19.6 — Pesapal API 3.0 Sandbox (Parked harness `8f024d7`):** Live sandbox OAuth, IPN, checkout, status verification & reconciliation; written Pesapal SaaS commercial approval gate remains `false`.
 3. **M19.7 — M-Pesa Daraja Sandbox:** BuyGoods `PartyB`, OAuth caching, STK status-query reconciliation, and live sandbox callbacks.
