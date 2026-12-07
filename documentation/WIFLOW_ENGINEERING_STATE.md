@@ -1,9 +1,9 @@
 # WiFlow Engineering State
 
-**Last Updated:** 2026-12-03  
+**Last Updated:** 2026-12-07  
 **Completed Programmes:** **M14** (M14.1–M14.9 accepted); **M19.1** (accepted); **M19.2** (`9b7af75` + `7c21d4b`, accepted); **M19.3 Stage A** (`920d48d`, accepted); **M19.4** (`8e9c6d3`, accepted); **M19.5** (`d8b3c42`, accepted)  
-**Active Milestone:** **M19.6 — Pesapal API 3.0 Sandbox Validation** (`feat/milestone-19-6-pesapal-sandbox-validation`, Stage A0 credential-independent readiness complete; live Stage A/B paused pending local sandbox credentials)  
-**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (accepted) → M19.5 (accepted) → M19.6 (Stage A0 complete; live Stage A/B pending credentials) → M19.7 (M-Pesa Daraja) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
+**Active Milestone:** **M19.6 — Pesapal API 3.0 Sandbox Validation** (`feat/milestone-19-6-pesapal-sandbox-validation`, Stage A0 + production guard + 7-country loader + **live Stage A for Kenya (`KE`)** passed; non-KE countries and Stage B HTTPS callback/IPN/checkout pending)  
+**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (accepted) → M19.5 (accepted) → M19.6 (Stage A0 + live KE Stage A passed; non-KE Stage A & Stage B pending) → M19.7 (M-Pesa Daraja) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
 
 ---
 
@@ -133,7 +133,13 @@
   - Extended `backend/app/integrations/payments/pesapal/sandbox_validator.py` to support all 7 independent sandbox country configurations (`KE`, `UG`, `TZ`, `MW`, `RW`, `ZM`, `ZW`) via `PESAPAL_SANDBOX_{COUNTRY}_CONSUMER_KEY` / `PESAPAL_SANDBOX_{COUNTRY}_CONSUMER_SECRET`, with Kenya-only generic fallback (`PESAPAL_SANDBOX_CONSUMER_KEY` / `PESAPAL_SANDBOX_CONSUMER_SECRET`), strict `CONFIGURED` / `UNCONFIGURED` / `INVALID` status distinction, placeholder/incomplete rejection, and zero secret leakage.
   - Billing country investigation: `adapter.py:483` hardcodes `billing_address["country_code"] = "KE"` and `CheckoutInitiationRequest` (`base.py:97-109`) has no `country_code` field (while `Tenant.country_code` exists); left unchanged pending live Stage A evidence across non-KE sandbox checkouts.
 - **Verification & Audit:** **29/29 Pesapal tests passed** (M13.1–M13.5, M19.3/M19.6 validator + 7-country loader tests, M19.6 Stage A0), Ruff & Mypy clean, independent read-only audit **PASS WITH NOTES** (0 blockers, 0 material findings).
-- **Live Sandbox Prerequisite (Unverified):** Live `cybqa.pesapal.com` Stage A/B calls have **not** been executed; awaiting the 7 country-specific sandbox credential pairs in local Git-ignored `.env`. Commercial SaaS approval gate remains `PESAPAL_PRODUCTION_SAAS_APPROVAL_GRANTED=false`.
+- **Live Stage A — Kenya (`KE`) Executed Against `https://cybqa.pesapal.com/pesapalv3/api` (PASS 5/5, 5097ms):**
+  - **OAuth (`POST /Auth/RequestToken`):** HTTP 200 (`1188ms`), `status="200"`, `message="Request processed successfully"`, `token_length=437`, `cache_hit=true`, forced renewal succeeded (`changed_from_initial=true`), `expiryDate` parsed & clamped safely to `300.0s` (270s effective cache TTL).
+  - **Negative Auth:** Invalid synthetic secret rejected cleanly as non-transient HTTP 200 error JSON with `secret_leaked=false`.
+  - **IPN List (`GET /URLSetup/GetIpnList`):** HTTP 200, returned `0` active IPN registrations on this fresh sandbox merchant (live `ipn_notification_type` format and `RegisterIPN`/`SubmitOrderRequest` remain deferred until a verified HTTPS callback URL is configured in Stage B; no unverified callback URL was registered).
+  - **Status Query (`GET /Transactions/GetTransactionStatus`):** Unknown `orderTrackingId` returned HTTP 200 (`reachable=true`, `settled=false`, `failed=false`, `provider_status_label="INVALID"`, `result_code=0`).
+  - **Other 6 Countries (`UG`, `TZ`, `MW`, `RW`, `ZM`, `ZW`):** `UNCONFIGURED` in local `.env` (not attempted); non-KE `billing_address.country_code` check remains open for when non-KE credentials are configured.
+  - **Commercial Gate:** `PESAPAL_PRODUCTION_SAAS_APPROVAL_GRANTED=false` (unchanged); zero production calls made.
 
 ---
 
