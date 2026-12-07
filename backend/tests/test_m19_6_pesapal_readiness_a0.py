@@ -702,8 +702,9 @@ def test_m19_6_a0_end_to_end_pesapal_to_radius_negative_paths_and_dual_isp_isola
     assert auth_cross.accepted is False
 
     # =========================================================================
-    # 5. PRODUCTION GATE FAIL-CLOSED (403 + zero outbound SubmitOrderRequest)
+    # 5. PRODUCTION GATE FAIL-CLOSED (ZERO outbound HTTP on registration, sync-ipn, or checkout)
     # =========================================================================
+    calls_before_prod_gw = len(outbound_calls)
     prod_gw_res = client.post(
         "/api/v1/payments/pesapal/gateways",
         headers=isp_a["hdr"],
@@ -716,15 +717,27 @@ def test_m19_6_a0_end_to_end_pesapal_to_radius_negative_paths_and_dual_isp_isola
         },
     )
     assert prod_gw_res.status_code == 201, prod_gw_res.text
-    prod_gw_id = prod_gw_res.json()["id"]
-    calls_before_prod_chk = len(outbound_calls)
+    assert len(outbound_calls) == calls_before_prod_gw
+    prod_gw_body = prod_gw_res.json()
+    assert prod_gw_body["is_active"] is False
+    prod_gw_id = prod_gw_body["id"]
+
+    # Manual register-ipn on a blocked PRODUCTION gateway MUST also fail closed (403, 0 HTTP)
+    prod_sync_res = client.post(
+        f"/api/v1/payments/pesapal/gateways/{prod_gw_id}/register-ipn",
+        headers=isp_a["hdr"],
+    )
+    assert prod_sync_res.status_code == 403
+    assert len(outbound_calls) == calls_before_prod_gw
+
+    # Checkout on a blocked PRODUCTION gateway MUST fail closed (403, 0 HTTP)
     prod_chk_res = client.post(
         "/api/v1/payments/pesapal/checkout",
         headers={**isp_a["hdr"], "Idempotency-Key": f"a0-prod-blocked-{suffix}"},
         json={
             "gateway_account_id": prod_gw_id,
             "customer_id": isp_a["cust_id"],
-            "internet_package_id": isp_a["pkg_id"],
+            "package_snapshot_id": isp_a["snapshot_id"],
             "expected_amount": "500.00",
             "currency_code": "KES",
             "payer_email": "prod-blocked@example.com",
@@ -733,4 +746,4 @@ def test_m19_6_a0_end_to_end_pesapal_to_radius_negative_paths_and_dual_isp_isola
         },
     )
     assert prod_chk_res.status_code == 403
-    assert len(outbound_calls) == calls_before_prod_chk
+    assert len(outbound_calls) == calls_before_prod_gw
