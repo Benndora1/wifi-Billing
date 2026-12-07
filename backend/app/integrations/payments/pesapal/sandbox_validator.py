@@ -26,7 +26,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -47,6 +47,26 @@ _EXTERNAL_URL_RE = re.compile(
 )
 
 
+SUPPORTED_SANDBOX_COUNTRIES: tuple[str, ...] = ("KE", "UG", "TZ", "MW", "RW", "ZM", "ZW")
+
+SANDBOX_COUNTRY_NAMES: dict[str, str] = {
+    "KE": "Kenya",
+    "UG": "Uganda",
+    "TZ": "Tanzania",
+    "MW": "Malawi",
+    "RW": "Rwanda",
+    "ZM": "Zambia",
+    "ZW": "Zimbabwe",
+}
+
+CredentialLoadState = Literal["CONFIGURED", "UNCONFIGURED", "INVALID"]
+CredentialSource = Literal["COUNTRY_SPECIFIC", "GENERIC_FALLBACK", "NONE"]
+
+_PLACEHOLDER_MARKERS = frozenset(
+    {"change_me", "changeme", "placeholder", "your_key", "your_secret"}
+)
+
+
 @dataclass(slots=True)
 class StepResult:
     name: str
@@ -55,8 +75,23 @@ class StepResult:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def load_sandbox_credentials(env_file: Path | None = None) -> PesapalCredentialsConfig:
-    """Load sandbox-only Pesapal credentials from process env or Git-ignored `.env`."""
+@dataclass(frozen=True, slots=True)
+class CountryCredentialStatus:
+    """Safe, non-secret status summary for a single country's sandbox credentials."""
+
+    country_code: str
+    country_name: str
+    status: CredentialLoadState
+    source: CredentialSource
+    config: PesapalCredentialsConfig | None = field(default=None, repr=False)
+    error: str | None = None
+
+    @property
+    def is_configured(self) -> bool:
+        return self.status == "CONFIGURED" and self.config is not None
+
+
+def _read_dotenv_map(env_file: Path | None = None) -> dict[str, str]:
     env_map: dict[str, str] = {}
     target_env = env_file or (Path(__file__).resolve().parents[5] / ".env")
     if target_env.is_file():
@@ -66,29 +101,161 @@ def load_sandbox_credentials(env_file: Path | None = None) -> PesapalCredentials
                 continue
             k, v = line.split("=", 1)
             env_map[k.strip()] = v.strip().strip('"').strip("'")
+    return env_map
 
-    consumer_key = (
-        os.environ.get("PESAPAL_SANDBOX_CONSUMER_KEY")
-        or env_map.get("PESAPAL_SANDBOX_CONSUMER_KEY")
-        or ""
-    ).strip()
-    consumer_secret = (
-        os.environ.get("PESAPAL_SANDBOX_CONSUMER_SECRET")
-        or env_map.get("PESAPAL_SANDBOX_CONSUMER_SECRET")
-        or ""
-    ).strip()
 
-    if not consumer_key or not consumer_secret:
-        raise RuntimeError(
-            "PESAPAL_SANDBOX_CONSUMER_KEY and PESAPAL_SANDBOX_CONSUMER_SECRET must be set "
-            "in the local Git-ignored .env file or environment before running live sandbox checks."
+def _get_env_value(name: str, env_map: dict[str, str]) -> str:
+    raw = os.environ.get(name)
+    if raw is not None and raw.strip():
+        return raw.strip()
+    return (env_map.get(name) or "").strip()
+
+
+def _is_placeholder(value: str) -> bool:
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    return (
+        (cleaned.startswith("<") and cleaned.endswith(">"))
+        or cleaned.lower() in _PLACEHOLDER_MARKERS
+    )
+
+
+def _normalize_country_code(country_code: str) -> str:
+    code = (country_code or "").strip().upper()
+    if code not in SUPPORTED_SANDBOX_COUNTRIES:
+        supported = ", ".join(SUPPORTED_SANDBOX_COUNTRIES)
+        raise ValueError(
+            f"Unsupported Pesapal sandbox country_code {code!r}. Supported: {supported}."
+        )
+    return code
+
+
+def load_sandbox_country_credentials(
+    country_code: str,
+    *,
+    env_file: Path | None = None,
+) -> CountryCredentialStatus:
+    """Load sandbox-only Pesapal credentials for a specific supported country.
+
+    Reads `PESAPAL_SANDBOX_{COUNTRY}_CONSUMER_KEY` and
+    `PESAPAL_SANDBOX_{COUNTRY}_CONSUMER_SECRET` from process env or Git-ignored `.env`.
+    For Kenya (`KE`) only, falls back to generic `PESAPAL_SANDBOX_CONSUMER_KEY` /
+    `PESAPAL_SANDBOX_CONSUMER_SECRET` when no explicit `KE`-specific variable is set.
+    Never logs or includes secret values in returned errors or exceptions.
+    """
+    code = _normalize_country_code(country_code)
+    country_name = SANDBOX_COUNTRY_NAMES[code]
+    env_map = _read_dotenv_map(env_file)
+
+    key_var = f"PESAPAL_SANDBOX_{code}_CONSUMER_KEY"
+    secret_var = f"PESAPAL_SANDBOX_{code}_CONSUMER_SECRET"
+    country_key = _get_env_value(key_var, env_map)
+    country_secret = _get_env_value(secret_var, env_map)
+
+    if country_key or country_secret:
+        source: CredentialSource = "COUNTRY_SPECIFIC"
+        consumer_key, consumer_secret = country_key, country_secret
+        active_key_var, active_secret_var = key_var, secret_var
+    elif code == "KE":
+        generic_key = _get_env_value("PESAPAL_SANDBOX_CONSUMER_KEY", env_map)
+        generic_secret = _get_env_value("PESAPAL_SANDBOX_CONSUMER_SECRET", env_map)
+        if not generic_key and not generic_secret:
+            return CountryCredentialStatus(
+                country_code=code,
+                country_name=country_name,
+                status="UNCONFIGURED",
+                source="NONE",
+                error=(
+                    f"Missing {key_var}/{secret_var} (and generic "
+                    "PESAPAL_SANDBOX_CONSUMER_KEY/PESAPAL_SANDBOX_CONSUMER_SECRET)."
+                ),
+            )
+        source = "GENERIC_FALLBACK"
+        consumer_key, consumer_secret = generic_key, generic_secret
+        active_key_var = "PESAPAL_SANDBOX_CONSUMER_KEY"
+        active_secret_var = "PESAPAL_SANDBOX_CONSUMER_SECRET"
+    else:
+        return CountryCredentialStatus(
+            country_code=code,
+            country_name=country_name,
+            status="UNCONFIGURED",
+            source="NONE",
+            error=f"Missing {key_var} and {secret_var}.",
         )
 
-    return PesapalCredentialsConfig(
+    if not consumer_key or not consumer_secret:
+        missing_var = active_key_var if not consumer_key else active_secret_var
+        return CountryCredentialStatus(
+            country_code=code,
+            country_name=country_name,
+            status="INVALID",
+            source=source,
+            error=f"Incomplete sandbox credential pair for {code}: missing {missing_var}.",
+        )
+
+    if _is_placeholder(consumer_key) or _is_placeholder(consumer_secret):
+        return CountryCredentialStatus(
+            country_code=code,
+            country_name=country_name,
+            status="INVALID",
+            source=source,
+            error=(
+                f"Placeholder value detected in {active_key_var} or {active_secret_var} "
+                f"for {code}."
+            ),
+        )
+
+    cfg = PesapalCredentialsConfig(
         environment="SANDBOX",
         consumer_key=consumer_key,
         consumer_secret=consumer_secret,
         timeout_seconds=15.0,
+    )
+    if PESAPAL_BASE_URLS.get(cfg.environment) != "https://cybqa.pesapal.com/pesapalv3/api":
+        return CountryCredentialStatus(
+            country_code=code,
+            country_name=country_name,
+            status="INVALID",
+            source=source,
+            error="Sandbox base URL verification failed.",
+        )
+
+    return CountryCredentialStatus(
+        country_code=code,
+        country_name=country_name,
+        status="CONFIGURED",
+        source=source,
+        config=cfg,
+    )
+
+
+def load_all_sandbox_country_credentials(
+    *,
+    env_file: Path | None = None,
+) -> dict[str, CountryCredentialStatus]:
+    """Load and validate independent sandbox credential statuses for all 7 countries."""
+    return {
+        code: load_sandbox_country_credentials(code, env_file=env_file)
+        for code in SUPPORTED_SANDBOX_COUNTRIES
+    }
+
+
+def load_sandbox_credentials(
+    env_file: Path | None = None,
+    *,
+    country_code: str = "KE",
+) -> PesapalCredentialsConfig:
+    """Load sandbox-only Pesapal credentials (defaults to KE with generic-pair fallback)."""
+    result = load_sandbox_country_credentials(country_code, env_file=env_file)
+    if result.is_configured and result.config is not None:
+        return result.config
+    raise RuntimeError(
+        result.error
+        or (
+            "PESAPAL_SANDBOX_CONSUMER_KEY and PESAPAL_SANDBOX_CONSUMER_SECRET must be set "
+            "in the local Git-ignored .env file or environment before running live sandbox checks."
+        )
     )
 
 
@@ -402,17 +569,57 @@ def run_stage_b(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="WiFlow M19.3 Pesapal Sandbox Validator")
+    parser = argparse.ArgumentParser(description="WiFlow M19.6 Pesapal Sandbox Validator")
     parser.add_argument("--stage", choices=("a", "b"), required=True)
+    parser.add_argument(
+        "--country",
+        default="KE",
+        help="ISO country code (KE, UG, TZ, MW, RW, ZM, ZW) or ALL for Stage A.",
+    )
     parser.add_argument("--ipn-url", default="")
     parser.add_argument("--callback-url", default="")
     args = parser.parse_args(argv)
 
-    cfg = load_sandbox_credentials()
-    if args.stage == "a":
-        report = run_stage_a(cfg)
+    if args.stage == "a" and args.country.strip().upper() == "ALL":
+        statuses = load_all_sandbox_country_credentials()
+        per_country: dict[str, Any] = {}
+        configured_count = 0
+        all_ok = True
+        for code, st in statuses.items():
+            if not st.is_configured or st.config is None:
+                per_country[code] = {
+                    "country_name": st.country_name,
+                    "credential_status": st.status,
+                    "detail": st.error,
+                }
+                if st.status == "INVALID":
+                    all_ok = False
+                continue
+            configured_count += 1
+            res = run_stage_a(st.config)
+            per_country[code] = {
+                "country_name": st.country_name,
+                "credential_status": st.status,
+                "source": st.source,
+                **res,
+            }
+            if not res.get("all_passed"):
+                all_ok = False
+        if configured_count == 0:
+            all_ok = False
+        report: dict[str, Any] = {
+            "stage": "A",
+            "environment": "SANDBOX",
+            "configured_countries": configured_count,
+            "all_passed": all_ok,
+            "countries": per_country,
+        }
     else:
-        report = run_stage_b(cfg, ipn_url=args.ipn_url, callback_url=args.callback_url)
+        cfg = load_sandbox_credentials(country_code=args.country)
+        if args.stage == "a":
+            report = run_stage_a(cfg)
+        else:
+            report = run_stage_b(cfg, ipn_url=args.ipn_url, callback_url=args.callback_url)
 
     print(json.dumps(report, indent=2))
     return 0 if report.get("all_passed") else 1

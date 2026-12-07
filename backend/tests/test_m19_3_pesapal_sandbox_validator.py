@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import pytest
 
 from app.integrations.payments.base import PesapalCredentialsConfig
-from app.integrations.payments.pesapal.adapter import PesapalAdapter
+from app.integrations.payments.pesapal.adapter import PesapalAdapter, _credential_cache_key
 from app.integrations.payments.pesapal.sandbox_validator import (
+    SUPPORTED_SANDBOX_COUNTRIES,
     extract_walled_garden_hosts,
+    load_all_sandbox_country_credentials,
+    load_sandbox_country_credentials,
+    load_sandbox_credentials,
     run_stage_a,
     run_stage_b,
 )
@@ -172,3 +178,145 @@ def test_extract_walled_garden_hosts_deduplicates_and_sorts() -> None:
         initial_url="https://cybqa.pesapal.com/pesapaliframe/PesapalIframe3/Index",
     )
     assert hosts == ["cdn.pesapal.com", "cybqa.pesapal.com", "js.stripe.com"]
+
+
+def _clear_pesapal_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PESAPAL_SANDBOX_CONSUMER_KEY", raising=False)
+    monkeypatch.delenv("PESAPAL_SANDBOX_CONSUMER_SECRET", raising=False)
+    for code in SUPPORTED_SANDBOX_COUNTRIES:
+        monkeypatch.delenv(f"PESAPAL_SANDBOX_{code}_CONSUMER_KEY", raising=False)
+        monkeypatch.delenv(f"PESAPAL_SANDBOX_{code}_CONSUMER_SECRET", raising=False)
+
+
+def test_seven_country_sandbox_credentials_loaded_independently(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_pesapal_env(monkeypatch)
+    lines = []
+    for idx, code in enumerate(SUPPORTED_SANDBOX_COUNTRIES, start=1):
+        lines.append(f"PESAPAL_SANDBOX_{code}_CONSUMER_KEY=synthetic_key_{code}_{idx}")
+        lines.append(f"PESAPAL_SANDBOX_{code}_CONSUMER_SECRET=synthetic_secret_{code}_{idx}")
+    env_file = tmp_path / ".env"
+    env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    results = load_all_sandbox_country_credentials(env_file=env_file)
+    assert tuple(results.keys()) == SUPPORTED_SANDBOX_COUNTRIES
+
+    seen_cache_keys: set[str] = set()
+    for idx, code in enumerate(SUPPORTED_SANDBOX_COUNTRIES, start=1):
+        st = results[code]
+        assert st.is_configured is True
+        assert st.status == "CONFIGURED"
+        assert st.source == "COUNTRY_SPECIFIC"
+        assert st.config is not None
+        assert st.config.environment == "SANDBOX"
+        assert st.config.consumer_key == f"synthetic_key_{code}_{idx}"
+        assert st.config.consumer_secret == f"synthetic_secret_{code}_{idx}"
+        # repr() must never expose credential values
+        rep = repr(st)
+        assert f"synthetic_key_{code}_{idx}" not in rep
+        assert f"synthetic_secret_{code}_{idx}" not in rep
+        seen_cache_keys.add(_credential_cache_key(st.config))
+
+    # Every country must hash to an independent OAuth token cache entry.
+    assert len(seen_cache_keys) == 7
+
+
+def test_kenya_generic_fallback_and_explicit_ke_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_pesapal_env(monkeypatch)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "PESAPAL_SANDBOX_CONSUMER_KEY=generic_ke_key\n"
+        "PESAPAL_SANDBOX_CONSUMER_SECRET=generic_ke_secret\n",
+        encoding="utf-8",
+    )
+
+    all_res = load_all_sandbox_country_credentials(env_file=env_file)
+    # KE falls back to generic pair when no KE-specific vars exist
+    assert all_res["KE"].status == "CONFIGURED"
+    assert all_res["KE"].source == "GENERIC_FALLBACK"
+    assert all_res["KE"].config is not None
+    assert all_res["KE"].config.consumer_key == "generic_ke_key"
+    assert load_sandbox_credentials(env_file=env_file).consumer_key == "generic_ke_key"
+
+    # Generic pair MUST NEVER be substituted for any non-KE country
+    for code in ("UG", "TZ", "MW", "RW", "ZM", "ZW"):
+        assert all_res[code].status == "UNCONFIGURED"
+        assert all_res[code].config is None
+
+    # Explicit KE-specific pair takes precedence over generic pair
+    env_file.write_text(
+        "PESAPAL_SANDBOX_CONSUMER_KEY=generic_ke_key\n"
+        "PESAPAL_SANDBOX_CONSUMER_SECRET=generic_ke_secret\n"
+        "PESAPAL_SANDBOX_KE_CONSUMER_KEY=explicit_ke_key\n"
+        "PESAPAL_SANDBOX_KE_CONSUMER_SECRET=explicit_ke_secret\n",
+        encoding="utf-8",
+    )
+    ke_explicit = load_sandbox_country_credentials("KE", env_file=env_file)
+    assert ke_explicit.status == "CONFIGURED"
+    assert ke_explicit.source == "COUNTRY_SPECIFIC"
+    assert ke_explicit.config is not None
+    assert ke_explicit.config.consumer_key == "explicit_ke_key"
+    assert load_sandbox_credentials(env_file=env_file).consumer_key == "explicit_ke_key"
+
+
+def test_missing_incomplete_placeholder_invalid_country_and_no_secret_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _clear_pesapal_env(monkeypatch)
+    secret_val = "ultra_secret_never_leak_98765"
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        # Generic KE present, but KE-specific is INCOMPLETE -> must be INVALID, not silent fallback
+        "PESAPAL_SANDBOX_CONSUMER_KEY=generic_key\n"
+        "PESAPAL_SANDBOX_CONSUMER_SECRET=generic_secret\n"
+        f"PESAPAL_SANDBOX_KE_CONSUMER_KEY={secret_val}\n"
+        # UG configured cleanly
+        "PESAPAL_SANDBOX_UG_CONSUMER_KEY=ug_valid_key\n"
+        "PESAPAL_SANDBOX_UG_CONSUMER_SECRET=ug_valid_secret\n"
+        # TZ incomplete (secret only)
+        f"PESAPAL_SANDBOX_TZ_CONSUMER_SECRET={secret_val}\n"
+        # MW placeholder value -> INVALID
+        "PESAPAL_SANDBOX_MW_CONSUMER_KEY=<mw-sandbox-key>\n"
+        "PESAPAL_SANDBOX_MW_CONSUMER_SECRET=mw_secret_val\n",
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        all_res = load_all_sandbox_country_credentials(env_file=env_file)
+
+        assert all_res["KE"].status == "INVALID"
+        assert all_res["KE"].config is None
+        assert all_res["UG"].status == "CONFIGURED"
+        assert all_res["TZ"].status == "INVALID"
+        assert all_res["TZ"].config is None
+        assert all_res["MW"].status == "INVALID"
+        assert all_res["MW"].config is None
+        # RW, ZM, ZW unconfigured (no cross-country substitution from UG)
+        for missing_code in ("RW", "ZM", "ZW"):
+            assert all_res[missing_code].status == "UNCONFIGURED"
+            assert all_res[missing_code].config is None
+
+        # load_sandbox_credentials raises RuntimeError on incomplete KE pair without leaking secret
+        with pytest.raises(RuntimeError) as exc_info:
+            load_sandbox_credentials(env_file=env_file, country_code="KE")
+        assert secret_val not in str(exc_info.value)
+
+        # Invalid country codes raise ValueError
+        for bad_code in ("US", "", "KEN", "XX"):
+            with pytest.raises(ValueError, match="Unsupported Pesapal sandbox country_code"):
+                load_sandbox_country_credentials(bad_code, env_file=env_file)
+
+    # Zero secret leakage in status errors, reprs, or logs
+    combined = " ".join(
+        f"{st.error or ''} {repr(st)}" for st in all_res.values()
+    ) + " " + caplog.text
+    assert secret_val not in combined
+    assert "ug_valid_secret" not in combined
+    assert "generic_secret" not in combined
