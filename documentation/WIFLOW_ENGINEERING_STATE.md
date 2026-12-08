@@ -2,8 +2,8 @@
 
 **Last Updated:** 2026-12-08  
 **Completed Programmes:** **M14** (M14.1–M14.9 accepted); **M19.1** (accepted); **M19.2** (`9b7af75` + `7c21d4b`, accepted); **M19.3 Stage A** (`920d48d`, accepted); **M19.4** (`8e9c6d3`, accepted); **M19.5** (`d8b3c42`, accepted); **M19.6 Stage A (KE)** (`59c8db8`, accepted; Stage B deferred pending public HTTPS reachability)  
-**Active Milestone:** **M19.7 — M-Pesa Daraja Sandbox Validation** (`feat/milestone-19-7-mpesa-daraja-sandbox-validation`, Stage A0 hardening & readiness complete; live Stage A paused pending local `DARAJA_SANDBOX_*` credentials)  
-**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (accepted) → M19.5 (accepted) → M19.6 Stage A KE (accepted; Stage B deferred) → M19.7 (Stage A0 complete; live Stage A pending credentials) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
+**Active Milestone:** **M19.7 — M-Pesa Daraja Sandbox Validation** (`feat/milestone-19-7-mpesa-daraja-sandbox-validation`, Stage A0 + **live Stage A** passed **4/4** against `https://sandbox.safaricom.co.ke`; live STK Push initiation & Stage B callbacks separately gated)  
+**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (accepted) → M19.5 (accepted) → M19.6 Stage A KE (accepted; Stage B deferred) → M19.7 (Stage A0 accepted + live Stage A passed; Stage B STK Push/callbacks separately gated) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
 
 ---
 
@@ -35,7 +35,7 @@
 | M19.4 (`feat/milestone-19-4-network-infra-hardening`) | `8e9c6d3` | Formally Accepted |
 | M19.5 (`feat/milestone-19-5-staging-integration-rehearsal`) | `d8b3c42` | Formally Accepted |
 | M19.6 (`feat/milestone-19-6-pesapal-sandbox-validation`) | `59c8db8` | Formally Accepted (Kenya Stage A; Stage B Deferred) |
-| M19.7 (`feat/milestone-19-7-mpesa-daraja-sandbox-validation`) | *(Active branch)* | Stage A0 Complete — Hardening & Readiness (Live Stage A Pending Credentials) |
+| M19.7 (`feat/milestone-19-7-mpesa-daraja-sandbox-validation`) | *(Active branch)* | Stage A0 Accepted (`a333421`) + Live Stage A Passed (4/4) |
 
 ---
 
@@ -153,9 +153,11 @@
   - Enforced HTTPS `callback_base_url` for `PRODUCTION` Daraja gateway registration (`400` before any external HTTP call).
 - **Sandbox Validator (`backend/app/integrations/payments/mpesa/sandbox_validator.py`):**
   - Strictly sandbox-only (`https://sandbox.safaricom.co.ke`) loader reading `DARAJA_SANDBOX_CONSUMER_KEY`, `DARAJA_SANDBOX_CONSUMER_SECRET`, `DARAJA_SANDBOX_SHORTCODE`, `DARAJA_SANDBOX_PASSKEY` (plus optional `DARAJA_SANDBOX_SHORTCODE_TYPE`, `DARAJA_SANDBOX_PARTY_B`, `DARAJA_SANDBOX_CALLBACK_URL`); fails closed on missing/incomplete/placeholder values with zero secret leakage and zero production fallback.
-- **Verification & Audit (`backend/tests/test_m19_7_daraja_readiness_a0.py`):**
-  - Full payments regression suite: **40/40 passed** (M19.7 Stage A0 + M9 M-Pesa + M13.1–M13.5 & M19.6 Pesapal), Ruff & Mypy clean across all 8 source files, zero live Daraja calls executed.
-  - Live Stage A paused pending local `DARAJA_SANDBOX_*` configuration in Git-ignored `.env`.
+- **Live Stage A Executed Against `https://sandbox.safaricom.co.ke` (PASS 4/4):**
+  - **OAuth (`GET /oauth/v1/generate?grant_type=client_credentials`):** HTTP `200` (`383ms`), `response_keys=["access_token", "expires_in"]`, `expires_in="3599"` (`3599.0s` parsed, `3539s` effective cache TTL), `token_length=28`, `cache_hit=true`, forced renewal succeeded (`changed_from_initial=true`).
+  - **Negative Auth:** Invalid synthetic secret rejected cleanly as non-transient HTTP `400` with `secret_leaked=false`.
+  - **Live Compatibility Fix (`daraja.py`):** Live `POST /mpesa/stkpushquery/v1/query` for unknown/pending `CheckoutRequestID` returned HTTP `500` with structured JSON `{"errorCode": "500.001.1001", "errorMessage": "", "requestId": "..."}` (`11.5s`). Updated `query_transaction_status` to classify HTTP `500` + `errorCode == "500.001.1001"` as `reachable=True, settled=False, failed=False` (while preserving `reachable=False` for genuine 5xx/429 outages) and added deterministic regression coverage.
+  - **Verification:** Live `sandbox_validator --stage a` **4/4 PASS**, full payments regression suite **40/40 passed**, Ruff & Mypy clean. Zero live STK Push initiations or production calls executed; Stage B (live STK Push + public HTTPS callback tunnel) remains separately gated.
 
 ---
 

@@ -426,12 +426,33 @@ class DarajaMpesaAdapter:
                     },
                     headers={"Authorization": f"Bearer {token}"},
                 )
-                if res.status_code == 429 or res.status_code >= 500:
+                if res.status_code == 429 or res.status_code > 500:
                     return ProviderStatusResult(
                         reachable=False,
                         settled=False,
                         failed=False,
                         result_desc=f"Daraja status query HTTP {res.status_code}",
+                    )
+                if res.status_code == 500:
+                    try:
+                        err_body = res.json()
+                    except ValueError:
+                        err_body = None
+                    if isinstance(err_body, dict) and err_body.get("errorCode") == "500.001.1001":
+                        return ProviderStatusResult(
+                            reachable=True,
+                            settled=False,
+                            failed=False,
+                            result_desc=str(
+                                err_body.get("errorMessage")
+                                or "Daraja 500.001.1001 (Pending / Not Found)"
+                            ),
+                        )
+                    return ProviderStatusResult(
+                        reachable=False,
+                        settled=False,
+                        failed=False,
+                        result_desc="Daraja status query HTTP 500",
                     )
                 if res.status_code == 401:
                     self._evict_cached_token(config)

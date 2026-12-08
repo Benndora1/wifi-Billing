@@ -277,6 +277,26 @@ def test_daraja_stk_push_paybill_buygoods_party_b_eat_timestamp_and_429() -> Non
     q_429 = adapter.query_transaction_status(_cfg(), "ws_CO_TEST_001")
     assert q_429.reachable is False and q_429.settled is False and q_429.failed is False
 
+    # E. Live Daraja quirk: HTTP 500 with errorCode 500.001.1001 -> reachable=True, unsettled
+    adapter_500_known = DarajaMpesaAdapter(
+        http_transport=httpx.MockTransport(
+            lambda r: (
+                httpx.Response(200, json={"access_token": "tok-500", "expires_in": "3599"})
+                if r.url.path.endswith("/oauth/v1/generate")
+                else httpx.Response(
+                    500,
+                    json={
+                        "requestId": "req-1",
+                        "errorCode": "500.001.1001",
+                        "errorMessage": "",
+                    },
+                )
+            )
+        )
+    )
+    q_known = adapter_500_known.query_transaction_status(_cfg(), "ws_CO_PENDING_001")
+    assert q_known.reachable is True and q_known.settled is False and q_known.failed is False
+
 
 # ---------------------------------------------------------------------------
 # 3. Callback edge-case parsing
