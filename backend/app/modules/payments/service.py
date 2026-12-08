@@ -113,6 +113,9 @@ def _decrypt_gateway_config(
         aad=aad,
     )
     data = json.loads(raw_json)
+    meta = account.provider_config_json or {}
+    party_b_raw = meta.get("party_b")
+    party_b = str(party_b_raw).strip() if party_b_raw and str(party_b_raw).strip() else None
     secret_part = str(data.get("callback_secret") or "redacted")
     callback_url = callback_url_override or _build_callback_url(
         account.callback_base_url, account.id, secret_part
@@ -125,6 +128,7 @@ def _decrypt_gateway_config(
         consumer_secret=str(data["consumer_secret"]),
         passkey=str(data["passkey"]),
         callback_url=callback_url,
+        party_b=party_b,
     )
 
 
@@ -141,8 +145,26 @@ def register_gateway_account(
     consumer_key: str,
     consumer_secret: str,
     passkey: str,
+    party_b: str | None = None,
     request_id: str | None = None,
 ) -> tuple[PaymentGatewayAccount, str]:
+    clean_base = callback_base_url.strip().rstrip("/")
+    if not clean_base:
+        raise AuthError("callback_base_url is required.", status_code=400)
+    if environment == "PRODUCTION" and not clean_base.startswith("https://"):
+        raise AuthError("Production callback_base_url must use HTTPS.", status_code=400)
+
+    clean_shortcode = shortcode.strip()
+    clean_party_b = party_b.strip() if party_b and party_b.strip() else None
+    if shortcode_type == "PAYBILL" and clean_party_b and clean_party_b != clean_shortcode:
+        raise AuthError(
+            "party_b override is only supported for TILL (BuyGoods) gateways.",
+            status_code=400,
+        )
+    provider_config_json: dict[str, Any] | None = (
+        {"party_b": clean_party_b} if (shortcode_type == "TILL" and clean_party_b) else None
+    )
+
     gateway_id = uuid4()
     raw_callback_secret = secrets.token_urlsafe(32)
     callback_secret_hash = _hash_secret(raw_callback_secret)
@@ -174,9 +196,10 @@ def register_gateway_account(
             tenant_id=tenant_ctx.tenant_id,
             provider_code=provider_code,
             environment=environment,
-            shortcode=shortcode.strip(),
+            shortcode=clean_shortcode,
             shortcode_type=shortcode_type,
-            callback_base_url=callback_base_url.strip().rstrip("/"),
+            callback_base_url=clean_base,
+            provider_config_json=provider_config_json,
             callback_secret_hash=callback_secret_hash,
             credentials_ciphertext=encrypted.ciphertext,
             credentials_nonce=encrypted.nonce,

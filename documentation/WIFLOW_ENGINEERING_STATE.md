@@ -1,9 +1,9 @@
 # WiFlow Engineering State
 
-**Last Updated:** 2026-12-07  
-**Completed Programmes:** **M14** (M14.1–M14.9 accepted); **M19.1** (accepted); **M19.2** (`9b7af75` + `7c21d4b`, accepted); **M19.3 Stage A** (`920d48d`, accepted); **M19.4** (`8e9c6d3`, accepted); **M19.5** (`d8b3c42`, accepted)  
-**Active Milestone:** **M19.6 — Pesapal API 3.0 Sandbox Validation** (`feat/milestone-19-6-pesapal-sandbox-validation`, Stage A0 + production guard + 7-country loader + **live Stage A for Kenya (`KE`)** passed; non-KE countries and Stage B HTTPS callback/IPN/checkout pending)  
-**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (accepted) → M19.5 (accepted) → M19.6 (Stage A0 + live KE Stage A passed; non-KE Stage A & Stage B pending) → M19.7 (M-Pesa Daraja) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
+**Last Updated:** 2026-12-08  
+**Completed Programmes:** **M14** (M14.1–M14.9 accepted); **M19.1** (accepted); **M19.2** (`9b7af75` + `7c21d4b`, accepted); **M19.3 Stage A** (`920d48d`, accepted); **M19.4** (`8e9c6d3`, accepted); **M19.5** (`d8b3c42`, accepted); **M19.6 Stage A (KE)** (`59c8db8`, accepted; Stage B deferred pending public HTTPS reachability)  
+**Active Milestone:** **M19.7 — M-Pesa Daraja Sandbox Validation** (`feat/milestone-19-7-mpesa-daraja-sandbox-validation`, Stage A0 hardening & readiness complete; live Stage A paused pending local `DARAJA_SANDBOX_*` credentials)  
+**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (accepted) → M19.5 (accepted) → M19.6 Stage A KE (accepted; Stage B deferred) → M19.7 (Stage A0 complete; live Stage A pending credentials) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
 
 ---
 
@@ -34,7 +34,8 @@
 | M19.3 Stage A (`feat/milestone-19-3-freeradius-mikrotik-validation`) | `920d48d` | Formally Accepted |
 | M19.4 (`feat/milestone-19-4-network-infra-hardening`) | `8e9c6d3` | Formally Accepted |
 | M19.5 (`feat/milestone-19-5-staging-integration-rehearsal`) | `d8b3c42` | Formally Accepted |
-| M19.6 (`feat/milestone-19-6-pesapal-sandbox-validation`) | *(Active branch)* | Stage A0 Complete — Credential-Independent Readiness (Live Stage A/B Pending Credentials) |
+| M19.6 (`feat/milestone-19-6-pesapal-sandbox-validation`) | `59c8db8` | Formally Accepted (Kenya Stage A; Stage B Deferred) |
+| M19.7 (`feat/milestone-19-7-mpesa-daraja-sandbox-validation`) | *(Active branch)* | Stage A0 Complete — Hardening & Readiness (Live Stage A Pending Credentials) |
 
 ---
 
@@ -143,9 +144,24 @@
 
 ---
 
-## 9. Remaining Integration Programme Priorities (M19.3 Stage B & M19.6–M19.8)
+## 9. M19.7 Stage A0 — M-Pesa Daraja Hardening & Readiness (`feat/milestone-19-7-mpesa-daraja-sandbox-validation`)
+- **OAuth & HTTP Reliability (`backend/app/integrations/payments/mpesa/daraja.py`):**
+  - Added thread-safe, SHA-256-keyed per-credential OAuth token caching (`expires_in` clamped to `<= 3600s` with 60s refresh margin) isolated across merchants and environments.
+  - Added injectable `http_transport` and `clock`, explicit connect/read timeouts, Kenya EAT (`Africa/Nairobi`, UTC+3) `Timestamp` generation, and HTTP `429` transient classification across OAuth, STK Push (`ambiguous=True`), and STK Query (`reachable=False`).
+- **BuyGoods (`TILL`) `PartyB` & Production HTTPS Safeguard (`base.py`, `schemas.py`, `service.py`, `api/v1/payments.py`):**
+  - Added optional `party_b` (stored in `provider_config_json` for `TILL` gateways) so `CustomerBuyGoodsOnline` supports distinct Head-Office `BusinessShortCode` + Till `PartyB`, while preserving `PartyB == shortcode` backward compatibility for PayBill and single-shortcode Tills.
+  - Enforced HTTPS `callback_base_url` for `PRODUCTION` Daraja gateway registration (`400` before any external HTTP call).
+- **Sandbox Validator (`backend/app/integrations/payments/mpesa/sandbox_validator.py`):**
+  - Strictly sandbox-only (`https://sandbox.safaricom.co.ke`) loader reading `DARAJA_SANDBOX_CONSUMER_KEY`, `DARAJA_SANDBOX_CONSUMER_SECRET`, `DARAJA_SANDBOX_SHORTCODE`, `DARAJA_SANDBOX_PASSKEY` (plus optional `DARAJA_SANDBOX_SHORTCODE_TYPE`, `DARAJA_SANDBOX_PARTY_B`, `DARAJA_SANDBOX_CALLBACK_URL`); fails closed on missing/incomplete/placeholder values with zero secret leakage and zero production fallback.
+- **Verification & Audit (`backend/tests/test_m19_7_daraja_readiness_a0.py`):**
+  - Full payments regression suite: **40/40 passed** (M19.7 Stage A0 + M9 M-Pesa + M13.1–M13.5 & M19.6 Pesapal), Ruff & Mypy clean across all 8 source files, zero live Daraja calls executed.
+  - Live Stage A paused pending local `DARAJA_SANDBOX_*` configuration in Git-ignored `.env`.
+
+---
+
+## 10. Remaining Integration Programme Priorities (M19.3 Stage B, M19.6 Stage B, M19.7 Live & M19.8)
 1. **M19.3 Stage B (Separate Authorization):** Physical MikroTik RouterOS v7 or CHR VM lab validation (real NAS Auth/Acct, live UDP 3799 CoA Disconnect/CoA-Request, Hotspot walled-garden/captive portal redirect).
-2. **M19.6 — Pesapal API 3.0 Sandbox (Parked harness `8f024d7`):** Live sandbox OAuth, IPN, checkout, status verification & reconciliation; written Pesapal SaaS commercial approval gate remains `false`.
-3. **M19.7 — M-Pesa Daraja Sandbox:** BuyGoods `PartyB`, OAuth caching, STK status-query reconciliation, and live sandbox callbacks.
+2. **M19.6 Stage B — Pesapal IPN & Hosted Checkout (Deferred pending public HTTPS reachability):** Kenya Stage A accepted at `59c8db8`; written Pesapal SaaS commercial approval gate remains `false`.
+3. **M19.7 Live Stage A — M-Pesa Daraja Sandbox:** Stage A0 hardening complete; live sandbox validation pending local `DARAJA_SANDBOX_*` credentials.
 4. **M19.8 — Final End-to-End Validation:** Full subscriber purchase-to-internet-access journey across real browser captive portal, live sandbox payment providers, FreeRADIUS, and RouterOS.
 5. **Working-Tree Hygiene:** Keep pre-existing unrelated working-tree items out of feature commits.

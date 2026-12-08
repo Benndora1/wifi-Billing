@@ -17,6 +17,7 @@ class GatewayCredentialsConfig:
     consumer_secret: str
     passkey: str
     callback_url: str
+    party_b: str | None = None
     timeout_seconds: float = 15.0
 
 
@@ -56,6 +57,12 @@ def validate_daraja_credentials_config(
         raise ValueError("Daraja passkey is required.")
     if not config.callback_url or not config.callback_url.strip():
         raise ValueError("Daraja callback_url is required.")
+    if config.environment == "PRODUCTION" and not config.callback_url.strip().startswith(
+        "https://"
+    ):
+        raise ValueError("Daraja production callback_url must use HTTPS.")
+    if config.party_b is not None and not config.party_b.strip():
+        raise ValueError("Daraja party_b cannot be blank when provided.")
     if config.timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be positive.")
     return config

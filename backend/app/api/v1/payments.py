@@ -70,8 +70,11 @@ from app.modules.payments.service import (
 payments_router = APIRouter(prefix="/payments", tags=["payments"])
 
 
+_DEFAULT_DARAJA_ADAPTER = DarajaMpesaAdapter()
+
+
 def get_payment_adapter() -> PaymentProviderAdapter:
-    return DarajaMpesaAdapter()
+    return _DEFAULT_DARAJA_ADAPTER
 
 
 _DEFAULT_PESAPAL_ADAPTER = PesapalAdapter()
@@ -115,6 +118,7 @@ def create_gateway_endpoint(
             consumer_key=payload.consumer_key,
             consumer_secret=payload.consumer_secret,
             passkey=payload.passkey,
+            party_b=payload.party_b,
             request_id=request.headers.get("X-Request-ID"),
         )
     except AuthError as exc:

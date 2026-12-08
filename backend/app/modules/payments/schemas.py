@@ -11,6 +11,7 @@ class GatewayAccountCreateRequest(BaseModel):
     environment: Literal["SANDBOX", "PRODUCTION"] = "SANDBOX"
     shortcode: str = Field(min_length=4, max_length=32)
     shortcode_type: Literal["PAYBILL", "TILL"] = "PAYBILL"
+    party_b: str | None = Field(default=None, min_length=4, max_length=32)
     callback_base_url: str = Field(min_length=8, max_length=500)
     consumer_key: str = Field(min_length=4, max_length=255)
     consumer_secret: str = Field(min_length=4, max_length=255)
