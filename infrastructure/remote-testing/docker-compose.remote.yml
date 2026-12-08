@@ -39,6 +39,7 @@ services:
       NEXT_PUBLIC_API_BASE_URL: "${REMOTE_PUBLIC_URL}"
       INTERNAL_API_BASE_URL: http://backend:8000
       WIFLOW_BASE_PATH: /app
+      WIFLOW_ALLOWED_DEV_ORIGINS: "${WIFLOW_ALLOWED_DEV_ORIGINS:-127.0.0.1,localhost,*.ngrok-free.dev,*.ngrok-free.app}"
     ports: !override
       - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
 
@@ -50,6 +51,7 @@ services:
       NEXT_PUBLIC_API_BASE_URL: "${REMOTE_PUBLIC_URL}"
       INTERNAL_API_BASE_URL: http://backend:8000
       WIFLOW_BASE_PATH: /portal
+      WIFLOW_ALLOWED_DEV_ORIGINS: "${WIFLOW_ALLOWED_DEV_ORIGINS:-127.0.0.1,localhost,*.ngrok-free.dev,*.ngrok-free.app}"
       NEXT_PUBLIC_ALLOWED_HOTSPOT_HOSTS: ${NEXT_PUBLIC_ALLOWED_HOTSPOT_HOSTS:-}
     command: ["npm", "run", "dev", "--workspace=@wiflow/captive-portal"]
     ports: !override
@@ -62,6 +64,7 @@ services:
     restart: unless-stopped
     environment:
       NEXT_PUBLIC_DASHBOARD_URL: "${REMOTE_PUBLIC_URL}/app/login"
+      WIFLOW_ALLOWED_DEV_ORIGINS: "${WIFLOW_ALLOWED_DEV_ORIGINS:-127.0.0.1,localhost,*.ngrok-free.dev,*.ngrok-free.app}"
     command: ["npm", "run", "dev", "--workspace=@wiflow/marketing"]
     ports:
       - "127.0.0.1:${MARKETING_PORT:-3002}:3002"
