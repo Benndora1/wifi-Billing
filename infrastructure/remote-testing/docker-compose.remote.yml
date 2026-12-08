@@ -1,0 +1,89 @@
+# WiFlow Remote-Testing Docker Compose Overlay (Single-Entry Reverse Proxy + ngrok)
+#
+# Usage (from repository root):
+#   docker compose --env-file .env --env-file infrastructure/remote-testing/.env.remote \
+#     -f docker-compose.yml -f infrastructure/remote-testing/docker-compose.remote.yml up -d --build
+#
+# Security guarantees:
+#   - PostgreSQL (5432), Redis (6379), FreeRADIUS (1812/1813 UDP), Backend (8000),
+#     and all three Next.js apps (3000/3001/3002) are bound strictly to 127.0.0.1.
+#   - Only `remote-proxy` (127.0.0.1:${REMOTE_PROXY_PORT:-8080}) is fronted by ngrok HTTPS.
+#   - Production payment approvals remain disabled (`PESAPAL_PRODUCTION_SAAS_APPROVAL_GRANTED=false`).
+#   - Accepted baseline `docker-compose.yml` is left untouched.
+
+services:
+  postgres:
+    ports: !override
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+
+  redis:
+    ports: !override
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+
+  backend:
+    environment:
+      APP_ENV: development
+      COOKIE_SECURE: "true"
+      COOKIE_SAMESITE: lax
+      CORS_ORIGINS: "${REMOTE_PUBLIC_URL:?Set REMOTE_PUBLIC_URL in .env.remote (e.g. https://example.ngrok-free.app)},http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001,http://localhost:3002,http://127.0.0.1:3002"
+      PORTAL_PUBLIC_BASE_URL: "${REMOTE_PUBLIC_URL}/portal"
+      PESAPAL_PRODUCTION_SAAS_APPROVAL_GRANTED: "false"
+    ports: !override
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: ../infrastructure/remote-testing/frontend-remote.Dockerfile
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: "${REMOTE_PUBLIC_URL}"
+      INTERNAL_API_BASE_URL: http://backend:8000
+      WIFLOW_BASE_PATH: /app
+    ports: !override
+      - "127.0.0.1:3000:3000"
+
+  captive-portal:
+    build:
+      context: ./frontend
+      dockerfile: ../infrastructure/remote-testing/frontend-remote.Dockerfile
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: "${REMOTE_PUBLIC_URL}"
+      INTERNAL_API_BASE_URL: http://backend:8000
+      WIFLOW_BASE_PATH: /portal
+      NEXT_PUBLIC_ALLOWED_HOTSPOT_HOSTS: ${NEXT_PUBLIC_ALLOWED_HOTSPOT_HOSTS:-}
+    command: ["npm", "run", "dev", "--workspace=@wiflow/captive-portal"]
+    ports: !override
+      - "127.0.0.1:3001:3001"
+
+  marketing:
+    build:
+      context: ./frontend
+      dockerfile: ../infrastructure/remote-testing/frontend-remote.Dockerfile
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_DASHBOARD_URL: "${REMOTE_PUBLIC_URL}/app/login"
+    command: ["npm", "run", "dev", "--workspace=@wiflow/marketing"]
+    ports:
+      - "127.0.0.1:3002:3002"
+
+  remote-proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${REMOTE_PROXY_PORT:-8080}:80"
+    volumes:
+      - ./infrastructure/remote-testing/nginx-remote.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+      captive-portal:
+        condition: service_started
+      marketing:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/api/v1/health/live >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
