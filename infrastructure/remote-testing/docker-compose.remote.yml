@@ -40,7 +40,7 @@ services:
       INTERNAL_API_BASE_URL: http://backend:8000
       WIFLOW_BASE_PATH: /app
     ports: !override
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
 
   captive-portal:
     build:
@@ -53,7 +53,7 @@ services:
       NEXT_PUBLIC_ALLOWED_HOTSPOT_HOSTS: ${NEXT_PUBLIC_ALLOWED_HOTSPOT_HOSTS:-}
     command: ["npm", "run", "dev", "--workspace=@wiflow/captive-portal"]
     ports: !override
-      - "127.0.0.1:3001:3001"
+      - "127.0.0.1:${PORTAL_PORT:-3001}:3001"
 
   marketing:
     build:
@@ -64,7 +64,7 @@ services:
       NEXT_PUBLIC_DASHBOARD_URL: "${REMOTE_PUBLIC_URL}/app/login"
     command: ["npm", "run", "dev", "--workspace=@wiflow/marketing"]
     ports:
-      - "127.0.0.1:3002:3002"
+      - "127.0.0.1:${MARKETING_PORT:-3002}:3002"
 
   remote-proxy:
     image: nginx:1.27-alpine
