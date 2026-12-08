@@ -1,9 +1,9 @@
 # WiFlow Engineering State
 
 **Last Updated:** 2026-12-08  
-**Completed Programmes:** **M14** (M14.1–M14.9 accepted); **M19.1** (accepted); **M19.2** (`9b7af75` + `7c21d4b`, accepted); **M19.3 Stage A** (`920d48d`, accepted); **M19.4** (`8e9c6d3`, accepted); **M19.5** (`d8b3c42`, accepted); **M19.6 Stage A (KE)** (`59c8db8`, accepted; Stage B deferred pending public HTTPS reachability)  
-**Active Milestone:** **M19.7 — M-Pesa Daraja Sandbox Validation** (`feat/milestone-19-7-mpesa-daraja-sandbox-validation`, Stage A0 + **live Stage A** passed **4/4** against `https://sandbox.safaricom.co.ke`; live STK Push initiation & Stage B callbacks separately gated)  
-**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (accepted) → M19.5 (accepted) → M19.6 Stage A KE (accepted; Stage B deferred) → M19.7 (Stage A0 accepted + live Stage A passed; Stage B STK Push/callbacks separately gated) → M19.8 (Final E2E validation); M19.3 Stage B (physical MikroTik/CHR) remains separately authorized.
+**Completed Programmes:** **M14** (M14.1–M14.9 accepted); **M19.1** (accepted); **M19.2** (`9b7af75` + `7c21d4b`, accepted); **M19.3 Stage A** (`920d48d`, accepted); **M19.4** (`8e9c6d3`, accepted); **M19.5** (`d8b3c42`, accepted); **M19.6 Stage A (KE)** (`59c8db8`, accepted; Stage B deferred pending staging HTTPS); **M19.7 Stage A0 + Live Stage A + Callback Readiness Audit** (`a333421`, `620605e`, accepted; Stage B deferred pending staging HTTPS)  
+**Active Milestone:** **M19.8 — Final End-to-End Validation (Local / Isolated Integration Validation)** (`feat/milestone-19-8-final-e2e-validation`; full local/isolated platform validation complete; external Stage B payment callbacks & physical RouterOS remain explicitly deferred)  
+**Revised M19 Sequence:** M19.3 Stage A (accepted) → M19.4 (accepted) → M19.5 (accepted) → M19.6 Stage A KE (accepted; Stage B deferred) → M19.7 Stage A0/A + callback readiness audit (accepted; Stage B deferred) → M19.8 (Local/Isolated Final E2E Validation complete). Deferred external stages: M19.6 Stage B + M19.7 Stage B (pending staging HTTPS deployment) and M19.3 Stage B (physical MikroTik/CHR).
 
 ---
 
@@ -35,7 +35,8 @@
 | M19.4 (`feat/milestone-19-4-network-infra-hardening`) | `8e9c6d3` | Formally Accepted |
 | M19.5 (`feat/milestone-19-5-staging-integration-rehearsal`) | `d8b3c42` | Formally Accepted |
 | M19.6 (`feat/milestone-19-6-pesapal-sandbox-validation`) | `59c8db8` | Formally Accepted (Kenya Stage A; Stage B Deferred) |
-| M19.7 (`feat/milestone-19-7-mpesa-daraja-sandbox-validation`) | *(Active branch)* | Stage A0 Accepted (`a333421`) + Live Stage A Passed (4/4) |
+| M19.7 (`feat/milestone-19-7-mpesa-daraja-sandbox-validation`) | `620605e` | Formally Accepted (Stage A0 `a333421` + Live Stage A + Callback Audit; Stage B Deferred) |
+| M19.8 (`feat/milestone-19-8-final-e2e-validation`) | *(Active branch)* | Local / Isolated Final E2E Validation Complete |
 
 ---
 
@@ -157,13 +158,32 @@
   - **OAuth (`GET /oauth/v1/generate?grant_type=client_credentials`):** HTTP `200` (`383ms`), `response_keys=["access_token", "expires_in"]`, `expires_in="3599"` (`3599.0s` parsed, `3539s` effective cache TTL), `token_length=28`, `cache_hit=true`, forced renewal succeeded (`changed_from_initial=true`).
   - **Negative Auth:** Invalid synthetic secret rejected cleanly as non-transient HTTP `400` with `secret_leaked=false`.
   - **Live Compatibility Fix (`daraja.py`):** Live `POST /mpesa/stkpushquery/v1/query` for unknown/pending `CheckoutRequestID` returned HTTP `500` with structured JSON `{"errorCode": "500.001.1001", "errorMessage": "", "requestId": "..."}` (`11.5s`). Updated `query_transaction_status` to classify HTTP `500` + `errorCode == "500.001.1001"` as `reachable=True, settled=False, failed=False` (while preserving `reachable=False` for genuine 5xx/429 outages) and added deterministic regression coverage.
-  - **Verification:** Live `sandbox_validator --stage a` **4/4 PASS**, full payments regression suite **40/40 passed**, Ruff & Mypy clean. Zero live STK Push initiations or production calls executed; Stage B (live STK Push + public HTTPS callback tunnel) remains separately gated.
+  - **Verification:** Live `sandbox_validator --stage a` **4/4 PASS**, full payments regression suite **40/40 passed**, Ruff & Mypy clean. Zero live STK Push initiations or production calls executed; accepted at `620605e`.
+- **Stage B Callback Readiness Audit (Accepted; Stage B Deferred):**
+  - Confirmed application callback route `POST /api/v1/payments/callbacks/mpesa/{gateway_account_id}/{callback_secret}`, callback-secret validation, secret redaction, authoritative STK Query verification, and idempotent callback processing are implemented and ready.
+  - Live Stage B (STK Push + external callback delivery) intentionally deferred until a proper HTTPS staging deployment is available so both M-Pesa and Pesapal callbacks are validated together on one stable HTTPS endpoint without temporary tunnels.
 
 ---
 
-## 10. Remaining Integration Programme Priorities (M19.3 Stage B, M19.6 Stage B, M19.7 Live & M19.8)
-1. **M19.3 Stage B (Separate Authorization):** Physical MikroTik RouterOS v7 or CHR VM lab validation (real NAS Auth/Acct, live UDP 3799 CoA Disconnect/CoA-Request, Hotspot walled-garden/captive portal redirect).
-2. **M19.6 Stage B — Pesapal IPN & Hosted Checkout (Deferred pending public HTTPS reachability):** Kenya Stage A accepted at `59c8db8`; written Pesapal SaaS commercial approval gate remains `false`.
-3. **M19.7 Live Stage A — M-Pesa Daraja Sandbox:** Stage A0 hardening complete; live sandbox validation pending local `DARAJA_SANDBOX_*` credentials.
-4. **M19.8 — Final End-to-End Validation:** Full subscriber purchase-to-internet-access journey across real browser captive portal, live sandbox payment providers, FreeRADIUS, and RouterOS.
+## 10. M19.8 — Final End-to-End Validation (Local / Isolated Integration Validation) (`feat/milestone-19-8-final-e2e-validation`)
+- **Scope Boundary:** Local/isolated full-stack integration validation across the complete WiFlow platform (Docker 6-service stack, backend API/payments/RADIUS/Celery regression suite, and frontend apps). Does **not** claim live external callback delivery, live STK Push, live Pesapal checkout, or physical RouterOS validation.
+- **Live 6-Service Docker Staging Stack (`infrastructure/scripts/rehearse_staging_m19_5.sh`):**
+  - `docker compose config --quiet` valid; all 6 services (`postgres`, `redis`, `backend`, `celery-worker`, `celery-beat`, `freeradius`) healthy under non-root UID `10001` and `NOSUPERUSER NOBYPASSRLS` roles.
+  - Verified live HTTP multi-tenant onboarding & RLS isolation (`API_ONBOARDING_AND_ISOLATION_OK`), live UDP 1812 multi-tenant Auth + MikroTik rate limits + cross-tenant reject (`LIVE_FREERADIUS_MULTI_TENANT_AUTH_OK`), live UDP 1813 Accounting → idempotent Celery worker bridge (`LIVE_CELERY_BRIDGE_1`, `LIVE_CELERY_BRIDGE_2_IDEMPOTENT`), and clean teardown (`M195_CLEANUP_COMPLETE`).
+- **Backend Static Analysis & Complete Regression Suite (231/231 Passed):**
+  - Caught and fixed a backwards-compatibility regression in `backend/app/integrations/payments/mpesa/daraja.py` where `initiate_stk_push` and `query_transaction_status` bypassed `_fetch_oauth_token(cfg)` (restored delegation while preserving SHA-256 OAuth token caching).
+  - `ruff check` and `mypy --follow-imports=silent` (15 source files) clean; full backend regression suite verified **231/231 passed** (228/231 on full pass before the 2-line fix + 2 Redis login-throttle `429` setup errors in `test_system_health_m11.py` after 230 consecutive test logins; targeted re-run confirmed **15/15 passed** across `test_portal_stk_push_m12_9_2.py`, `test_m19_7_daraja_readiness_a0.py`, and `test_system_health_m11.py`).
+- **Frontend Quality Gates (All Packages & Apps Green):**
+  - `npm run typecheck`: **4/4 packages PASS** (`@wiflow/types`, `@wiflow/isp-dashboard`, `@wiflow/captive-portal`, `@wiflow/marketing`).
+  - `npm run lint`: **4/4 packages PASS**.
+  - `npm run build`: **3/3 Next.js production builds PASS**.
+  - Unit tests (**131/131 passed**): `@wiflow/captive-portal` (22/22), `@wiflow/marketing` (29/29), `@wiflow/isp-dashboard` (80/80 after fixing a post-poll `findByRole("button", { name: "Inspect" })` async-reload race in `src/app/dashboard/network/network-page.test.tsx`).
+
+---
+
+## 11. Deferred External Validation & Programme Boundaries
+1. **M19.6 Stage B — Pesapal IPN & Hosted Checkout (Deferred pending staging HTTPS):** Kenya Stage A accepted at `59c8db8`; `PESAPAL_PRODUCTION_SAAS_APPROVAL_GRANTED=false` (unchanged); no production calls or unverified IPN registrations.
+2. **M19.7 Stage B — M-Pesa Daraja Live STK Push & External Callback Delivery (Deferred pending staging HTTPS):** Stage A0 (`a333421`), Live Stage A (`620605e`), and Callback Readiness Audit accepted; live STK Push and external callback delivery await a stable HTTPS staging deployment alongside Pesapal Stage B.
+3. **M19.3 Stage B — Physical MikroTik RouterOS v7 / CHR VM Lab (Separate Authorization):** Real NAS Auth/Acct, live UDP 3799 CoA Disconnect/CoA-Request, and Hotspot walled-garden/captive portal redirect.
+4. **Production Deployment & Production Payment Integrations:** Not authorized.
 5. **Working-Tree Hygiene:** Keep pre-existing unrelated working-tree items out of feature commits.

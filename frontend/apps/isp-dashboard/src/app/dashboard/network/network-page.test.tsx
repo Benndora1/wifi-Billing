@@ -361,7 +361,7 @@ describe("NetworkPage (M12.6)", () => {
     expect(screen.getByText("Errors: 1")).toBeInTheDocument();
 
     // 3. Inspect router -> NAS sync & Credential Rotation with confirmation + secret wipe.
-    await user.click(screen.getByRole("button", { name: "Inspect" }));
+    await user.click(await screen.findByRole("button", { name: "Inspect" }));
     await waitFor(() => {
       expect(screen.getByText("NAS Synced")).toBeInTheDocument();
     });

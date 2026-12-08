@@ -272,7 +272,7 @@ class DarajaMpesaAdapter:
     ) -> ProviderInitiationResult:
         try:
             cfg = validate_daraja_credentials_config(config)
-            token = self.get_access_token(cfg)
+            token = self._fetch_oauth_token(cfg)
             timestamp = datetime.now(_NAIROBI_TZ).strftime("%Y%m%d%H%M%S")
             password = self._build_password(cfg.shortcode, cfg.passkey, timestamp)
             msisdn = _normalize_kenya_msisdn(request.payer_phone_e164)
@@ -411,7 +411,7 @@ class DarajaMpesaAdapter:
         daraja_cfg = validate_daraja_credentials_config(config)
         config = daraja_cfg
         try:
-            token = self.get_access_token(config)
+            token = self._fetch_oauth_token(config)
             timestamp = datetime.now(_NAIROBI_TZ).strftime("%Y%m%d%H%M%S")
             password = self._build_password(config.shortcode, config.passkey, timestamp)
             url = f"{self._base_url(config.environment)}/mpesa/stkpushquery/v1/query"
