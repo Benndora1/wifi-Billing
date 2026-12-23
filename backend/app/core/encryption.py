@@ -46,6 +46,34 @@ def build_credential_aad(
     return f"{tenant_id}:{router_id}:{credential_type}:{key_version}".encode()
 
 
+def build_alert_channel_aad(
+    *,
+    channel_id: UUID,
+    scope: str,
+    tenant_id: UUID | None,
+    secret_purpose: str,
+    key_version: int,
+) -> bytes:
+    """Bind alert channel secret ciphertext to channel, scope, tenant/platform, purpose, and key."""
+    if scope == "PLATFORM":
+        if tenant_id is not None:
+            raise CredentialEncryptionError("PLATFORM alert channel AAD requires tenant_id=None.")
+        owner_part = "PLATFORM"
+    elif scope == "TENANT":
+        if tenant_id is None:
+            raise CredentialEncryptionError("TENANT alert channel AAD requires a tenant_id.")
+        owner_part = str(tenant_id)
+    else:
+        raise CredentialEncryptionError(f"Unsupported alert channel scope for AAD: {scope!r}")
+
+    clean_purpose = secret_purpose.strip()
+    if not clean_purpose:
+        raise CredentialEncryptionError("secret_purpose cannot be empty.")
+    if key_version < 1:
+        raise CredentialEncryptionError("key_version must be >= 1.")
+    return f"alert_channel:{channel_id}:{scope}:{owner_part}:{clean_purpose}:{key_version}".encode()
+
+
 def encrypt_secret(
     plaintext: str,
     *,

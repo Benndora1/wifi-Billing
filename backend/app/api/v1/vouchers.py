@@ -3,18 +3,33 @@ from functools import lru_cache
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import get_settings
+from app.api.v1.payments import get_payment_adapter, get_pesapal_adapter
+from app.core.config import Settings, get_settings
 from app.db.tenant_context import VerifiedTenantContext
+from app.integrations.payments.base import PaymentProviderAdapter
+from app.integrations.payments.pesapal.adapter import PesapalAdapter
 from app.modules.identity.dependencies import (
     get_db_session_factory,
     require_tenant_permission,
 )
 from app.modules.identity.service import AuthError
+from app.modules.payments.pesapal_service import initiate_portal_pesapal_checkout
+from app.modules.payments.service import (
+    claim_portal_credentials,
+    get_portal_payment_status,
+    initiate_portal_stk_push_payment,
+)
 from app.modules.vouchers.models import Voucher, VoucherBatch
 from app.modules.vouchers.schemas import (
+    PortalCredentialClaimResponse,
+    PortalPaymentStatusResponse,
+    PortalPesapalCheckoutRequest,
+    PortalPesapalCheckoutResponse,
+    PortalStkPushRequest,
+    PortalStkPushResponse,
     PublicPortalConfigResponse,
     PublicPortalPackageResponse,
     VoucherBatchCreateRequest,
@@ -32,7 +47,11 @@ from app.modules.vouchers.service import (
     redeem_voucher_public,
     revoke_voucher,
 )
-from app.modules.vouchers.throttling import PortalRedeemThrottler
+from app.modules.vouchers.throttling import (
+    PortalPaymentThrottler,
+    PortalRateLimiterUnavailableError,
+    PortalRedeemThrottler,
+)
 
 vouchers_router = APIRouter(prefix="/vouchers", tags=["vouchers"])
 portal_router = APIRouter(prefix="/portal", tags=["captive-portal"])
@@ -45,6 +64,15 @@ def _default_portal_throttler() -> PortalRedeemThrottler:
 
 def get_portal_throttler() -> PortalRedeemThrottler:
     return _default_portal_throttler()
+
+
+@lru_cache
+def _default_portal_payment_throttler() -> PortalPaymentThrottler:
+    return PortalPaymentThrottler(get_settings())
+
+
+def get_portal_payment_throttler() -> PortalPaymentThrottler:
+    return _default_portal_payment_throttler()
 
 
 def _raise_http(exc: AuthError) -> None:
@@ -183,11 +211,13 @@ def revoke_voucher_endpoint(
 def portal_config_endpoint(
     tenant_slug: str,
     session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    app_settings: Annotated[Settings, Depends(get_settings)],
 ) -> PublicPortalConfigResponse:
     try:
-        tenant, settings, pkg_rows = get_public_portal_config(
+        tenant, settings, pkg_rows, mpesa_enabled, pesapal_enabled = get_public_portal_config(
             session_factory,
             tenant_slug=tenant_slug,
+            app_settings=app_settings,
         )
     except AuthError as exc:
         _raise_http(exc)
@@ -204,6 +234,8 @@ def portal_config_endpoint(
         support_email=settings.support_email if settings else None,
         support_phone_e164=settings.support_phone_e164 if settings else None,
         currency_code=tenant.currency_code,
+        mpesa_enabled=mpesa_enabled,
+        pesapal_enabled=pesapal_enabled,
         packages=[
             PublicPortalPackageResponse(
                 id=pkg.id,
@@ -266,4 +298,316 @@ def portal_redeem_voucher_endpoint(
         session_timeout_seconds=timeout_sec,
         expires_at=expires_at,
         message="Voucher redeemed. Completing Wi-Fi hotspot login...",
+    )
+
+
+@portal_router.post(
+    "/{tenant_slug}/payments/stk-push",
+    response_model=PortalStkPushResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def portal_initiate_stk_push_endpoint(
+    tenant_slug: str,
+    payload: PortalStkPushRequest,
+    request: Request,
+    response: Response,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PaymentProviderAdapter, Depends(get_payment_adapter)],
+    throttler: Annotated[PortalPaymentThrottler, Depends(get_portal_payment_throttler)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> PortalStkPushResponse:
+    if not idempotency_key or not idempotency_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "MISSING_IDEMPOTENCY_KEY",
+                "message": "Idempotency-Key header is required.",
+            },
+        )
+
+    throttle_ip = _client_ip(request) or (request.client.host if request.client else "unknown")
+    try:
+        throttled = throttler.is_throttled(
+            client_ip=throttle_ip,
+            tenant_slug=tenant_slug,
+            normalized_phone_e164=payload.payer_phone_e164.strip(),
+        )
+    except PortalRateLimiterUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "PORTAL_RATE_LIMITER_UNAVAILABLE",
+                "message": str(exc),
+            },
+        ) from exc
+
+    if throttled:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "PORTAL_RATE_LIMITED",
+                "message": "Too many payment initiation attempts. Please wait and try again.",
+            },
+        )
+
+    try:
+        result = initiate_portal_stk_push_payment(
+            session_factory,
+            settings=settings,
+            adapter=adapter,
+            tenant_slug=tenant_slug,
+            idempotency_key=idempotency_key,
+            internet_package_id=payload.internet_package_id,
+            payer_phone_e164=payload.payer_phone_e164,
+            mac_address=payload.mac_address,
+            request_id=request.headers.get("X-Request-ID"),
+            client_ip=_client_ip(request),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    intent = result.intent
+    if intent.status == "PENDING_CONFIRMATION":
+        msg = "M-Pesa payment prompt sent. Please enter your M-Pesa PIN to complete payment."
+    elif intent.status == "RECONCILIATION_REQUIRED":
+        msg = (
+            "We could not confirm whether the M-Pesa prompt was sent. Check your phone before "
+            "starting a new purchase."
+        )
+    elif intent.status == "INITIATING":
+        msg = "Payment initiation is in progress. Please wait before retrying."
+    else:
+        msg = intent.failure_reason or "Unable to initiate M-Pesa payment."
+
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    return PortalStkPushResponse(
+        payment_intent_id=intent.id,
+        internal_reference=intent.internal_reference,
+        status=intent.status,
+        package_name=result.package_name,
+        expected_amount=intent.expected_amount,
+        currency_code=intent.currency_code,
+        expires_at=intent.expires_at,
+        message=msg,
+        status_token=result.status_token,
+        claim_token=result.claim_token,
+    )
+
+
+@portal_router.post(
+    "/{tenant_slug}/payments/pesapal/checkout",
+    response_model=PortalPesapalCheckoutResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def portal_initiate_pesapal_checkout_endpoint(
+    tenant_slug: str,
+    payload: PortalPesapalCheckoutRequest,
+    request: Request,
+    response: Response,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    adapter: Annotated[PesapalAdapter, Depends(get_pesapal_adapter)],
+    throttler: Annotated[PortalPaymentThrottler, Depends(get_portal_payment_throttler)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> PortalPesapalCheckoutResponse:
+    if not idempotency_key or not idempotency_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "MISSING_IDEMPOTENCY_KEY",
+                "message": "Idempotency-Key header is required.",
+            },
+        )
+
+    contact_key = (
+        payload.payer_phone_e164.strip()
+        if payload.payer_phone_e164
+        else (payload.payer_email.strip().lower() if payload.payer_email else "unknown")
+    )
+    throttle_ip = _client_ip(request) or (request.client.host if request.client else "unknown")
+    try:
+        throttled = throttler.is_throttled(
+            client_ip=throttle_ip,
+            tenant_slug=tenant_slug,
+            normalized_phone_e164=contact_key,
+        )
+    except PortalRateLimiterUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "PORTAL_RATE_LIMITER_UNAVAILABLE",
+                "message": str(exc),
+            },
+        ) from exc
+
+    if throttled:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "PORTAL_RATE_LIMITED",
+                "message": "Too many payment initiation attempts. Please wait and try again.",
+            },
+        )
+
+    try:
+        result = initiate_portal_pesapal_checkout(
+            session_factory,
+            settings=settings,
+            adapter=adapter,
+            tenant_slug=tenant_slug,
+            idempotency_key=idempotency_key,
+            internet_package_id=payload.internet_package_id,
+            payer_phone_e164=payload.payer_phone_e164,
+            payer_email=payload.payer_email,
+            mac_address=payload.mac_address,
+            link_login_only=payload.link_login_only,
+            dst_url=payload.dst_url,
+            request_id=request.headers.get("X-Request-ID"),
+            client_ip=_client_ip(request),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    intent = result.intent
+    if intent.status == "PENDING_CONFIRMATION" and result.redirect_url:
+        msg = "Redirecting you to Pesapal hosted checkout..."
+    elif intent.status in ("PENDING_CONFIRMATION", "CONFIRMED") and not result.redirect_url:
+        msg = (
+            "This Pesapal checkout request was already submitted. "
+            "Complete payment in your open checkout tab or contact support with your reference."
+        )
+    elif intent.status == "RECONCILIATION_REQUIRED":
+        msg = (
+            "We could not confirm whether Pesapal accepted the checkout request. "
+            "Please wait or contact support with your reference before retrying."
+        )
+    else:
+        msg = intent.failure_reason or "Unable to initiate Pesapal checkout."
+
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    return PortalPesapalCheckoutResponse(
+        payment_intent_id=intent.id,
+        internal_reference=intent.internal_reference,
+        status=intent.status,
+        package_name=result.package_name,
+        expected_amount=intent.expected_amount,
+        currency_code=intent.currency_code,
+        redirect_url=result.redirect_url,
+        accepted=result.accepted,
+        ambiguous=result.ambiguous,
+        expires_at=intent.expires_at,
+        message=msg,
+        status_token=result.status_token,
+        claim_token=result.claim_token,
+    )
+
+
+@portal_router.get(
+    "/{tenant_slug}/payments/intents/{intent_id}/status",
+    response_model=PortalPaymentStatusResponse,
+)
+def portal_payment_status_endpoint(
+    tenant_slug: str,
+    intent_id: UUID,
+    response: Response,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    status_token: Annotated[str | None, Header(alias="X-Portal-Status-Token")] = None,
+) -> PortalPaymentStatusResponse:
+    """Return authoritative payment & provisioning status (never exposes RADIUS credentials)."""
+    if not status_token or not status_token.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "PORTAL_STATUS_TOKEN_INVALID",
+                "message": "X-Portal-Status-Token header is required.",
+            },
+        )
+    try:
+        res = get_portal_payment_status(
+            session_factory,
+            tenant_slug=tenant_slug,
+            payment_intent_id=intent_id,
+            status_token=status_token,
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    return PortalPaymentStatusResponse(
+        payment_intent_id=res.payment_intent_id,
+        portal_status=res.portal_status,
+        package_name=res.package_name,
+        expected_amount=res.expected_amount,
+        currency_code=res.currency_code,
+        rate_limit=res.rate_limit,
+        session_timeout_seconds=res.session_timeout_seconds,
+        expires_at=res.expires_at,
+        credentials_ready=res.credentials_ready,
+        credentials_claimed=res.credentials_claimed,
+        status_token_expires_at=res.status_token_expires_at,
+        message=res.message,
+    )
+
+
+@portal_router.post(
+    "/{tenant_slug}/payments/intents/{intent_id}/claim-credentials",
+    response_model=PortalCredentialClaimResponse,
+)
+def portal_claim_credentials_endpoint(
+    tenant_slug: str,
+    intent_id: UUID,
+    request: Request,
+    response: Response,
+    session_factory: Annotated[sessionmaker[Session], Depends(get_db_session_factory)],
+    claim_token: Annotated[str | None, Header(alias="X-Portal-Claim-Token")] = None,
+    claim_idempotency_key: Annotated[str | None, Header(alias="X-Claim-Idempotency-Key")] = None,
+) -> PortalCredentialClaimResponse:
+    """Atomically claim provisioned hotspot credentials (strictly Cache-Control: no-store)."""
+    if not claim_token or not claim_token.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "PORTAL_CLAIM_TOKEN_INVALID",
+                "message": "X-Portal-Claim-Token header is required.",
+            },
+        )
+    if not claim_idempotency_key or not claim_idempotency_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "MISSING_CLAIM_IDEMPOTENCY_KEY",
+                "message": "X-Claim-Idempotency-Key header is required.",
+            },
+        )
+    try:
+        res = claim_portal_credentials(
+            session_factory,
+            tenant_slug=tenant_slug,
+            payment_intent_id=intent_id,
+            claim_token=claim_token,
+            claim_idempotency_key=claim_idempotency_key,
+            request_id=request.headers.get("X-Request-ID"),
+            client_ip=_client_ip(request),
+        )
+    except AuthError as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    return PortalCredentialClaimResponse(
+        hotspot_username=res.hotspot_username,
+        hotspot_password=res.hotspot_password,
+        package_name=res.package_name,
+        rate_limit=res.rate_limit,
+        session_timeout_seconds=res.session_timeout_seconds,
+        expires_at=res.expires_at,
+        message=res.message,
     )

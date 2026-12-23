@@ -26,9 +26,10 @@ class GatewayAccountResponse(BaseModel):
     tenant_id: UUID
     provider_code: str
     environment: str
-    shortcode: str
-    shortcode_type: str
+    shortcode: str | None
+    shortcode_type: str | None
     callback_base_url: str
+    provider_config_json: dict[str, Any] | None = None
     key_version: int
     is_active: bool
     created_at: datetime
@@ -62,7 +63,8 @@ class PaymentIntentResponse(BaseModel):
     internal_reference: str
     expected_amount: Decimal
     currency_code: str
-    payer_phone_e164: str
+    payer_phone_e164: str | None
+    payer_email: str | None = None
     provider_code: str
     provider_checkout_request_id: str | None
     provider_merchant_request_id: str | None
@@ -143,9 +145,16 @@ class PaymentReconciliationResponse(BaseModel):
     discrepancy_amount: Decimal | None
     currency_code: str
     reason: str
+    dedup_key: str | None = None
+    resolution_notes: str | None = None
     resolved_by_user_id: UUID | None
     resolved_at: datetime | None
     created_at: datetime
+
+
+class ReconciliationUpdateRequest(BaseModel):
+    status: Literal["INVESTIGATING", "RESOLVED", "DISMISSED", "DISPUTED"]
+    resolution_notes: str | None = Field(default=None, max_length=2000)
 
 
 class ManualReconciliationRequest(BaseModel):
@@ -195,3 +204,139 @@ class OutboxEventResponse(BaseModel):
     next_attempt_at: datetime | None
     published_at: datetime | None
     created_at: datetime
+
+
+class PesapalGatewayCreateRequest(BaseModel):
+    environment: Literal["SANDBOX", "PRODUCTION"] = "SANDBOX"
+    consumer_key: str = Field(min_length=4, max_length=256)
+    consumer_secret: str = Field(min_length=4, max_length=256)
+    callback_base_url: str = Field(min_length=8, max_length=500)
+    ipn_notification_type: Literal["GET", "POST"] = "GET"
+    branch: str | None = Field(default=None, max_length=120)
+    register_ipn_immediately: bool = True
+
+
+class PesapalCheckoutRequest(BaseModel):
+    gateway_account_id: UUID
+    customer_id: UUID | None = None
+    package_snapshot_id: UUID | None = None
+    expected_amount: Decimal = Field(gt=Decimal("0"))
+    currency_code: str = Field(default="KES", min_length=3, max_length=3)
+    payer_phone_e164: str | None = Field(default=None, min_length=9, max_length=20)
+    payer_email: str | None = Field(default=None, min_length=5, max_length=320)
+    description: str = Field(default="WiFiFlow Package", min_length=1, max_length=100)
+    callback_url: str = Field(min_length=8, max_length=500)
+    cancellation_url: str | None = Field(default=None, max_length=500)
+
+
+class PesapalCheckoutResponse(BaseModel):
+    intent: PaymentIntentResponse
+    redirect_url: str | None = None
+    accepted: bool
+    ambiguous: bool = False
+    error_message: str | None = None
+
+
+class PesapalIpnAckResponse(BaseModel):
+    orderNotificationType: str
+    orderTrackingId: str
+    orderMerchantReference: str
+    status: int
+    accepted: bool
+    already_processed: bool = False
+    reason: str | None = None
+
+
+class PesapalIntentReturnStatusResponse(BaseModel):
+    payment_intent_id: str
+    internal_reference: str
+    provider_code: str
+    order_tracking_id: str | None
+    status: str
+    expected_amount: str
+    currency_code: str
+    browser_cancelled_hint: bool
+    authoritative: bool
+    message: str
+
+
+class PesapalGatewayReadinessResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    gateway_account_id: UUID
+    environment: str
+    status: Literal[
+        "CONFIGURATION_INCOMPLETE",
+        "CREDENTIALS_INVALID",
+        "IPN_REGISTRATION_MISSING",
+        "IPN_REGISTRATION_FAILED",
+        "SANDBOX_READY",
+        "PRODUCTION_PENDING_APPROVAL",
+        "PRODUCTION_READY",
+    ]
+    checkout_allowed: bool
+    is_active: bool
+    has_ipn_id: bool
+    ipn_id: str | None
+    ipn_notification_type: str | None
+    ipn_last_error: str | None
+    production_approval_granted: bool
+    key_version: int
+    reason: str
+
+
+class PesapalCredentialRotateRequest(BaseModel):
+    consumer_key: str = Field(min_length=4, max_length=256)
+    consumer_secret: str = Field(min_length=4, max_length=256)
+    validate_with_provider: bool = False
+
+
+class PesapalVerificationJobResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    gateway_account_id: UUID
+    payment_intent_id: UUID
+    provider_code: str
+    provider_checkout_id: str
+    status: str
+    attempts: int
+    max_attempts: int
+    next_attempt_at: datetime
+    claimed_at: datetime | None = None
+    claimed_by: str | None = None
+    lease_expires_at: datetime | None = None
+    last_error: str | None = None
+    last_provider_status: str | None = None
+    completed_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PesapalVerificationJobCountsResponse(BaseModel):
+    PENDING: int
+    RUNNING: int
+    COMPLETED: int
+    FAILED: int
+    DEAD_LETTER: int
+    stale_running: int
+    last_completed_at: datetime | None = None
+
+
+class PesapalReconciliationCountsResponse(BaseModel):
+    OPEN: int
+    INVESTIGATING: int
+    RESOLVED: int
+    DISMISSED: int
+    DISPUTED: int
+
+
+class PesapalOperationsSummaryResponse(BaseModel):
+    gateways: list[PesapalGatewayReadinessResponse]
+    verification_jobs: PesapalVerificationJobCountsResponse
+    reconciliations: PesapalReconciliationCountsResponse
+    provider_reversals_count: int
+    last_reversal_at: datetime | None = None
+    production_approval_granted: bool
+    verification_schedule_enabled: bool

@@ -9,6 +9,33 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: wiflow
+          POSTGRES_PASSWORD: change_me_in_local_env
+          POSTGRES_DB: wiflow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U wiflow -d wiflow"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    env:
+      DATABASE_URL: postgresql+psycopg://wiflow:change_me_in_local_env@localhost:5432/wiflow
+      REDIS_URL: redis://localhost:6379/0
+      APP_ENV: test
     defaults:
       run:
         working-directory: backend
@@ -25,6 +52,8 @@ jobs:
         run: ruff check .
       - name: Typecheck (mypy)
         run: mypy app tests
+      - name: Run database migrations
+        run: alembic upgrade head
       - name: Run tests (pytest)
         run: pytest -v
 
@@ -44,5 +73,7 @@ jobs:
         run: npm run typecheck
       - name: Lint
         run: npm run lint
+      - name: Test (vitest)
+        run: npm test
       - name: Build
         run: npm run build

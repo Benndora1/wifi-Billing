@@ -1,6 +1,7 @@
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -206,11 +207,24 @@ def get_public_portal_config(
     session_factory: sessionmaker[Session],
     *,
     tenant_slug: str,
-) -> tuple[Tenant, TenantSettings | None, list[tuple[InternetPackage, BandwidthProfile]]]:
-    """Return non-secret branding and ACTIVE packages for a tenant's public captive portal."""
+    app_settings: Any | None = None,
+) -> tuple[
+    Tenant,
+    TenantSettings | None,
+    list[tuple[InternetPackage, BandwidthProfile]],
+    bool,
+    bool,
+]:
+    """Return non-secret branding, ACTIVE packages, and payment method availability."""
+    from app.core.config import get_settings
+    from app.modules.payments.models import PaymentGatewayAccount
+    from app.modules.payments.pesapal_service import _compute_pesapal_gateway_readiness
+
+    effective_settings = app_settings or get_settings()
+
     with _internal_auth_system_tx(session_factory) as session:
         tenant = _resolve_active_public_tenant(session, tenant_slug)
-        settings = session.scalar(
+        tenant_settings = session.scalar(
             select(TenantSettings).where(TenantSettings.tenant_id == tenant.id)
         )
         rows = session.execute(
@@ -225,7 +239,22 @@ def get_public_portal_config(
             )
             .order_by(InternetPackage.price.asc())
         ).all()
-        return tenant, settings, [(r[0], r[1]) for r in rows]
+
+        gateways = session.scalars(
+            select(PaymentGatewayAccount).where(
+                PaymentGatewayAccount.tenant_id == tenant.id,
+                PaymentGatewayAccount.is_active.is_(True),
+            )
+        ).all()
+        mpesa_enabled = any(gw.provider_code == "MPESA_DARAJA" for gw in gateways)
+        pesapal_enabled = any(
+            gw.provider_code == "PESAPAL"
+            and _compute_pesapal_gateway_readiness(
+                gw, settings=effective_settings
+            ).checkout_allowed
+            for gw in gateways
+        )
+        return tenant, tenant_settings, [(r[0], r[1]) for r in rows], mpesa_enabled, pesapal_enabled
 
 
 def redeem_voucher_public(

@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.v1.analytics import analytics_router
 from app.api.v1.auth import platform_router, rbac_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.catalog import (
@@ -13,6 +14,8 @@ from app.api.v1.catalog import (
     network_sites_router,
 )
 from app.api.v1.health import router as health_router
+from app.api.v1.incidents import incidents_router
+from app.api.v1.ops import ops_router
 from app.api.v1.payments import payments_router
 from app.api.v1.radius import network_sessions_router, radius_router
 from app.api.v1.routers import routers_router
@@ -46,6 +49,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "X-Request-ID",
             "Idempotency-Key",
             "X-CSRF-Token",
+            "X-Portal-Status-Token",
+            "X-Portal-Claim-Token",
+            "X-Claim-Idempotency-Key",
         ],
     )
 
@@ -76,6 +82,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(portal_router, prefix=app_settings.api_v1_prefix)
     app.include_router(payments_router, prefix=app_settings.api_v1_prefix)
     app.include_router(subscriptions_router, prefix=app_settings.api_v1_prefix)
+    app.include_router(ops_router, prefix=app_settings.api_v1_prefix)
+    app.include_router(incidents_router, prefix=app_settings.api_v1_prefix)
+    app.include_router(analytics_router, prefix=app_settings.api_v1_prefix)
 
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: app_settings

@@ -26,15 +26,32 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 
+def _default_shortcode_type(context: Any) -> str | None:
+    provider = context.get_current_parameters().get("provider_code", "MPESA_DARAJA")
+    return "PAYBILL" if provider == "MPESA_DARAJA" else None
+
+
 class PaymentGatewayAccount(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Tenant-owned payment provider configuration with AES-256-GCM encrypted credentials."""
 
     __tablename__ = "payment_gateway_accounts"
     __table_args__ = (
         UniqueConstraint("tenant_id", "id", name="uq_payment_gateway_accounts_tenant_id_id"),
-        CheckConstraint("provider_code IN ('MPESA_DARAJA')", name="pgw_provider_valid"),
+        CheckConstraint(
+            "provider_code IN ('MPESA_DARAJA', 'PESAPAL')",
+            name="pgw_provider_valid",
+        ),
         CheckConstraint("environment IN ('SANDBOX', 'PRODUCTION')", name="pgw_env_valid"),
-        CheckConstraint("shortcode_type IN ('PAYBILL', 'TILL')", name="pgw_shortcode_type_valid"),
+        CheckConstraint(
+            "shortcode_type IS NULL OR shortcode_type IN ('PAYBILL', 'TILL')",
+            name="pgw_shortcode_type_valid",
+        ),
+        CheckConstraint(
+            "provider_code != 'MPESA_DARAJA' OR "
+            "(shortcode IS NOT NULL AND length(trim(shortcode)) > 0 "
+            "AND shortcode_type IS NOT NULL)",
+            name="pgw_daraja_shortcode_required",
+        ),
     )
 
     tenant_id: Mapped[UUID] = mapped_column(
@@ -45,12 +62,16 @@ class PaymentGatewayAccount(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     provider_code: Mapped[str] = mapped_column(String(32), nullable=False, default="MPESA_DARAJA")
     environment: Mapped[str] = mapped_column(String(20), nullable=False, default="SANDBOX")
-    shortcode: Mapped[str] = mapped_column(String(32), nullable=False)
-    shortcode_type: Mapped[str] = mapped_column(String(16), nullable=False, default="PAYBILL")
+    shortcode: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    shortcode_type: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, default=_default_shortcode_type
+    )
     callback_base_url: Mapped[str] = mapped_column(String(500), nullable=False)
+    # Non-secret provider metadata (e.g. Pesapal registered ipn_id, ipn_url, branch).
+    provider_config_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     # SHA-256 hash of callback authentication secret (never stored plaintext).
     callback_secret_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    # AES-256-GCM encrypted JSON blob containing consumer_key, consumer_secret, passkey.
+    # AES-256-GCM encrypted JSON blob containing provider-specific secrets.
     credentials_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     credentials_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     key_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
@@ -91,6 +112,20 @@ class PaymentIntent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         CheckConstraint("expected_amount > 0", name="pi_expected_amount_positive"),
         CheckConstraint(
+            "provider_code IN ('MPESA_DARAJA', 'PESAPAL')",
+            name="pi_provider_valid",
+        ),
+        CheckConstraint(
+            "(provider_code = 'MPESA_DARAJA' "
+            "AND payer_phone_e164 IS NOT NULL AND length(trim(payer_phone_e164)) > 0) "
+            "OR "
+            "(provider_code = 'PESAPAL' AND ("
+            "(payer_phone_e164 IS NOT NULL AND length(trim(payer_phone_e164)) > 0) "
+            "OR (payer_email IS NOT NULL AND length(trim(payer_email)) > 0)"
+            "))",
+            name="pi_payer_contact_valid",
+        ),
+        CheckConstraint(
             "status IN ('CREATED', 'INITIATING', 'PENDING_CONFIRMATION', 'CONFIRMED', "
             "'FAILED', 'EXPIRED', 'RECONCILIATION_REQUIRED')",
             name="pi_status_valid",
@@ -111,7 +146,8 @@ class PaymentIntent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     internal_reference: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     expected_amount: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
     currency_code: Mapped[str] = mapped_column(String(3), nullable=False, default="KES")
-    payer_phone_e164: Mapped[str] = mapped_column(String(20), nullable=False)
+    payer_phone_e164: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    payer_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     provider_code: Mapped[str] = mapped_column(String(32), nullable=False, default="MPESA_DARAJA")
     provider_checkout_request_id: Mapped[str | None] = mapped_column(
         String(128), nullable=True, index=True
@@ -349,10 +385,23 @@ class PaymentReconciliation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         CheckConstraint(
             "reconciliation_type IN ('STATUS_QUERY', 'MANUAL_MATCH', 'OVERPAYMENT_EXCESS', "
-            "'UNDERPAYMENT_SHORTFALL', 'LATE_CALLBACK')",
+            "'UNDERPAYMENT_SHORTFALL', 'LATE_CALLBACK', 'PROVIDER_REVERSAL', "
+            "'VERIFICATION_FAILURE')",
             name="recon_type_valid",
         ),
-        CheckConstraint("status IN ('OPEN', 'RESOLVED', 'DISPUTED')", name="recon_status_valid"),
+        CheckConstraint(
+            "status IN ('OPEN', 'INVESTIGATING', 'RESOLVED', 'DISMISSED', 'DISPUTED')",
+            name="recon_status_valid",
+        ),
+        Index(
+            "uq_payment_reconciliations_open_dedup",
+            "tenant_id",
+            "dedup_key",
+            unique=True,
+            postgresql_where=text(
+                "status IN ('OPEN', 'INVESTIGATING') AND dedup_key IS NOT NULL"
+            ),
+        ),
     )
 
     tenant_id: Mapped[UUID] = mapped_column(
@@ -368,6 +417,8 @@ class PaymentReconciliation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     discrepancy_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
     currency_code: Mapped[str] = mapped_column(String(3), nullable=False, default="KES")
     reason: Mapped[str] = mapped_column(Text, nullable=False)
+    dedup_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    resolution_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     resolved_by_user_id: Mapped[UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -380,6 +431,16 @@ class PaymentRefund(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "payment_refunds"
     __table_args__ = (
         UniqueConstraint("tenant_id", "id", name="uq_payment_refunds_tenant_id_id"),
+        Index(
+            "uq_payment_refunds_provider_reversal_idempotency",
+            "tenant_id",
+            "payment_id",
+            "provider_reference",
+            unique=True,
+            postgresql_where=text(
+                "refund_type = 'PROVIDER_REVERSAL' AND provider_reference IS NOT NULL"
+            ),
+        ),
         ForeignKeyConstraint(
             ["tenant_id", "payment_id"],
             ["payments.tenant_id", "payments.id"],
@@ -444,4 +505,131 @@ class OutboxEvent(UUIDPrimaryKeyMixin, Base):
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+
+
+class PaymentVerificationJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Durable tenant-scoped async provider verification job with bounded retries."""
+
+    __tablename__ = "payment_verification_jobs"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "payment_intent_id",
+            name="uq_payment_verification_jobs_tenant_intent",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "gateway_account_id"],
+            ["payment_gateway_accounts.tenant_id", "payment_gateway_accounts.id"],
+            ondelete="RESTRICT",
+            name="fk_payment_verification_jobs_tenant_gateway",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "payment_intent_id"],
+            ["payment_intents.tenant_id", "payment_intents.id"],
+            ondelete="CASCADE",
+            name="fk_payment_verification_jobs_tenant_intent",
+        ),
+        CheckConstraint(
+            "provider_code IN ('MPESA_DARAJA', 'PESAPAL')",
+            name="provider_valid",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'DEAD_LETTER')",
+            name="status_valid",
+        ),
+        CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        CheckConstraint(
+            "max_attempts >= 1 AND max_attempts <= 20",
+            name="max_attempts_bounded",
+        ),
+        Index(
+            "ix_payment_verification_jobs_running_lease",
+            "status",
+            "lease_expires_at",
+            postgresql_where=text("status = 'RUNNING'"),
+        ),
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    gateway_account_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    payment_intent_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    provider_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider_checkout_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5, server_default="5"
+    )
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    claimed_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    last_provider_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class PortalCredentialClaim(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Durable tenant-scoped status & credential-claim record for captive-portal purchases.
+
+    Stores SHA-256 hashes of two conceptually and cryptographically separate opaque bearer
+    tokens (`status_token_hash` for status polling; `claim_token_hash` for credential claim).
+    Protected by FORCE RLS with no DELETE policy.
+    """
+
+    __tablename__ = "portal_credential_claims"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "payment_intent_id",
+            name="uq_portal_credential_claims_tenant_intent",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "payment_intent_id"],
+            ["payment_intents.tenant_id", "payment_intents.id"],
+            ondelete="RESTRICT",
+            name="fk_portal_credential_claims_tenant_intent",
+        ),
+        CheckConstraint(
+            "status IN ('UNCLAIMED', 'CLAIMED', 'REVOKED')",
+            name="pcc_status_valid",
+        ),
+        CheckConstraint("claim_attempts >= 0", name="pcc_claim_attempts_non_neg"),
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    payment_intent_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="UNCLAIMED")
+    status_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    claim_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status_token_expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    claim_token_expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    claim_nonce: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    claim_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    first_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )

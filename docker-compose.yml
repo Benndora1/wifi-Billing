@@ -29,6 +29,20 @@ services:
       timeout: 3s
       retries: 10
 
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: ../infrastructure/docker/backend.Dockerfile
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-wiflow}:${POSTGRES_PASSWORD:-change_me_in_local_env}@postgres:5432/${POSTGRES_DB:-wiflow}
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   backend:
     build:
       context: ./backend
@@ -39,6 +53,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-wiflow}:${POSTGRES_PASSWORD:-change_me_in_local_env}@postgres:5432/${POSTGRES_DB:-wiflow}
       REDIS_URL: redis://redis:6379/${REDIS_DB:-0}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     depends_on:
@@ -46,11 +61,78 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health/live')\""]
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health/ready')\""]
       interval: 10s
       timeout: 5s
       retries: 5
+
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: ../infrastructure/docker/backend.Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-wiflow}:${POSTGRES_PASSWORD:-change_me_in_local_env}@postgres:5432/${POSTGRES_DB:-wiflow}
+      REDIS_URL: redis://redis:6379/${REDIS_DB:-0}
+    command: ["celery", "-A", "app.celery_app", "worker", "--loglevel=info"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.celery_app inspect ping -d celery@$$HOSTNAME --timeout 5"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+
+  celery-beat:
+    profiles:
+      - scheduler
+    build:
+      context: ./backend
+      dockerfile: ../infrastructure/docker/backend.Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-wiflow}:${POSTGRES_PASSWORD:-change_me_in_local_env}@postgres:5432/${POSTGRES_DB:-wiflow}
+      REDIS_URL: redis://redis:6379/${REDIS_DB:-0}
+      CELERY_BEAT_ENABLED: ${CELERY_BEAT_ENABLED:-false}
+      CELERY_SCHEDULE_M10_OUTBOX_ENABLED: ${CELERY_SCHEDULE_M10_OUTBOX_ENABLED:-false}
+      CELERY_SCHEDULE_M10_SUBSCRIPTIONS_ENABLED: ${CELERY_SCHEDULE_M10_SUBSCRIPTIONS_ENABLED:-false}
+    command: ["celery", "-A", "app.celery_app", "beat", "--loglevel=info"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      backend:
+        condition: service_healthy
+      celery-worker:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"from app.celery_app import verify_celery_beat_health; verify_celery_beat_health()\"",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   frontend:
     build:
@@ -62,6 +144,22 @@ services:
       INTERNAL_API_BASE_URL: http://backend:8000
     ports:
       - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  captive-portal:
+    build:
+      context: ./frontend
+      dockerfile: ../infrastructure/docker/frontend.Dockerfile
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+      INTERNAL_API_BASE_URL: http://backend:8000
+      NEXT_PUBLIC_ALLOWED_HOTSPOT_HOSTS: ${NEXT_PUBLIC_ALLOWED_HOTSPOT_HOSTS:-}
+    command: ["npm", "run", "dev", "--workspace=@wiflow/captive-portal"]
+    ports:
+      - "3001:3001"
     depends_on:
       backend:
         condition: service_healthy

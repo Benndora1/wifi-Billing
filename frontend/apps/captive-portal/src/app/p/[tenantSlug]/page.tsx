@@ -54,11 +54,15 @@ export default async function TenantCaptivePortalPage({
 
   return (
     <CaptivePortalClient
+      key={config.tenant_slug}
       config={config}
       linkLoginOnly={pick("link-login-only")}
       macAddress={pick("mac")}
       dstUrl={pick("dst")}
       routerError={pick("error")}
+      pesapalReturn={pick("pesapal_return") === "1"}
+      pesapalCancelled={pick("pesapal_cancelled") === "1"}
+      pesapalIntentId={pick("intent_id")}
     />
   );
 }

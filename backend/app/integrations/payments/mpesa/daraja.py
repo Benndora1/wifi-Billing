@@ -6,11 +6,17 @@ from typing import Any
 import httpx
 
 from app.integrations.payments.base import (
+    CheckoutInitiationRequest,
+    CheckoutInitiationResult,
+    CheckoutMode,
     GatewayCredentialsConfig,
     ParsedPaymentCallback,
+    ProviderCode,
+    ProviderCredentialsConfig,
     ProviderInitiationResult,
     ProviderStatusResult,
     StkPushRequest,
+    validate_daraja_credentials_config,
 )
 
 DARAJA_BASE_URLS: dict[str, str] = {
@@ -36,10 +42,47 @@ def _msisdn_to_e164(msisdn: str | int | None) -> str | None:
 
 
 class DarajaMpesaAdapter:
-    """Safaricom Daraja M-Pesa adapter implementing `PaymentProviderAdapter`.
+    """Safaricom Daraja M-Pesa adapter implementing `PaymentProviderAdapter` and
+    `UnifiedPaymentProvider`.
 
     Never logs access tokens, consumer keys/secrets, or passkeys.
     """
+
+    provider_code: ProviderCode = "MPESA_DARAJA"
+    checkout_mode: CheckoutMode = "PUSH_PROMPT"
+
+    def validate_credentials(self, config: ProviderCredentialsConfig) -> None:
+        validate_daraja_credentials_config(config)
+
+    def initiate_checkout(
+        self,
+        config: ProviderCredentialsConfig,
+        request: CheckoutInitiationRequest,
+    ) -> CheckoutInitiationResult:
+        daraja_cfg = validate_daraja_credentials_config(config)
+        if not request.payer_phone_e164 or not request.payer_phone_e164.strip():
+            raise ValueError("MPESA_DARAJA checkout requires payer_phone_e164.")
+        stk_res = self.initiate_stk_push(
+            daraja_cfg,
+            StkPushRequest(
+                amount=request.amount,
+                currency_code=request.currency_code,
+                payer_phone_e164=request.payer_phone_e164,
+                account_reference=request.account_reference or request.internal_reference,
+                transaction_desc=request.description,
+            ),
+        )
+        return CheckoutInitiationResult(
+            accepted=stk_res.accepted,
+            checkout_mode="PUSH_PROMPT",
+            provider_checkout_id=stk_res.checkout_request_id,
+            provider_merchant_ref=stk_res.merchant_request_id,
+            redirect_url=None,
+            response_code=stk_res.response_code,
+            response_description=stk_res.response_description,
+            error_message=stk_res.error_message,
+            ambiguous=stk_res.ambiguous,
+        )
 
     def _base_url(self, environment: str) -> str:
         return DARAJA_BASE_URLS.get(environment, DARAJA_BASE_URLS["SANDBOX"])
@@ -97,29 +140,105 @@ class DarajaMpesaAdapter:
                     json=payload,
                     headers={"Authorization": f"Bearer {token}"},
                 )
+                if res.status_code >= 500 or res.status_code < 200 or (
+                    300 <= res.status_code < 400
+                ):
+                    return ProviderInitiationResult(
+                        accepted=False,
+                        response_code=str(res.status_code),
+                        error_message=f"Daraja STK initiation HTTP {res.status_code}",
+                        ambiguous=True,
+                    )
+
                 body = res.json()
-                response_code = str(body.get("ResponseCode", ""))
-                accepted = res.status_code == 200 and response_code == "0"
+                if not isinstance(body, dict):
+                    return ProviderInitiationResult(
+                        accepted=False,
+                        response_code=str(res.status_code),
+                        error_message="Daraja STK initiation returned non-object JSON.",
+                        ambiguous=True,
+                    )
+
+                # Explicit HTTP 4xx from Daraja is a definitive provider rejection.
+                if 400 <= res.status_code < 500:
+                    err_msg = str(
+                        body.get("errorMessage")
+                        or body.get("ResponseDescription")
+                        or f"HTTP {res.status_code} Rejected"
+                    )
+                    return ProviderInitiationResult(
+                        accepted=False,
+                        response_code=str(body.get("errorCode") or res.status_code),
+                        response_description=body.get("ResponseDescription")
+                        or body.get("errorMessage"),
+                        error_message=err_msg,
+                        ambiguous=False,
+                    )
+
+                # HTTP 2xx: require an explicit non-blank ResponseCode.
+                raw_code = body.get("ResponseCode")
+                response_code = str(raw_code).strip() if raw_code is not None else ""
+                if not response_code:
+                    return ProviderInitiationResult(
+                        accepted=False,
+                        response_code=str(res.status_code),
+                        error_message="Daraja HTTP 2xx response missing ResponseCode.",
+                        ambiguous=True,
+                    )
+
+                if response_code == "0":
+                    raw_checkout = body.get("CheckoutRequestID")
+                    checkout_id = (
+                        raw_checkout.strip()
+                        if isinstance(raw_checkout, str) and raw_checkout.strip()
+                        else None
+                    )
+                    if checkout_id is None:
+                        return ProviderInitiationResult(
+                            accepted=False,
+                            response_code=response_code,
+                            response_description=body.get("ResponseDescription"),
+                            error_message="Daraja accepted response missing CheckoutRequestID.",
+                            ambiguous=True,
+                        )
+                    return ProviderInitiationResult(
+                        accepted=True,
+                        checkout_request_id=checkout_id,
+                        merchant_request_id=body.get("MerchantRequestID"),
+                        response_code=response_code,
+                        response_description=body.get("ResponseDescription"),
+                        error_message=None,
+                        ambiguous=False,
+                    )
+
                 return ProviderInitiationResult(
-                    accepted=accepted,
+                    accepted=False,
                     checkout_request_id=body.get("CheckoutRequestID"),
                     merchant_request_id=body.get("MerchantRequestID"),
-                    response_code=response_code or str(res.status_code),
+                    response_code=response_code,
                     response_description=body.get("ResponseDescription")
                     or body.get("errorMessage"),
-                    error_message=None if accepted else str(body.get("errorMessage") or "Rejected"),
+                    error_message=str(
+                        body.get("errorMessage")
+                        or body.get("ResponseDescription")
+                        or "Rejected"
+                    ),
+                    ambiguous=False,
                 )
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:
             return ProviderInitiationResult(
                 accepted=False,
                 error_message=f"Daraja STK initiation failed: {type(exc).__name__}",
+                ambiguous=True,
             )
 
     def query_transaction_status(
         self,
-        config: GatewayCredentialsConfig,
+        config: ProviderCredentialsConfig,
         checkout_request_id: str,
     ) -> ProviderStatusResult:
+        daraja_cfg = validate_daraja_credentials_config(config)
+        config = daraja_cfg
         try:
             token = self._fetch_oauth_token(config)
             timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
