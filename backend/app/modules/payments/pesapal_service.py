@@ -298,6 +298,10 @@ def register_pesapal_gateway_account(
     if not register_ipn_immediately:
         return account, ipn_url
 
+    # Fail closed: never initiate outbound production OAuth/IPN calls before SaaS approval.
+    if environment == "PRODUCTION" and not settings.pesapal_production_saas_approval_granted:
+        return account, ipn_url
+
     # External HTTP call strictly outside any DB transaction.
     try:
         ipn_reg = adapter.register_ipn(
@@ -385,6 +389,16 @@ def sync_pesapal_gateway_ipn(
             raise AuthError("Pesapal gateway account not found.", status_code=404)
         if account.provider_code != "PESAPAL":
             raise AuthError("Gateway account is not configured for PESAPAL.", status_code=400)
+        if (
+            account.environment == "PRODUCTION"
+            and not settings.pesapal_production_saas_approval_granted
+        ):
+            raise AuthError(
+                "Pesapal production IPN registration is blocked pending Pesapal SaaS/multi-tenant "
+                "production approval.",
+                status_code=403,
+                code="PESAPAL_PRODUCTION_APPROVAL_REQUIRED",
+            )
         aad = _build_pesapal_gateway_aad(
             tenant_id=account.tenant_id,
             gateway_account_id=account.id,
@@ -581,8 +595,6 @@ def initiate_pesapal_checkout(
             raise AuthError("Pesapal gateway account not found.", status_code=404)
         if gateway.provider_code != "PESAPAL":
             raise AuthError("Gateway account is not configured for PESAPAL.", status_code=400)
-        if not gateway.is_active:
-            raise AuthError("Pesapal gateway account is not active/ready.", status_code=400)
         if (
             gateway.environment == "PRODUCTION"
             and not settings.pesapal_production_saas_approval_granted
@@ -593,6 +605,8 @@ def initiate_pesapal_checkout(
                 status_code=403,
                 code="PESAPAL_PRODUCTION_APPROVAL_REQUIRED",
             )
+        if not gateway.is_active:
+            raise AuthError("Pesapal gateway account is not active/ready.", status_code=400)
 
         pesapal_cfg = _decrypt_pesapal_gateway_config(gateway, settings=settings)
         if not pesapal_cfg.ipn_id:
@@ -2083,6 +2097,25 @@ def _compute_pesapal_gateway_readiness(
             reason=creds_error or "Pesapal merchant credentials failed validation.",
         )
 
+    if account.environment == "PRODUCTION" and not prod_approved:
+        return PesapalGatewayReadiness(
+            gateway_account_id=account.id,
+            environment=account.environment,
+            status="PRODUCTION_PENDING_APPROVAL",
+            checkout_allowed=False,
+            is_active=account.is_active,
+            has_ipn_id=bool(ipn_id),
+            ipn_id=ipn_id,
+            ipn_notification_type=ipn_method,
+            ipn_last_error=ipn_last_error,
+            production_approval_granted=False,
+            key_version=account.key_version,
+            reason=(
+                "Pesapal production checkout is blocked pending Pesapal SaaS/multi-tenant "
+                "production approval."
+            ),
+        )
+
     if not ipn_id:
         if ipn_last_error:
             return PesapalGatewayReadiness(
@@ -2207,7 +2240,10 @@ def evaluate_pesapal_gateway_readiness(
             raise AuthError("Gateway account is not configured for PESAPAL.", status_code=400)
         try:
             pesapal_cfg = _decrypt_pesapal_gateway_config(account, settings=settings)
-            if adapter is not None:
+            if adapter is not None and not (
+                account.environment == "PRODUCTION"
+                and not settings.pesapal_production_saas_approval_granted
+            ):
                 adapter.validate_credentials(pesapal_cfg)
         except Exception:
             creds_valid = False

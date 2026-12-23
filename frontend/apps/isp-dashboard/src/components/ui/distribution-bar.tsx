@@ -25,23 +25,23 @@ export function DistributionBar({
   const total = segments.reduce((sum, seg) => sum + Math.max(0, seg.count), 0);
 
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+    <div className="rounded-xl border border-border-subtle bg-surface-card p-5 shadow-xs">
       <div className="flex items-baseline justify-between gap-2">
         <div>
-          <h3 className="text-sm font-semibold text-slate-900">{title}</h3>
-          {subtitle && <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>}
+          <h3 className="text-sm font-semibold text-ink-primary">{title}</h3>
+          {subtitle && <p className="mt-0.5 text-xs text-ink-muted">{subtitle}</p>}
         </div>
-        <span className="text-xs font-semibold text-slate-700">{total} total</span>
+        <span className="text-xs font-semibold text-ink-secondary">{total} total</span>
       </div>
 
       {total === 0 ? (
-        <p className="mt-4 text-xs text-slate-500">{emptyMessage}</p>
+        <p className="mt-4 text-xs text-ink-muted">{emptyMessage}</p>
       ) : (
         <>
           <div
             role="img"
             aria-label={`${title}: ${segments.map((s) => `${s.label} ${s.count}`).join(", ")}`}
-            className="mt-4 flex h-3 w-full overflow-hidden rounded-full bg-slate-100"
+            className="mt-4 flex h-3 w-full overflow-hidden rounded-full bg-surface-subtle"
           >
             {segments
               .filter((s) => s.count > 0)
@@ -63,16 +63,16 @@ export function DistributionBar({
               const pct = total > 0 ? Math.round((seg.count / total) * 100) : 0;
               return (
                 <div key={seg.key} className="flex items-center justify-between gap-2">
-                  <dt className="flex items-center gap-1.5 text-slate-600">
+                  <dt className="flex items-center gap-1.5 text-ink-secondary">
                     <span
                       aria-hidden="true"
                       className={`h-2 w-2 shrink-0 rounded-full ${seg.dotClass}`}
                     />
                     <span className="truncate">{seg.label}</span>
                   </dt>
-                  <dd className="font-semibold text-slate-900">
+                  <dd className="font-semibold text-ink-primary">
                     {seg.count}{" "}
-                    <span className="font-normal text-slate-400">({pct}%)</span>
+                    <span className="font-normal text-ink-muted">({pct}%)</span>
                   </dd>
                 </div>
               );

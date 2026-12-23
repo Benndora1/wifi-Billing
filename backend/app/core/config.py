@@ -1,12 +1,15 @@
+import base64
+import binascii
 import math
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
+PLACEHOLDER_CREDENTIAL_ENCRYPTION_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 
 class Settings(BaseSettings):
@@ -51,7 +54,7 @@ class Settings(BaseSettings):
     auth_expose_dev_tokens: bool = False
 
     # Router / Integration Credential Encryption (AES-256-GCM)
-    credential_encryption_key: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    credential_encryption_key: str = PLACEHOLDER_CREDENTIAL_ENCRYPTION_KEY
     credential_key_version: int = 1
     router_healthcheck_timeout_seconds: float = 5.0
 
@@ -123,6 +126,9 @@ class Settings(BaseSettings):
     # Milestone 13.3: Opt-in Pesapal verification-job sweeper (disabled by default).
     celery_schedule_m13_pesapal_verification_enabled: bool = False
     celery_schedule_m13_pesapal_verification_interval_seconds: int = 30
+    # Milestone 19.2-B4: Opt-in FreeRADIUS radacct -> network_sessions bridge (disabled by default).
+    celery_schedule_m19_radacct_bridge_enabled: bool = False
+    celery_schedule_m19_radacct_bridge_interval_seconds: int = 30
     # Mandatory production-readiness gate: written Pesapal SaaS direct-merchant approval.
     pesapal_production_saas_approval_granted: bool = False
     # Milestone 13.5: Server-trusted portal base URL and allowed Pesapal return origins.
@@ -191,6 +197,36 @@ class Settings(BaseSettings):
             for host in self.portal_allowed_hotspot_hosts.split(",")
             if host.strip()
         ]
+
+    @model_validator(mode="after")
+    def validate_credential_encryption_key(self) -> "Settings":
+        """Validate AES-256-GCM key format and fail closed on placeholder keys in production."""
+        raw_key = (self.credential_encryption_key or "").strip()
+        if not raw_key:
+            raise ValueError(
+                "CREDENTIAL_ENCRYPTION_KEY must be a non-empty 32-byte URL-safe base64 string."
+            )
+        try:
+            key_bytes = base64.urlsafe_b64decode(raw_key.encode("ascii"))
+        except (ValueError, binascii.Error, UnicodeEncodeError) as exc:
+            raise ValueError(
+                "CREDENTIAL_ENCRYPTION_KEY must be valid URL-safe base64 encoding 32 bytes."
+            ) from exc
+
+        if len(key_bytes) != 32:
+            raise ValueError(
+                f"CREDENTIAL_ENCRYPTION_KEY must decode to exactly 32 bytes (AES-256), "
+                f"got {len(key_bytes)} bytes."
+            )
+
+        if self.is_production and (
+            raw_key == PLACEHOLDER_CREDENTIAL_ENCRYPTION_KEY or key_bytes == b"\x00" * 32
+        ):
+            raise ValueError(
+                "CREDENTIAL_ENCRYPTION_KEY cannot use the all-zero placeholder key in production. "
+                "Generate a unique 32-byte URL-safe base64 key via secret management."
+            )
+        return self
 
     @property
     def is_production(self) -> bool:

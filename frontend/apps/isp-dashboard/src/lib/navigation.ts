@@ -25,6 +25,22 @@ export interface NavItem {
   badge?: string;
 }
 
+export const PAYMENTS_ROUTE_PERMISSIONS = [
+  "payments.read",
+  "payments.manage",
+  "payments.refund",
+  "payments.reconcile",
+] as const;
+
+export const NETWORK_ROUTE_PERMISSIONS = [
+  "network.routers.read",
+  "network.routers.manage",
+  "network.routers.check",
+  "network.sites.read",
+  "network.sites.manage",
+  "ops.read",
+] as const;
+
 export const PRIMARY_NAV_ITEMS: NavItem[] = [
   {
     id: "overview",
@@ -58,17 +74,13 @@ export const PRIMARY_NAV_ITEMS: NavItem[] = [
     id: "payments",
     label: "Payments",
     href: "/dashboard/payments",
-    requiredAnyPermissions: ["payments.read", "payments.manage"],
+    requiredAnyPermissions: [...PAYMENTS_ROUTE_PERMISSIONS],
   },
   {
     id: "network",
     label: "Network",
     href: "/dashboard/network",
-    requiredAnyPermissions: [
-      "network.routers.read",
-      "network.routers.manage",
-      "ops.read",
-    ],
+    requiredAnyPermissions: [...NETWORK_ROUTE_PERMISSIONS],
   },
   {
     id: "operations",

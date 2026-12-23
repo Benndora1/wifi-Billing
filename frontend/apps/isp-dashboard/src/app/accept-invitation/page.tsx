@@ -1,12 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
 
 import { apiRequest } from "@/lib/auth-api";
 
-export default function AcceptInvitationPage() {
-  const [token, setToken] = useState("");
+function AcceptInvitationForm() {
+  const searchParams = useSearchParams();
+  const initialToken = searchParams.get("token") ?? "";
+
+  const [token, setToken] = useState(initialToken);
   const [fullName, setFullName] = useState("");
   const [password, setPassword] = useState("");
   const [message, setMessage] = useState<string | null>(null);
@@ -19,7 +23,7 @@ export default function AcceptInvitationPage() {
     setMessage(null);
     setLoading(true);
 
-    const payload: Record<string, string> = { token };
+    const payload: Record<string, string> = { token: token.trim() };
     if (fullName.trim()) payload.full_name = fullName.trim();
     if (password) payload.password = password;
 
@@ -32,79 +36,104 @@ export default function AcceptInvitationPage() {
       setError(res.error || "Unable to accept invitation.");
       return;
     }
+    setPassword("");
     setMessage(res.data?.message || "Invitation accepted.");
   }
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6 py-12">
-      <div className="rounded-xl border border-slate-200 bg-white p-8 shadow-sm">
-        <h1 className="text-xl font-semibold text-slate-900">Accept staff invitation</h1>
-        <p className="mt-1 text-sm text-slate-600">
-          Leave full name and password blank if you already have a WiFiFlow account.
-        </p>
-        {error && (
-          <div className="mt-4 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
-            {error}
-          </div>
-        )}
-        {message && (
-          <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
-            {message}
-          </div>
-        )}
-        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-          <div>
-            <label htmlFor="token" className="block text-sm font-medium text-slate-700">
-              Invitation token
-            </label>
-            <input
-              id="token"
-              type="text"
-              required
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
-          </div>
-          <div>
-            <label htmlFor="fullName" className="block text-sm font-medium text-slate-700">
-              Full name (new accounts)
-            </label>
-            <input
-              id="fullName"
-              type="text"
-              value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
-              className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
-          </div>
-          <div>
-            <label htmlFor="password" className="block text-sm font-medium text-slate-700">
-              Password (new accounts)
-            </label>
-            <input
-              id="password"
-              type="password"
-              minLength={10}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-50"
-          >
-            {loading ? "Accepting..." : "Accept invitation"}
-          </button>
-        </form>
-        <div className="mt-6 border-t border-slate-100 pt-4 text-center text-xs">
-          <Link href="/login" className="font-medium text-sky-600 hover:underline">
-            Return to sign in
-          </Link>
+    <div className="rounded-xl border border-border bg-card p-8 shadow-sm">
+      <h1 className="text-xl font-semibold text-foreground">Accept staff invitation</h1>
+      <p className="mt-1 text-sm text-muted-foreground">
+        Leave full name and password blank if you already have a WiFlow account.
+      </p>
+
+      {error && (
+        <div
+          role="alert"
+          className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+        >
+          {error}
         </div>
+      )}
+      {message && (
+        <div
+          role="status"
+          className="mt-4 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-700 dark:text-emerald-300"
+        >
+          {message}
+        </div>
+      )}
+
+      <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+        <div>
+          <label htmlFor="token" className="block text-sm font-medium text-foreground">
+            Invitation token
+          </label>
+          <input
+            id="token"
+            type="text"
+            required
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+            className="mt-1 block w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground"
+          />
+        </div>
+        <div>
+          <label htmlFor="fullName" className="block text-sm font-medium text-foreground">
+            Full name (new accounts)
+          </label>
+          <input
+            id="fullName"
+            type="text"
+            value={fullName}
+            onChange={(e) => setFullName(e.target.value)}
+            className="mt-1 block w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground"
+          />
+        </div>
+        <div>
+          <label htmlFor="password" className="block text-sm font-medium text-foreground">
+            Password (new accounts)
+          </label>
+          <input
+            id="password"
+            type="password"
+            minLength={10}
+            autoComplete="new-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="mt-1 block w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground"
+          />
+        </div>
+        <button
+          type="submit"
+          disabled={loading}
+          className="w-full rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+        >
+          {loading ? "Accepting..." : "Accept invitation"}
+        </button>
+      </form>
+
+      <div className="mt-6 border-t border-border pt-4 text-center text-xs">
+        <Link href="/login" className="font-medium text-primary hover:underline">
+          Return to sign in
+        </Link>
       </div>
+    </div>
+  );
+}
+
+export default function AcceptInvitationPage() {
+  return (
+    <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6 py-12">
+      <Suspense
+        fallback={
+          <div className="rounded-xl border border-border bg-card p-8 text-sm text-muted-foreground shadow-sm">
+            Loading invitation form...
+          </div>
+        }
+      >
+        <AcceptInvitationForm />
+      </Suspense>
     </main>
   );
 }

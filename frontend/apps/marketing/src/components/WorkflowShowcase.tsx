@@ -15,21 +15,21 @@ const WORKFLOW_STEPS = [
     guarantees: [
       "Operator branding, logo, colors, and support details",
       "Server-authoritative pricing — never trusting client amounts",
-      "Supports both M-Pesa checkout and prepaid voucher redemption",
+      "Supports M-Pesa, Pesapal hosted checkout, and prepaid voucher redemption",
     ],
   },
   {
     id: "pay",
     step: "02",
-    title: "Idempotent M-Pesa STK Push",
+    title: "Idempotent M-Pesa STK Push & Pesapal Checkout",
     shortLabel: "2. M-Pesa Pay",
     icon: CreditCard,
     summary:
-      "The customer enters their mobile number and receives an M-Pesa PIN prompt. WiFlow protects against duplicate prompts and ambiguous provider outcomes.",
+      "The customer pays via M-Pesa STK Push or Pesapal API 3.0 hosted checkout. WiFlow verifies payment status authoritatively server-side and protects against duplicate prompts or forged returns.",
     guarantees: [
-      "Advisory-lock idempotency prevents accidental double charges",
-      "Ambiguous provider responses route safely to reconciliation",
-      "Immutable append-only payment ledger and receipt issuance",
+      "Idempotent initiation prevents accidental double charges",
+      "Server-verified settlement — browser returns never unlock access",
+      "Immutable append-only payment ledger and reconciliation routing",
     ],
   },
   {
@@ -39,7 +39,7 @@ const WORKFLOW_STEPS = [
     shortLabel: "3. Provision",
     icon: Radio,
     summary:
-      "Once Daraja payment settlement is verified, WiFlow activates the subscription and provisions FreeRADIUS credentials with MikroTik speed and validity policies.",
+      "Once Daraja or Pesapal payment settlement is verified server-side, WiFlow activates the subscription and provisions FreeRADIUS credentials with MikroTik speed and validity policies.",
     guarantees: [
       "Credentials are issued only after verified payment and RADIUS success",
       "MikroTik rate limits and session timeouts enforced automatically",
@@ -73,17 +73,32 @@ export function WorkflowShowcase() {
         role="tablist"
         aria-label="Subscriber to connection workflow"
         className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+        onKeyDown={(e) => {
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            const nextIdx = (activeIndex + 1) % WORKFLOW_STEPS.length;
+            setActiveIndex(nextIdx);
+            document.getElementById(`workflow-tab-${WORKFLOW_STEPS[nextIdx].id}`)?.focus();
+          } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            const nextIdx = (activeIndex - 1 + WORKFLOW_STEPS.length) % WORKFLOW_STEPS.length;
+            setActiveIndex(nextIdx);
+            document.getElementById(`workflow-tab-${WORKFLOW_STEPS[nextIdx].id}`)?.focus();
+          }
+        }}
       >
         {WORKFLOW_STEPS.map((item, idx) => {
           const active = idx === activeIndex;
           return (
             <button
               key={item.id}
+              id={`workflow-tab-${item.id}`}
               type="button"
               role="tab"
               aria-selected={active}
+              aria-controls="workflow-tabpanel"
               onClick={() => setActiveIndex(idx)}
-              className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-3 text-xs font-semibold transition sm:text-sm ${
+              className={`flex min-h-[44px] items-center justify-center gap-2 rounded-xl border px-3 py-3 text-xs font-semibold transition sm:text-sm ${
                 active
                   ? "border-sky-600 bg-sky-50 text-sky-800 shadow-xs"
                   : "border-slate-200 bg-slate-50/70 text-slate-600 hover:border-slate-300 hover:bg-white hover:text-slate-900"
@@ -96,7 +111,9 @@ export function WorkflowShowcase() {
       </div>
 
       <div
+        id="workflow-tabpanel"
         role="tabpanel"
+        aria-labelledby={`workflow-tab-${current.id}`}
         className="mt-6 grid grid-cols-1 items-start gap-6 rounded-xl border border-slate-100 bg-slate-50/80 p-6 md:grid-cols-12"
       >
         <div className="md:col-span-7">

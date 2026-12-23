@@ -3,13 +3,15 @@
 import type {
   AccountingAnomaly,
   DisconnectAttempt,
+  NetworkSession,
   ProvisioningJob,
   Subscription,
 } from "@wiflow/types";
-import { RefreshCw, ShieldAlert } from "lucide-react";
+import { Play, RefreshCw, ShieldAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
+  AlertBannerStrip,
   ConfirmDialog,
   DataTable,
   ErrorBanner,
@@ -22,17 +24,21 @@ import {
   type DataTableColumn,
 } from "@/components/ui";
 import { useAuth } from "@/context/auth-context";
+import { listNetworkSessions } from "@/lib/api/network";
 import {
   listAccountingAnomalies,
   listDisconnectAttempts,
   listProvisioningJobs,
   listSubscriptions,
+  processSubscriptionOutbox,
   resolveAccountingAnomaly,
   retryProvisioningJob,
   suspendSubscription,
+  sweepDueSubscriptions,
 } from "@/lib/api/subscriptions";
 
 type SubscriptionsTab = "subscriptions" | "jobs" | "disconnects" | "anomalies";
+const SUB_PAGE_SIZE = 15;
 
 function formatBytes(bytes: number | null): string {
   if (bytes === null) return "Unlimited";
@@ -46,9 +52,12 @@ export default function SubscriptionsPage() {
   const { hasPermission } = useAuth();
   const canRead = hasPermission("subscriptions.read");
   const canManage = hasPermission("subscriptions.manage");
+  const canReadRouters = hasPermission("network.routers.read");
 
+  const [mountNow] = useState(() => Date.now());
   const [activeTab, setActiveTab] = useState<SubscriptionsTab>("subscriptions");
   const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
+  const [sessions, setSessions] = useState<NetworkSession[]>([]);
   const [jobs, setJobs] = useState<ProvisioningJob[]>([]);
   const [disconnects, setDisconnects] = useState<DisconnectAttempt[]>([]);
   const [anomalies, setAnomalies] = useState<AccountingAnomaly[]>([]);
@@ -58,6 +67,12 @@ export default function SubscriptionsPage() {
 
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("ALL");
+  const [subPage, setSubPage] = useState(1);
+
+  // Authorized operational triggers (Process Outbox / Sweep Due)
+  const [outboxConfirmOpen, setOutboxConfirmOpen] = useState(false);
+  const [sweepConfirmOpen, setSweepConfirmOpen] = useState(false);
+  const [runningTrigger, setRunningTrigger] = useState(false);
 
   // Suspend subscription flow (reason modal -> ConfirmDialog)
   const [subToSuspend, setSubToSuspend] = useState<Subscription | null>(null);
@@ -77,13 +92,15 @@ export default function SubscriptionsPage() {
   const [anomalyError, setAnomalyError] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
+    if (!canRead) return;
     setLoading(true);
     setError(null);
-    const [subRes, jobRes, discRes, anomRes] = await Promise.all([
+    const [subRes, jobRes, discRes, anomRes, sessRes] = await Promise.all([
       listSubscriptions(),
       listProvisioningJobs(),
       listDisconnectAttempts(),
       listAccountingAnomalies(),
+      canReadRouters ? listNetworkSessions(200).catch(() => null) : Promise.resolve(null),
     ]);
     setLoading(false);
 
@@ -100,18 +117,21 @@ export default function SubscriptionsPage() {
     if (anomRes.ok && anomRes.data) setAnomalies(anomRes.data);
     else errs.push(anomRes.error || "Unable to load accounting anomalies.");
 
+    if (sessRes?.ok && sessRes.data) setSessions(sessRes.data);
+
     if (errs.length > 0) setError(errs.join(" · "));
-  }, []);
+  }, [canRead, canReadRouters]);
 
   useEffect(() => {
     if (!canRead) return;
     let active = true;
     async function init() {
-      const [subRes, jobRes, discRes, anomRes] = await Promise.all([
+      const [subRes, jobRes, discRes, anomRes, sessRes] = await Promise.all([
         listSubscriptions(),
         listProvisioningJobs(),
         listDisconnectAttempts(),
         listAccountingAnomalies(),
+        canReadRouters ? listNetworkSessions(200).catch(() => null) : Promise.resolve(null),
       ]);
       if (!active) return;
       setLoading(false);
@@ -119,6 +139,7 @@ export default function SubscriptionsPage() {
       if (jobRes.ok && jobRes.data) setJobs(jobRes.data);
       if (discRes.ok && discRes.data) setDisconnects(discRes.data);
       if (anomRes.ok && anomRes.data) setAnomalies(anomRes.data);
+      if (sessRes?.ok && sessRes.data) setSessions(sessRes.data);
       const firstErr =
         (!subRes.ok && subRes.error) ||
         (!jobRes.ok && jobRes.error) ||
@@ -131,7 +152,57 @@ export default function SubscriptionsPage() {
     return () => {
       active = false;
     };
-  }, [canRead]);
+  }, [canRead, canReadRouters]);
+
+  const activeSessionByAccountId = useMemo(() => {
+    const map = new Map<string, NetworkSession>();
+    for (const s of sessions) {
+      if (s.network_account_id && s.status === "ACTIVE") {
+        map.set(s.network_account_id, s);
+      }
+    }
+    return map;
+  }, [sessions]);
+
+  async function handleProcessOutbox() {
+    if (!canManage) return;
+    setRunningTrigger(true);
+    setError(null);
+    const res = await processSubscriptionOutbox();
+    setRunningTrigger(false);
+    setOutboxConfirmOpen(false);
+    if (!res.ok) {
+      setError(res.error || "Unable to process subscription outbox.");
+      return;
+    }
+    const summary = res.data
+      ? Object.entries(res.data)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(", ")
+      : "completed";
+    setNotice(`Subscription outbox processed (${summary}).`);
+    if (canRead) void loadAll();
+  }
+
+  async function handleSweepDue() {
+    if (!canManage) return;
+    setRunningTrigger(true);
+    setError(null);
+    const res = await sweepDueSubscriptions();
+    setRunningTrigger(false);
+    setSweepConfirmOpen(false);
+    if (!res.ok) {
+      setError(res.error || "Unable to sweep due subscriptions.");
+      return;
+    }
+    const summary = res.data
+      ? Object.entries(res.data)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(", ")
+      : "completed";
+    setNotice(`Due subscriptions sweep completed (${summary}).`);
+    if (canRead) void loadAll();
+  }
 
   const filteredSubs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -239,12 +310,56 @@ export default function SubscriptionsPage() {
     },
     {
       key: "window",
-      header: "Expires",
-      render: (s) => (
-        <span className="text-xs text-slate-600">
-          {s.expires_at ? new Date(s.expires_at).toLocaleString() : s.validity_start_policy}
-        </span>
-      ),
+      header: "Expires / Remaining",
+      render: (s) => {
+        if (!s.expires_at) {
+          return (
+            <span className="text-xs text-ink-muted">{s.validity_start_policy}</span>
+          );
+        }
+        const expMs = new Date(s.expires_at).getTime();
+        const diffDays = Math.ceil((expMs - mountNow) / (24 * 60 * 60 * 1000));
+        return (
+          <div className="space-y-0.5">
+            <p className="text-xs text-ink-secondary">
+              {new Date(s.expires_at).toLocaleDateString()}
+            </p>
+            {s.status === "ACTIVE" && Number.isFinite(diffDays) ? (
+              <StatusBadge
+                label={
+                  diffDays <= 0
+                    ? "Expires today"
+                    : `${diffDays}d left`
+                }
+                tone={diffDays <= 2 ? "danger" : diffDays <= 5 ? "warning" : "info"}
+              />
+            ) : null}
+          </div>
+        );
+      },
+    },
+    {
+      key: "network",
+      header: "Session / IP",
+      render: (s) => {
+        if (!canReadRouters) {
+          return <span className="text-xs text-ink-muted">—</span>;
+        }
+        const sess = activeSessionByAccountId.get(s.network_account_id);
+        if (!sess) {
+          return <StatusBadge label="Offline" tone="neutral" />;
+        }
+        return (
+          <div>
+            <StatusBadge label="Online" tone="success" dot />
+            {sess.framed_ip_address && (
+              <p className="mt-0.5 font-mono text-[11px] text-ink-muted">
+                {sess.framed_ip_address}
+              </p>
+            )}
+          </div>
+        );
+      },
     },
     {
       key: "reason",
@@ -424,28 +539,55 @@ export default function SubscriptionsPage() {
           title="Subscriptions & Provisioning"
           description="Monitor subscriber plans, RADIUS provisioning jobs, CoA disconnect attempts, and accounting anomalies."
           actions={
-            <button
-              type="button"
-              onClick={() => void loadAll()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              Refresh
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {canRead && (
+                <button
+                  type="button"
+                  onClick={() => void loadAll()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-surface-card px-3 py-2 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Refresh
+                </button>
+              )}
+              {canManage && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setOutboxConfirmOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-surface-card px-3 py-2 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+                  >
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                    Process Outbox
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSweepConfirmOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3 py-2 text-xs font-medium text-white hover:bg-brand-700"
+                  >
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                    Sweep Due
+                  </button>
+                </>
+              )}
+            </div>
           }
         />
 
         {error && <ErrorBanner message={error} onRetry={() => void loadAll()} />}
         {notice && (
-          <div
-            role="status"
-            className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800"
-          >
-            {notice}
-          </div>
+          <AlertBannerStrip
+            variant="success"
+            title={notice}
+            onDismiss={() => setNotice(null)}
+          />
         )}
 
-        <div role="tablist" aria-label="Subscription views" className="flex flex-wrap gap-2 border-b border-slate-200">
+        <div
+          role="tablist"
+          aria-label="Subscription views"
+          className="flex flex-wrap gap-2 border-b border-border-subtle"
+        >
           {(
             [
               ["subscriptions", `Subscriptions (${subscriptions.length})`],
@@ -475,14 +617,20 @@ export default function SubscriptionsPage() {
           <div className="space-y-4">
             <SearchFilterBar
               searchValue={search}
-              onSearchChange={setSearch}
+              onSearchChange={(val) => {
+                setSearch(val);
+                setSubPage(1);
+              }}
               searchPlaceholder="Search by subscription ID, customer ID, or reason..."
               filters={[
                 {
                   id: "sub-status",
                   label: "Filter by status",
                   value: statusFilter,
-                  onChange: setStatusFilter,
+                  onChange: (val) => {
+                    setStatusFilter(val);
+                    setSubPage(1);
+                  },
                   options: [
                     { label: "All statuses", value: "ALL" },
                     { label: "Active", value: "ACTIVE" },
@@ -497,16 +645,26 @@ export default function SubscriptionsPage() {
               onReset={() => {
                 setSearch("");
                 setStatusFilter("ALL");
+                setSubPage(1);
               }}
             />
 
             <DataTable
               columns={subscriptionColumns}
-              rows={filteredSubs}
+              rows={filteredSubs.slice(
+                (subPage - 1) * SUB_PAGE_SIZE,
+                subPage * SUB_PAGE_SIZE
+              )}
               rowKey={(s) => s.id}
               loading={loading}
               emptyTitle="No subscriptions found"
               emptyDescription="Subscriptions are provisioned automatically upon payment settlement or voucher redemption."
+              pagination={{
+                page: subPage,
+                pageSize: SUB_PAGE_SIZE,
+                totalItems: filteredSubs.length,
+                onPageChange: setSubPage,
+              }}
               caption="Tenant subscriptions"
             />
           </div>
@@ -674,6 +832,28 @@ export default function SubscriptionsPage() {
             </div>
           </form>
         </Modal>
+
+        <ConfirmDialog
+          open={outboxConfirmOpen}
+          title="Process subscription outbox?"
+          description="This triggers pending transactional outbox events for this tenant to execute queued RADIUS provisioning actions."
+          confirmLabel="Process Outbox"
+          variant="primary"
+          loading={runningTrigger}
+          onConfirm={() => void handleProcessOutbox()}
+          onCancel={() => setOutboxConfirmOpen(false)}
+        />
+
+        <ConfirmDialog
+          open={sweepConfirmOpen}
+          title="Sweep due subscriptions?"
+          description="This evaluates expired or scheduled subscriptions for this tenant and enqueues due activation or expiry actions."
+          confirmLabel="Sweep Due"
+          variant="primary"
+          loading={runningTrigger}
+          onConfirm={() => void handleSweepDue()}
+          onCancel={() => setSweepConfirmOpen(false)}
+        />
       </div>
     </PermissionGate>
   );

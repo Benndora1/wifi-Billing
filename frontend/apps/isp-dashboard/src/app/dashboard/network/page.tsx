@@ -5,6 +5,7 @@ import type {
   NetworkFleetSummary,
   NetworkSession,
   NetworkSite,
+  OperationalIncident,
   RadiusNasSyncResult,
   RadiusOperationalSummary,
   RouterDiagnostics,
@@ -35,10 +36,13 @@ import {
   PageHeader,
   PermissionGate,
   StatusBadge,
+  ViewModeToggle,
   toneForStatus,
   type DataTableColumn,
+  type ViewMode,
 } from "@/components/ui";
 import { useAuth } from "@/context/auth-context";
+import { acknowledgeIncident, listIncidents } from "@/lib/api/incidents";
 import {
   createNetworkSite,
   getNetworkFleetSummary,
@@ -56,6 +60,14 @@ import {
   runRouterHealthCheck,
   syncRouterNas,
 } from "@/lib/api/network";
+
+import { NETWORK_ROUTE_PERMISSIONS } from "@/lib/navigation";
+
+import { NocOverviewPanel } from "./NocOverviewPanel";
+import {
+  InventoryRouterCardGrid,
+  MonitoredRouterCardGrid,
+} from "./RouterCardGrid";
 
 type NetworkTab = "fleet" | "sites" | "sessions";
 
@@ -82,6 +94,7 @@ function formatDuration(seconds: number): string {
 export default function NetworkPage() {
   const { hasPermission } = useAuth();
   const canReadOps = hasPermission("ops.read");
+  const canManageIncidents = hasPermission("ops.incidents.manage");
   const canReadRouters = hasPermission("network.routers.read");
   const canManageRouters = hasPermission("network.routers.manage");
   const canCheckRouters = hasPermission("network.routers.check");
@@ -89,8 +102,11 @@ export default function NetworkPage() {
   const canManageSites = hasPermission("network.sites.manage");
 
   const defaultTab: NetworkTab =
-    canReadOps || canReadRouters ? "fleet" : canReadSites ? "sites" : "fleet";
+    canReadOps || canReadRouters ? "fleet" : canReadSites || canManageSites ? "sites" : "fleet";
   const [activeTab, setActiveTab] = useState<NetworkTab>(defaultTab);
+  const [routerViewMode, setRouterViewMode] = useState<ViewMode>("table");
+  const [openIncidents, setOpenIncidents] = useState<OperationalIncident[]>([]);
+  const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
 
   // Fleet & Inventory data
   const [fleetSummary, setFleetSummary] = useState<NetworkFleetSummary | null>(null);
@@ -173,7 +189,7 @@ export default function NetworkPage() {
     setLoading(true);
     setError(null);
 
-    const [summaryRes, monitoredRes, invRes, sitesRes, sessRes, usageRes, radRes] =
+    const [summaryRes, monitoredRes, invRes, sitesRes, sessRes, usageRes, radRes, incRes] =
       await Promise.all([
         canReadOps ? getNetworkFleetSummary() : Promise.resolve(null),
         canReadOps
@@ -190,6 +206,9 @@ export default function NetworkPage() {
         canReadRouters ? listNetworkSessions(50) : Promise.resolve(null),
         canReadRouters ? listUsageAggregates(50) : Promise.resolve(null),
         canReadOps ? getRadiusOperationalSummary() : Promise.resolve(null),
+        canReadOps
+          ? listIncidents({ status: "OPEN", limit: 10 }).catch(() => null)
+          : Promise.resolve(null),
       ]);
 
     setLoading(false);
@@ -227,6 +246,9 @@ export default function NetworkPage() {
       if (radRes.ok && radRes.data) setRadiusSummary(radRes.data);
       else errs.push(radRes.error || "Unable to load RADIUS summary.");
     }
+    if (incRes && incRes.ok && incRes.data) {
+      setOpenIncidents(incRes.data);
+    }
 
     if (errs.length > 0) setError(errs.join(" · "));
   }, [
@@ -242,7 +264,7 @@ export default function NetworkPage() {
   useEffect(() => {
     let active = true;
     async function init() {
-      const [summaryRes, monitoredRes, invRes, sitesRes, sessRes, usageRes, radRes] =
+      const [summaryRes, monitoredRes, invRes, sitesRes, sessRes, usageRes, radRes, incRes] =
         await Promise.all([
           canReadOps ? getNetworkFleetSummary() : Promise.resolve(null),
           canReadOps
@@ -259,6 +281,9 @@ export default function NetworkPage() {
           canReadRouters ? listNetworkSessions(50) : Promise.resolve(null),
           canReadRouters ? listUsageAggregates(50) : Promise.resolve(null),
           canReadOps ? getRadiusOperationalSummary() : Promise.resolve(null),
+          canReadOps
+            ? listIncidents({ status: "OPEN", limit: 10 }).catch(() => null)
+            : Promise.resolve(null),
         ]);
       if (!active) return;
       setLoading(false);
@@ -272,6 +297,7 @@ export default function NetworkPage() {
       if (sessRes?.ok && sessRes.data) setSessions(sessRes.data);
       if (usageRes?.ok && usageRes.data) setUsageRows(usageRes.data);
       if (radRes?.ok && radRes.data) setRadiusSummary(radRes.data);
+      if (incRes?.ok && incRes.data) setOpenIncidents(incRes.data);
       const firstErr =
         (summaryRes && !summaryRes.ok && summaryRes.error) ||
         (monitoredRes && !monitoredRes.ok && monitoredRes.error) ||
@@ -296,6 +322,20 @@ export default function NetworkPage() {
     onlyUnhealthy,
     routerPage,
   ]);
+
+  async function handleAcknowledgeIncident(incidentId: string) {
+    if (!canManageIncidents) return;
+    setAcknowledgingId(incidentId);
+    setError(null);
+    const res = await acknowledgeIncident(incidentId);
+    setAcknowledgingId(null);
+    if (!res.ok) {
+      setError(res.error || "Unable to acknowledge incident.");
+      return;
+    }
+    setOpenIncidents((prev) => prev.filter((inc) => inc.id !== incidentId));
+    setNotice("Incident acknowledged.");
+  }
 
   async function openRouterDetail(router: { id: string; name: string; nasIdentifier: string }) {
     setSelectedRouter(router);
@@ -705,13 +745,7 @@ export default function NetworkPage() {
 
   return (
     <PermissionGate
-      anyOf={[
-        "network.routers.read",
-        "network.routers.manage",
-        "network.routers.check",
-        "network.sites.read",
-        "ops.read",
-      ]}
+      anyOf={[...NETWORK_ROUTE_PERMISSIONS]}
       showForbidden
     >
       <div className="space-y-6">
@@ -903,85 +937,154 @@ export default function NetworkPage() {
               </section>
             )}
 
+            {canReadOps && (
+              <NocOverviewPanel
+                fleetSummary={fleetSummary}
+                monitoredRouters={monitoredRouters}
+                openIncidents={openIncidents}
+                canManageIncidents={canManageIncidents}
+                acknowledgingId={acknowledgingId}
+                onAcknowledgeIncident={(id) => void handleAcknowledgeIncident(id)}
+                onInspectRouter={(r) =>
+                  void openRouterDetail({
+                    id: r.router_id,
+                    name: r.name,
+                    nasIdentifier: r.nas_identifier,
+                  })
+                }
+              />
+            )}
+
             {canReadOps ? (
               <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-3 shadow-xs">
-                  <select
-                    aria-label="Filter routers by status"
-                    value={statusFilter}
-                    onChange={(e) => {
-                      setStatusFilter(e.target.value);
-                      setRouterPage(1);
-                    }}
-                    className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
-                  >
-                    <option value="ALL">All statuses</option>
-                    <option value="ONLINE">Online</option>
-                    <option value="DEGRADED">Degraded</option>
-                    <option value="OFFLINE">Offline</option>
-                    <option value="MAINTENANCE">Maintenance</option>
-                    <option value="REGISTERED">Registered</option>
-                  </select>
-
-                  {sites.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface-card p-3 shadow-xs">
+                  <div className="flex flex-wrap items-center gap-3">
                     <select
-                      aria-label="Filter routers by site"
-                      value={siteFilter}
+                      aria-label="Filter routers by status"
+                      value={statusFilter}
                       onChange={(e) => {
-                        setSiteFilter(e.target.value);
+                        setStatusFilter(e.target.value);
                         setRouterPage(1);
                       }}
-                      className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+                      className="rounded-lg border border-border-strong bg-surface-card px-3 py-1.5 text-sm text-ink-primary"
                     >
-                      <option value="ALL">All sites</option>
-                      {sites.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.name}
-                        </option>
-                      ))}
+                      <option value="ALL">All statuses</option>
+                      <option value="ONLINE">Online</option>
+                      <option value="DEGRADED">Degraded</option>
+                      <option value="OFFLINE">Offline</option>
+                      <option value="MAINTENANCE">Maintenance</option>
+                      <option value="REGISTERED">Registered</option>
                     </select>
-                  )}
 
-                  <label className="inline-flex items-center gap-2 text-sm text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={onlyUnhealthy}
-                      onChange={(e) => {
-                        setOnlyUnhealthy(e.target.checked);
-                        setRouterPage(1);
-                      }}
-                      className="rounded border-slate-300"
-                    />
-                    Only unhealthy
-                  </label>
+                    {sites.length > 0 && (
+                      <select
+                        aria-label="Filter routers by site"
+                        value={siteFilter}
+                        onChange={(e) => {
+                          setSiteFilter(e.target.value);
+                          setRouterPage(1);
+                        }}
+                        className="rounded-lg border border-border-strong bg-surface-card px-3 py-1.5 text-sm text-ink-primary"
+                      >
+                        <option value="ALL">All sites</option>
+                        {sites.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    <label className="inline-flex items-center gap-2 text-sm text-ink-secondary">
+                      <input
+                        type="checkbox"
+                        checked={onlyUnhealthy}
+                        onChange={(e) => {
+                          setOnlyUnhealthy(e.target.checked);
+                          setRouterPage(1);
+                        }}
+                        className="rounded border-border-strong"
+                      />
+                      Only unhealthy
+                    </label>
+                  </div>
+
+                  <ViewModeToggle
+                    value={routerViewMode}
+                    onChange={setRouterViewMode}
+                    label="Router display mode"
+                  />
                 </div>
 
-                <DataTable
-                  columns={monitoredColumns}
-                  rows={monitoredRouters}
-                  rowKey={(r) => r.router_id}
-                  loading={loading}
-                  emptyTitle="No monitored routers"
-                  emptyDescription="No routers match the active filter criteria."
-                  pagination={{
-                    page: routerPage,
-                    pageSize: ROUTERS_PAGE_SIZE,
-                    totalItems: monitoredTotal,
-                    onPageChange: setRouterPage,
-                  }}
-                  caption="Monitored MikroTik routers"
-                />
+                {routerViewMode === "cards" ? (
+                  <MonitoredRouterCardGrid
+                    routers={monitoredRouters}
+                    loading={loading}
+                    pagination={{
+                      page: routerPage,
+                      pageSize: ROUTERS_PAGE_SIZE,
+                      totalItems: monitoredTotal,
+                      onPageChange: setRouterPage,
+                    }}
+                    onInspect={(r) =>
+                      void openRouterDetail({
+                        id: r.router_id,
+                        name: r.name,
+                        nasIdentifier: r.nas_identifier,
+                      })
+                    }
+                  />
+                ) : (
+                  <DataTable
+                    columns={monitoredColumns}
+                    rows={monitoredRouters}
+                    rowKey={(r) => r.router_id}
+                    loading={loading}
+                    emptyTitle="No monitored routers"
+                    emptyDescription="No routers match the active filter criteria."
+                    pagination={{
+                      page: routerPage,
+                      pageSize: ROUTERS_PAGE_SIZE,
+                      totalItems: monitoredTotal,
+                      onPageChange: setRouterPage,
+                    }}
+                    caption="Monitored MikroTik routers"
+                  />
+                )}
               </div>
             ) : (
-              <DataTable
-                columns={inventoryColumns}
-                rows={inventoryRouters}
-                rowKey={(r) => r.id}
-                loading={loading}
-                emptyTitle="No routers registered"
-                emptyDescription="Register a MikroTik RouterOS device to manage credentials and FreeRADIUS NAS sync."
-                caption="Router inventory"
-              />
+              <div className="space-y-4">
+                <div className="flex justify-end">
+                  <ViewModeToggle
+                    value={routerViewMode}
+                    onChange={setRouterViewMode}
+                    label="Router display mode"
+                  />
+                </div>
+                {routerViewMode === "cards" ? (
+                  <InventoryRouterCardGrid
+                    routers={inventoryRouters}
+                    loading={loading}
+                    onInspect={(r) =>
+                      void openRouterDetail({
+                        id: r.id,
+                        name: r.name,
+                        nasIdentifier: r.nas_identifier,
+                      })
+                    }
+                  />
+                ) : (
+                  <DataTable
+                    columns={inventoryColumns}
+                    rows={inventoryRouters}
+                    rowKey={(r) => r.id}
+                    loading={loading}
+                    emptyTitle="No routers registered"
+                    emptyDescription="Register a MikroTik RouterOS device to manage credentials and FreeRADIUS NAS sync."
+                    caption="Router inventory"
+                  />
+                )}
+              </div>
             )}
           </div>
         )}

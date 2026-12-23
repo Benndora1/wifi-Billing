@@ -12,7 +12,20 @@ export const metadata: Metadata = {
     template: "%s | WiFlow",
   },
   description:
-    "Run your Wi-Fi hotspot or ISP business with automated M-Pesa billing, branded captive portals, MikroTik and FreeRADIUS provisioning, financial reconciliation, and NOC alerting.",
+    "Run your Wi-Fi hotspot or ISP business with automated M-Pesa and Pesapal billing, branded captive portals, MikroTik and FreeRADIUS provisioning, financial reconciliation, and NOC alerting.",
+  openGraph: {
+    title: "WiFlow — Multi-Tenant Wi-Fi Billing & ISP Operations Platform",
+    description:
+      "Multi-tenant ISP operations: branded captive portals, M-Pesa Daraja and Pesapal API 3.0 checkout, MikroTik and FreeRADIUS automation, reconciliation, and NOC visibility.",
+    type: "website",
+    siteName: "WiFlow",
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "WiFlow — Multi-Tenant Wi-Fi Billing & ISP Operations Platform",
+    description:
+      "Multi-tenant Wi-Fi billing, M-Pesa and Pesapal checkout, MikroTik/FreeRADIUS automation, reconciliation, and NOC operations.",
+  },
 };
 
 export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {

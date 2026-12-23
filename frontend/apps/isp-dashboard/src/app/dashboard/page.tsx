@@ -3,8 +3,10 @@
 import type {
   MonitoredRouterItem,
   OperationalIncident,
+  PaymentRecord,
   ReconciliationFinding,
   SiteHealthSummaryItem,
+  Subscription,
 } from "@wiflow/types";
 import {
   Activity,
@@ -37,9 +39,12 @@ import {
   fetchExecutiveDashboardData,
   type ExecutiveDashboardSnapshot,
 } from "@/lib/api/dashboard";
+import { listPayments } from "@/lib/api/payments";
+import { listSubscriptions } from "@/lib/api/subscriptions";
 import type { AnalyticsOverviewResponse } from "@/types/analytics";
 
 import { AnalyticsKpiCards } from "./AnalyticsKpiCards";
+import { ExpiringSoonWidget, RecentPaymentsWidget } from "./ExecutiveWidgets";
 
 /** Wraps the analytics client so a thrown error becomes an ApiResult failure. */
 async function fetchAnalyticsSafely(): Promise<Awaited<ReturnType<typeof fetchAnalyticsOverview>>> {
@@ -175,6 +180,135 @@ export default function DashboardOverviewPage() {
       analyticsRequestId.current += 1;
     };
   }, [canReadAnalytics, activeTenantId, applyAnalyticsResult]);
+
+  // Expiring Soon subscriptions (GET /api/v1/subscriptions, requires subscriptions.read)
+  const canReadSubscriptions = hasPermission("subscriptions.read");
+  const [subsState, setSubsState] = useState<{
+    tenantId: string;
+    items: Subscription[];
+    error: string | null;
+  } | null>(null);
+  const subsRequestId = useRef(0);
+
+  const loadSubscriptionsWidget = useCallback(async () => {
+    if (!canReadSubscriptions || !activeTenantId) return;
+    const reqId = ++subsRequestId.current;
+    try {
+      const res = await listSubscriptions();
+      if (reqId !== subsRequestId.current) return;
+      if (res?.ok && res.data) {
+        setSubsState({ tenantId: activeTenantId, items: res.data, error: null });
+      } else if (res) {
+        setSubsState({
+          tenantId: activeTenantId,
+          items: [],
+          error: res.error || "Unable to load subscriptions.",
+        });
+      }
+    } catch {
+      if (reqId !== subsRequestId.current) return;
+      setSubsState({
+        tenantId: activeTenantId,
+        items: [],
+        error: "Unable to load subscriptions.",
+      });
+    }
+  }, [canReadSubscriptions, activeTenantId]);
+
+  useEffect(() => {
+    if (!canReadSubscriptions || !activeTenantId) return;
+    const reqId = ++subsRequestId.current;
+    async function fetchSubs() {
+      try {
+        const res = await listSubscriptions();
+        if (reqId !== subsRequestId.current) return;
+        if (res?.ok && res.data) {
+          setSubsState({ tenantId: activeTenantId as string, items: res.data, error: null });
+        } else if (res) {
+          setSubsState({
+            tenantId: activeTenantId as string,
+            items: [],
+            error: res.error || "Unable to load subscriptions.",
+          });
+        }
+      } catch {
+        if (reqId !== subsRequestId.current) return;
+        setSubsState({ tenantId: activeTenantId as string, items: [], error: null });
+      }
+    }
+    void fetchSubs();
+    return () => {
+      subsRequestId.current += 1;
+    };
+  }, [canReadSubscriptions, activeTenantId]);
+
+  // Recent Payments feed (GET /api/v1/payments, requires payments.read)
+  const [recentPaymentsState, setRecentPaymentsState] = useState<{
+    tenantId: string;
+    items: PaymentRecord[];
+    error: string | null;
+  } | null>(null);
+  const paymentsRequestId = useRef(0);
+
+  const loadRecentPaymentsWidget = useCallback(async () => {
+    if (!canReadAnalytics || !activeTenantId) return;
+    const reqId = ++paymentsRequestId.current;
+    try {
+      const res = await listPayments();
+      if (reqId !== paymentsRequestId.current) return;
+      if (res?.ok && res.data) {
+        setRecentPaymentsState({ tenantId: activeTenantId, items: res.data, error: null });
+      } else if (res) {
+        setRecentPaymentsState({
+          tenantId: activeTenantId,
+          items: [],
+          error: res.error || "Unable to load recent payments.",
+        });
+      }
+    } catch {
+      if (reqId !== paymentsRequestId.current) return;
+      setRecentPaymentsState({
+        tenantId: activeTenantId,
+        items: [],
+        error: "Unable to load recent payments.",
+      });
+    }
+  }, [canReadAnalytics, activeTenantId]);
+
+  useEffect(() => {
+    if (!canReadAnalytics || !activeTenantId) return;
+    const reqId = ++paymentsRequestId.current;
+    async function fetchRecentPayments() {
+      try {
+        const res = await listPayments();
+        if (reqId !== paymentsRequestId.current) return;
+        if (res?.ok && res.data) {
+          setRecentPaymentsState({
+            tenantId: activeTenantId as string,
+            items: res.data,
+            error: null,
+          });
+        } else if (res) {
+          setRecentPaymentsState({
+            tenantId: activeTenantId as string,
+            items: [],
+            error: res.error || "Unable to load recent payments.",
+          });
+        }
+      } catch {
+        if (reqId !== paymentsRequestId.current) return;
+        setRecentPaymentsState({
+          tenantId: activeTenantId as string,
+          items: [],
+          error: null,
+        });
+      }
+    }
+    void fetchRecentPayments();
+    return () => {
+      paymentsRequestId.current += 1;
+    };
+  }, [canReadAnalytics, activeTenantId]);
 
   if (!auth) return null;
 
@@ -780,10 +914,10 @@ export default function DashboardOverviewPage() {
         <section aria-label="Business intelligence overview" className="space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-slate-900">
+              <h2 className="text-base font-semibold text-ink-primary">
                 Business Intelligence Overview
               </h2>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-ink-muted">
                 Live tenant-scoped customer, subscription, payment, and revenue analytics.
               </p>
             </div>
@@ -791,7 +925,7 @@ export default function DashboardOverviewPage() {
               type="button"
               disabled={analyticsLoading}
               onClick={refreshAnalytics}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-surface-card px-3 py-1.5 text-xs font-medium text-ink-primary hover:bg-surface-hover disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${analyticsLoading ? "animate-spin" : ""}`}
@@ -825,6 +959,41 @@ export default function DashboardOverviewPage() {
             </div>
           ) : null}
         </section>
+      )}
+
+      {(canReadSubscriptions || canReadAnalytics) && activeTenantId && (
+        <div className="grid gap-4 lg:grid-cols-2">
+          {canReadSubscriptions && (
+            <ExpiringSoonWidget
+              subscriptions={
+                subsState && subsState.tenantId === activeTenantId ? subsState.items : []
+              }
+              loading={!subsState || subsState.tenantId !== activeTenantId}
+              error={
+                subsState && subsState.tenantId === activeTenantId ? subsState.error : null
+              }
+              onRetry={() => void loadSubscriptionsWidget()}
+            />
+          )}
+          {canReadAnalytics && (
+            <RecentPaymentsWidget
+              payments={
+                recentPaymentsState && recentPaymentsState.tenantId === activeTenantId
+                  ? recentPaymentsState.items
+                  : []
+              }
+              loading={
+                !recentPaymentsState || recentPaymentsState.tenantId !== activeTenantId
+              }
+              error={
+                recentPaymentsState && recentPaymentsState.tenantId === activeTenantId
+                  ? recentPaymentsState.error
+                  : null
+              }
+              onRetry={() => void loadRecentPaymentsWidget()}
+            />
+          )}
+        </div>
       )}
     </div>
   );

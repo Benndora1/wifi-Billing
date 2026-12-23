@@ -1,6 +1,7 @@
 "use client";
 
 import type {
+  QueueChannelMetrics,
   ReconciliationFinding,
   ReconciliationRun,
   ReconciliationSummary,
@@ -10,6 +11,7 @@ import type {
   RecoverySweepResult,
   StuckJobItem,
   StuckJobsReport,
+  TenantQueuesReport,
 } from "@wiflow/types";
 import {
   Activity,
@@ -43,6 +45,7 @@ import {
   cancelRecoveryOperation,
   getReconciliationSummary,
   getRecoverySummary,
+  getTenantQueues,
   listReconciliationFindings,
   listReconciliationRuns,
   listRecoveryEvents,
@@ -53,7 +56,7 @@ import {
   triggerRecoverySweep,
 } from "@/lib/api/operations";
 
-type OpsTab = "findings" | "runs" | "recovery" | "approvals";
+type OpsTab = "findings" | "runs" | "recovery" | "approvals" | "queues";
 
 const PAGE_SIZE = 25;
 
@@ -73,6 +76,9 @@ export default function OperationsPage() {
   const [runs, setRuns] = useState<ReconciliationRun[]>([]);
   const [operations, setOperations] = useState<RecoveryOperation[]>([]);
   const [stuckReport, setStuckReport] = useState<StuckJobsReport | null>(null);
+  const [queuesReport, setQueuesReport] = useState<TenantQueuesReport | null>(null);
+  const [queuesLoading, setQueuesLoading] = useState(false);
+  const [queuesError, setQueuesError] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(canRead);
   const [error, setError] = useState<string | null>(null);
@@ -173,8 +179,18 @@ export default function OperationsPage() {
     if (stuckRes.ok && stuckRes.data) setStuckReport(stuckRes.data);
     else errs.push(stuckRes.error || "Unable to load stuck jobs.");
 
+    if (activeTab === "queues" && typeof getTenantQueues === "function") {
+      setQueuesLoading(true);
+      setQueuesError(null);
+      const qRes = await getTenantQueues();
+      setQueuesLoading(false);
+      if (qRes.ok && qRes.data) setQueuesReport(qRes.data);
+      else setQueuesError(qRes.error || "Unable to load queue health metrics.");
+    }
+
     if (errs.length > 0) setError(errs.join(" · "));
   }, [
+    activeTab,
     canRead,
     findingStatus,
     findingSeverity,
@@ -237,6 +253,26 @@ export default function OperationsPage() {
     opStatusFilter,
     opOffset,
   ]);
+
+  useEffect(() => {
+    if (!canRead || activeTab !== "queues" || typeof getTenantQueues !== "function") return;
+    let active = true;
+    async function loadQueues() {
+      const res = await getTenantQueues();
+      if (!active) return;
+      setQueuesLoading(false);
+      if (res.ok && res.data) {
+        setQueuesError(null);
+        setQueuesReport(res.data);
+      } else {
+        setQueuesError(res.error || "Unable to load queue health metrics.");
+      }
+    }
+    void loadQueues();
+    return () => {
+      active = false;
+    };
+  }, [canRead, activeTab]);
 
   async function executeReconciliationRun() {
     if (runningRecon) return;
@@ -625,6 +661,76 @@ export default function OperationsPage() {
     },
   ];
 
+  const queueColumns: DataTableColumn<QueueChannelMetrics>[] = [
+    {
+      key: "queue_name",
+      header: "Queue Channel",
+      render: (q) => (
+        <span className="font-mono text-xs font-semibold text-foreground">{q.queue_name}</span>
+      ),
+    },
+    {
+      key: "pending",
+      header: "Pending",
+      align: "center",
+      render: (q) => (
+        <StatusBadge
+          label={String(q.pending)}
+          tone={q.pending > 20 ? "warning" : "neutral"}
+        />
+      ),
+    },
+    {
+      key: "processing",
+      header: "Processing",
+      align: "center",
+      render: (q) => <span className="font-mono text-xs text-foreground">{q.processing}</span>,
+    },
+    {
+      key: "failed",
+      header: "Failed",
+      align: "center",
+      render: (q) => (
+        <StatusBadge
+          label={String(q.failed)}
+          tone={q.failed > 0 ? "danger" : "success"}
+        />
+      ),
+    },
+    {
+      key: "dead_letter",
+      header: "Dead-Letter",
+      align: "center",
+      render: (q) => (
+        <StatusBadge
+          label={String(q.dead_letter)}
+          tone={q.dead_letter > 0 ? "danger" : "neutral"}
+        />
+      ),
+    },
+    {
+      key: "oldest_age",
+      header: "Oldest Pending",
+      align: "right",
+      render: (q) => (
+        <span className="font-mono text-xs text-muted-foreground">
+          {q.oldest_pending_age_seconds !== null ? `${Math.round(q.oldest_pending_age_seconds)}s` : "—"}
+        </span>
+      ),
+    },
+    {
+      key: "retries_latency",
+      header: "Retries / Avg Latency",
+      align: "right",
+      render: (q) => (
+        <span className="font-mono text-xs text-muted-foreground">
+          {q.total_retries} retries ·{" "}
+          {q.avg_latency_ms !== null ? `${Math.round(q.avg_latency_ms)} ms` : "—"}
+        </span>
+      ),
+    },
+  ];
+
   const highCritCount =
     (reconSummary?.open_by_severity.CRITICAL ?? 0) + (reconSummary?.open_by_severity.HIGH ?? 0);
 
@@ -800,6 +906,10 @@ export default function OperationsPage() {
                   ["runs", `Reconciliation Runs (${runs.length})`],
                   ["recovery", `Recovery Operations (${operations.length})`],
                   ["approvals", `Manual Replay Approvals (${stuckReport?.items.length ?? 0})`],
+                  [
+                    "queues",
+                    queuesReport ? `Queue Health (${queuesReport.queues.length})` : "Queue Health",
+                  ],
                 ] as const
               ).map(([key, label]) => (
                 <button
@@ -807,7 +917,13 @@ export default function OperationsPage() {
                   type="button"
                   role="tab"
                   aria-selected={activeTab === key}
-                  onClick={() => setActiveTab(key)}
+                  onClick={() => {
+                    if (key === "queues" && activeTab !== "queues") {
+                      setQueuesLoading(true);
+                      setQueuesError(null);
+                    }
+                    setActiveTab(key);
+                  }}
                   className={`border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
                     activeTab === key
                       ? "border-sky-600 text-sky-700"
@@ -992,6 +1108,34 @@ export default function OperationsPage() {
                 />
               </div>
             )}
+
+            {activeTab === "queues" && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs text-muted-foreground">
+                  <p>
+                    Tenant-scoped processing queue depth, retry pressure, and dead-letter backlog
+                    across all background channels.
+                  </p>
+                  {queuesReport?.evaluated_at && (
+                    <span className="font-mono text-[11px]">
+                      Evaluated {new Date(queuesReport.evaluated_at).toLocaleString()}
+                    </span>
+                  )}
+                </div>
+                {queuesError && (
+                  <ErrorBanner message={queuesError} onRetry={() => void loadAll()} />
+                )}
+                <DataTable
+                  columns={queueColumns}
+                  rows={queuesReport?.queues || []}
+                  rowKey={(q) => q.queue_name}
+                  loading={queuesLoading}
+                  emptyTitle="No queue metrics available"
+                  emptyDescription="Queue depth telemetry will appear once the tenant queue snapshot is returned."
+                  caption="Tenant processing queue health"
+                />
+              </div>
+            )}
           </>
         )}
 
@@ -1030,14 +1174,14 @@ export default function OperationsPage() {
           {selectedFinding && (
             <div className="space-y-4">
               {reviewError && <ErrorBanner message={reviewError} />}
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs">
-                <p className="font-medium text-slate-900">{selectedFinding.summary}</p>
-                <p className="mt-2 font-mono text-slate-600">
+              <div className="rounded-lg border border-border-subtle bg-surface-subtle p-4 text-xs">
+                <p className="font-medium text-ink-primary">{selectedFinding.summary}</p>
+                <p className="mt-2 font-mono text-ink-secondary">
                   Expected: {selectedFinding.expected_value ?? "—"} · Actual:{" "}
                   {selectedFinding.actual_value ?? "—"}{" "}
                   {selectedFinding.currency_code ? `(${selectedFinding.currency_code})` : ""}
                 </p>
-                <p className="mt-1 font-mono text-slate-500">
+                <p className="mt-1 font-mono text-ink-muted">
                   Resource: {selectedFinding.resource_type} / {selectedFinding.resource_id}
                 </p>
               </div>
@@ -1045,7 +1189,7 @@ export default function OperationsPage() {
               {canReconcile && (
                 <form onSubmit={handleReviewFinding} className="space-y-3">
                   <div>
-                    <label htmlFor="rev-status" className="block text-xs font-medium text-slate-700">
+                    <label htmlFor="rev-status" className="block text-xs font-medium text-ink-secondary">
                       Review status
                     </label>
                     <select
@@ -1056,7 +1200,7 @@ export default function OperationsPage() {
                           e.target.value as "OPEN" | "ACKNOWLEDGED" | "RESOLVED" | "DISMISSED"
                         )
                       }
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+                      className="mt-1 block w-full rounded-lg border border-border-strong bg-surface-card px-3 py-1.5 text-sm text-ink-primary"
                     >
                       <option value="ACKNOWLEDGED">Acknowledged</option>
                       <option value="RESOLVED">Resolved</option>
@@ -1065,7 +1209,7 @@ export default function OperationsPage() {
                     </select>
                   </div>
                   <div>
-                    <label htmlFor="rev-notes" className="block text-xs font-medium text-slate-700">
+                    <label htmlFor="rev-notes" className="block text-xs font-medium text-ink-secondary">
                       Review notes (optional)
                     </label>
                     <textarea
@@ -1073,21 +1217,21 @@ export default function OperationsPage() {
                       rows={3}
                       value={reviewNotes}
                       onChange={(e) => setReviewNotes(e.target.value)}
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                      className="mt-1 block w-full rounded-lg border border-border-strong bg-surface-card px-3 py-2 text-sm text-ink-primary"
                     />
                   </div>
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
                       onClick={() => setSelectedFinding(null)}
-                      className="rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700"
+                      className="rounded-lg border border-border-strong bg-surface-card px-3.5 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
                       disabled={reviewSubmitting}
-                      className="rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                      className="rounded-lg bg-brand-600 px-4 py-2 text-xs font-medium text-white hover:bg-brand-700 disabled:opacity-50"
                     >
                       {reviewSubmitting ? "Saving..." : "Save review"}
                     </button>
@@ -1108,24 +1252,24 @@ export default function OperationsPage() {
         >
           {opEventsError && <ErrorBanner message={opEventsError} className="mb-3" />}
           {opEventsLoading ? (
-            <p className="py-4 text-xs text-slate-500">Loading append-only recovery events...</p>
+            <p className="py-4 text-xs text-ink-muted">Loading append-only recovery events...</p>
           ) : opEvents.length === 0 ? (
-            <p className="py-4 text-xs text-slate-500">No recovery events recorded for this operation.</p>
+            <p className="py-4 text-xs text-ink-muted">No recovery events recorded for this operation.</p>
           ) : (
-            <div className="max-h-80 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200 text-xs">
+            <div className="max-h-80 divide-y divide-border-subtle overflow-y-auto rounded-lg border border-border-subtle text-xs">
               {opEvents.map((ev) => (
                 <div key={ev.id} className="p-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-900">{ev.event_type}</span>
-                    <span className="text-slate-500">
+                    <span className="font-semibold text-ink-primary">{ev.event_type}</span>
+                    <span className="text-ink-muted">
                       {new Date(ev.created_at).toLocaleString()}
                     </span>
                   </div>
-                  <p className="mt-0.5 text-slate-600">
+                  <p className="mt-0.5 text-ink-secondary">
                     {ev.status_before || "—"} → {ev.status_after || "—"} · Actor: {ev.actor_type}
                   </p>
                   {ev.error_message && (
-                    <p className="mt-1 font-mono text-rose-700">{ev.error_message}</p>
+                    <p className="mt-1 font-mono text-rose-600 dark:text-rose-400">{ev.error_message}</p>
                   )}
                 </div>
               ))}
@@ -1143,7 +1287,7 @@ export default function OperationsPage() {
           {cancelError && <ErrorBanner message={cancelError} className="mb-3" />}
           <form onSubmit={handleRequestCancelConfirm} className="space-y-4">
             <div>
-              <label htmlFor="cancel-reason" className="block text-sm font-medium text-slate-700">
+              <label htmlFor="cancel-reason" className="block text-sm font-medium text-ink-secondary">
                 Cancellation reason (required, min 3 chars)
               </label>
               <textarea
@@ -1153,14 +1297,14 @@ export default function OperationsPage() {
                 minLength={3}
                 value={cancelReason}
                 onChange={(e) => setCancelReason(e.target.value)}
-                className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                className="mt-1 block w-full rounded-lg border border-border-strong bg-surface-card px-3 py-2 text-sm text-ink-primary"
               />
             </div>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setOpToCancel(null)}
-                className="rounded-lg border border-slate-300 px-3.5 py-2 text-sm font-medium text-slate-700"
+                className="rounded-lg border border-border-strong bg-surface-card px-3.5 py-2 text-sm font-medium text-ink-secondary hover:bg-surface-hover"
               >
                 Back
               </button>
@@ -1196,7 +1340,7 @@ export default function OperationsPage() {
           {replayError && <ErrorBanner message={replayError} className="mb-3" />}
           <form onSubmit={handleRequestReplayConfirm} className="space-y-4">
             <div>
-              <label htmlFor="replay-reason" className="block text-sm font-medium text-slate-700">
+              <label htmlFor="replay-reason" className="block text-sm font-medium text-ink-secondary">
                 Approval reason (required, min 3 chars)
               </label>
               <textarea
@@ -1207,10 +1351,10 @@ export default function OperationsPage() {
                 value={replayReason}
                 onChange={(e) => setReplayReason(e.target.value)}
                 placeholder="Verified root cause resolved; safe to replay"
-                className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                className="mt-1 block w-full rounded-lg border border-border-strong bg-surface-card px-3 py-2 text-sm text-ink-primary"
               />
             </div>
-            <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+            <label className="inline-flex items-center gap-2 text-xs text-ink-secondary">
               <input
                 type="checkbox"
                 checked={replayExecuteNow}
@@ -1222,7 +1366,7 @@ export default function OperationsPage() {
               <button
                 type="button"
                 onClick={() => setItemToReplay(null)}
-                className="rounded-lg border border-slate-300 px-3.5 py-2 text-sm font-medium text-slate-700"
+                className="rounded-lg border border-border-strong bg-surface-card px-3.5 py-2 text-sm font-medium text-ink-secondary hover:bg-surface-hover"
               >
                 Cancel
               </button>

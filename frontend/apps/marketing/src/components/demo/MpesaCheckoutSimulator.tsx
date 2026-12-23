@@ -151,13 +151,23 @@ export function MpesaCheckoutSimulator({
           role="tablist"
           aria-label="Portal checkout method"
           className="mt-3 grid grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1"
+          onKeyDown={(e) => {
+            if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+              e.preventDefault();
+              const nextTab = portalTab === "mpesa" ? "voucher" : "mpesa";
+              setPortalTab(nextTab);
+              document.getElementById(`demo-portal-tab-${nextTab}`)?.focus();
+            }
+          }}
         >
           <button
+            id="demo-portal-tab-mpesa"
             type="button"
             role="tab"
             aria-selected={portalTab === "mpesa"}
+            aria-controls="demo-portal-panel"
             onClick={() => setPortalTab("mpesa")}
-            className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition ${
+            className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition ${
               portalTab === "mpesa"
                 ? "bg-white text-slate-900 shadow-2xs"
                 : "text-slate-600 hover:text-slate-900"
@@ -167,11 +177,13 @@ export function MpesaCheckoutSimulator({
             Buy with M-Pesa
           </button>
           <button
+            id="demo-portal-tab-voucher"
             type="button"
             role="tab"
             aria-selected={portalTab === "voucher"}
+            aria-controls="demo-portal-panel"
             onClick={() => setPortalTab("voucher")}
-            className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition ${
+            className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition ${
               portalTab === "voucher"
                 ? "bg-white text-slate-900 shadow-2xs"
                 : "text-slate-600 hover:text-slate-900"
@@ -184,7 +196,7 @@ export function MpesaCheckoutSimulator({
 
         {/* Tab 1: Buy with M-Pesa */}
         {portalTab === "mpesa" && (
-          <div className="mt-3">
+          <div id="demo-portal-panel" role="tabpanel" aria-labelledby="demo-portal-tab-mpesa" className="mt-3">
             {!sim ? (
               <form onSubmit={handleInitiate} noValidate className="space-y-3">
                 {formError && (
@@ -445,7 +457,12 @@ export function MpesaCheckoutSimulator({
 
         {/* Tab 2: Redeem Voucher (existing behavior preserved) */}
         {portalTab === "voucher" && (
-          <div className="mt-3">
+          <div
+            id="demo-portal-panel"
+            role="tabpanel"
+            aria-labelledby="demo-portal-tab-voucher"
+            className="mt-3"
+          >
             <form onSubmit={onPortalRedeemVoucher} className="space-y-2.5">
               <label
                 htmlFor="demoPortalVoucher"
@@ -587,6 +604,12 @@ export function MpesaCheckoutSimulator({
                 </li>
               ))}
             </ul>
+            <p className="rounded-xl border border-sky-100 bg-sky-50/70 p-3 text-xs text-slate-700">
+              <strong className="text-slate-900">Pesapal API 3.0 parity:</strong> The live captive
+              portal also supports direct-merchant Pesapal hosted checkout using the same
+              server-verified settlement, HTTPS port-443 redirect allowlist, and one-time
+              credential-claim architecture.
+            </p>
           </div>
         )}
       </div>

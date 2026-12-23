@@ -432,41 +432,55 @@ def test_m11_7_4_3_platform_worker_delivery_strictly_isolated_from_tenant_notifi
         worker_name="m11743-plat-worker", task_name="deliver_platform_notifications"
     )
     comp = f"redis-m11743-{uuid4().hex[:6]}"
-    detect_platform_incidents(
-        m11_7_4_3_session_factory,
-        settings=settings,
-        worker_ctx=wctx,
-        component_health=[
-            ComponentHealth(
-                name=comp,
-                status="UNAVAILABLE",
-                latency_ms=10.0,
-                last_successful_check=None,
-                error="down",
+    try:
+        detect_platform_incidents(
+            m11_7_4_3_session_factory,
+            settings=settings,
+            worker_ctx=wctx,
+            component_health=[
+                ComponentHealth(
+                    name=comp,
+                    status="UNAVAILABLE",
+                    latency_ms=10.0,
+                    last_successful_check=None,
+                    error="down",
+                )
+            ],
+        )
+
+        # Drain due PLATFORM batches (shared test DB may hold prior pending platform rows)
+        # while verifying that TENANT notifications are NEVER touched.
+        total_sent = 0
+        for _ in range(20):
+            p_res = deliver_platform_notifications(
+                m11_7_4_3_session_factory, settings=settings, worker_ctx=wctx, batch_size=100
             )
-        ],
-    )
+            total_sent += int(p_res["sent"])
+            if p_res["claimed"] == 0:
+                break
+        assert total_sent >= 1
 
-    p_res = deliver_platform_notifications(
-        m11_7_4_3_session_factory, settings=settings, worker_ctx=wctx
-    )
-    assert p_res["sent"] >= 1
+        # Platform notification is SENT; Tenant notification MUST still be PENDING!
+        with platform_worker_transaction(m11_7_4_3_session_factory, wctx) as session:
+            p_notifs = list(
+                session.scalars(
+                    select(IncidentNotification).where(IncidentNotification.channel_id == p_ch.id)
+                ).all()
+            )
+            assert len(p_notifs) >= 1
+            assert all(n.status == "SENT" and n.sent_at is not None for n in p_notifs)
 
-    # Platform notification is SENT; Tenant notification MUST still be PENDING!
-    with platform_worker_transaction(m11_7_4_3_session_factory, wctx) as session:
-        p_notifs = list(
-            session.scalars(
-                select(IncidentNotification).where(IncidentNotification.channel_id == p_ch.id)
-            ).all()
-        )
-        assert len(p_notifs) >= 1
-        assert all(n.status == "SENT" and n.sent_at is not None for n in p_notifs)
-
-    with tenant_scoped_transaction(m11_7_4_3_session_factory, ctx) as session:
-        t_notif = session.scalar(
-            select(IncidentNotification).where(IncidentNotification.incident_id == inc_t)
-        )
-        assert t_notif is not None and t_notif.status == "PENDING"
+        with tenant_scoped_transaction(m11_7_4_3_session_factory, ctx) as session:
+            t_notif = session.scalar(
+                select(IncidentNotification).where(IncidentNotification.incident_id == inc_t)
+            )
+            assert t_notif is not None and t_notif.status == "PENDING"
+    finally:
+        with platform_worker_transaction(m11_7_4_3_session_factory, wctx) as session:
+            session.execute(
+                text("UPDATE public.alert_channels SET is_enabled = false WHERE id = :cid"),
+                {"cid": p_ch.id},
+            )
 
 
 def test_m11_7_4_3_fencing_mismatch_unsupported_adapters_and_celery_tasks(

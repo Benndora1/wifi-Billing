@@ -10,6 +10,12 @@ import type {
   PaymentRecord,
   PaymentRefund,
   PaymentRefundCreatePayload,
+  PesapalCredentialRotatePayload,
+  PesapalGatewayCreatePayload,
+  PesapalGatewayReadiness,
+  PesapalOperationsSummary,
+  PesapalVerificationJob,
+  ReconciliationUpdatePayload,
   StkPushInitiatePayload,
 } from "@wiflow/types";
 
@@ -49,8 +55,45 @@ export function initiateStkPush(
   });
 }
 
-export function listPaymentReconciliations(): Promise<ApiResult<PaymentReconciliation[]>> {
-  return apiRequest<PaymentReconciliation[]>("/api/v1/payments/reconciliations");
+export function listPaymentReconciliations(params?: {
+  status?: string;
+  reconciliation_type?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<ApiResult<PaymentReconciliation[]>> {
+  const qs = new URLSearchParams();
+  if (params?.status) qs.set("status", params.status);
+  if (params?.reconciliation_type) qs.set("reconciliation_type", params.reconciliation_type);
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+  const query = qs.toString();
+  return apiRequest<PaymentReconciliation[]>(
+    `/api/v1/payments/reconciliations${query ? `?${query}` : ""}`
+  );
+}
+
+export function updatePaymentReconciliation(
+  reconciliationId: string,
+  payload: ReconciliationUpdatePayload
+): Promise<ApiResult<PaymentReconciliation>> {
+  return apiRequest<PaymentReconciliation>(
+    `/api/v1/payments/reconciliations/${reconciliationId}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function reconcilePaymentIntent(
+  intentId: string
+): Promise<ApiResult<PaymentReconciliation>> {
+  return apiRequest<PaymentReconciliation>(
+    `/api/v1/payments/intents/${intentId}/reconcile`,
+    {
+      method: "POST",
+    }
+  );
 }
 
 export function recordManualReconciliation(
@@ -74,4 +117,83 @@ export function recordPaymentRefund(
 
 export function listPaymentOutbox(): Promise<ApiResult<PaymentOutboxEvent[]>> {
   return apiRequest<PaymentOutboxEvent[]>("/api/v1/payments/outbox");
+}
+
+// ---------------------------------------------------------------------------
+// Pesapal API 3.0 Gateway & Operations Endpoints (M13.2–M13.3)
+// ---------------------------------------------------------------------------
+
+export function registerPesapalGateway(
+  payload: PesapalGatewayCreatePayload
+): Promise<ApiResult<GatewayAccountCreated>> {
+  return apiRequest<GatewayAccountCreated>("/api/v1/payments/pesapal/gateways", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function registerPesapalGatewayIpn(
+  gatewayAccountId: string
+): Promise<ApiResult<GatewayAccount>> {
+  return apiRequest<GatewayAccount>(
+    `/api/v1/payments/pesapal/gateways/${gatewayAccountId}/register-ipn`,
+    {
+      method: "POST",
+    }
+  );
+}
+
+export function getPesapalGatewayReadiness(
+  gatewayAccountId: string,
+  probeCredentials = false
+): Promise<ApiResult<PesapalGatewayReadiness>> {
+  const qs = probeCredentials ? "?probe_credentials=true" : "";
+  return apiRequest<PesapalGatewayReadiness>(
+    `/api/v1/payments/pesapal/gateways/${gatewayAccountId}/readiness${qs}`
+  );
+}
+
+export function rotatePesapalGatewayCredentials(
+  gatewayAccountId: string,
+  payload: PesapalCredentialRotatePayload
+): Promise<ApiResult<GatewayAccount>> {
+  return apiRequest<GatewayAccount>(
+    `/api/v1/payments/pesapal/gateways/${gatewayAccountId}/rotate-credentials`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function getPesapalOperationsSummary(): Promise<ApiResult<PesapalOperationsSummary>> {
+  return apiRequest<PesapalOperationsSummary>("/api/v1/payments/pesapal/operations/summary");
+}
+
+export function listPesapalVerificationJobs(params?: {
+  status?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<ApiResult<PesapalVerificationJob[]>> {
+  const qs = new URLSearchParams();
+  if (params?.status && params.status !== "ALL") qs.set("status", params.status);
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+  const query = qs.toString();
+  return apiRequest<PesapalVerificationJob[]>(
+    `/api/v1/payments/pesapal/verification-jobs${query ? `?${query}` : ""}`
+  );
+}
+
+export function listPesapalReversals(params?: {
+  limit?: number;
+  offset?: number;
+}): Promise<ApiResult<PaymentRefund[]>> {
+  const qs = new URLSearchParams();
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+  const query = qs.toString();
+  return apiRequest<PaymentRefund[]>(
+    `/api/v1/payments/pesapal/reversals${query ? `?${query}` : ""}`
+  );
 }

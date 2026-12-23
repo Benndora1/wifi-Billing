@@ -84,23 +84,33 @@ const TENANTS = {
 
 let control = {
   forceUntrustedRedirect: false,
+  forceNonStandardPortRedirect: false,
   checkoutDelayMs: 0,
+  voucherDelayMs: 0,
   statusQueue: ["PENDING"],
 };
 
 const intents = new Map();
 const checkoutRequests = [];
+const voucherRequests = [];
+const claimRequests = [];
 const mikrotikLogins = [];
+const redeemedVouchers = new Set();
 
 function resetState() {
   control = {
     forceUntrustedRedirect: false,
+    forceNonStandardPortRedirect: false,
     checkoutDelayMs: 0,
+    voucherDelayMs: 0,
     statusQueue: ["PENDING"],
   };
   intents.clear();
   checkoutRequests.length = 0;
+  voucherRequests.length = 0;
+  claimRequests.length = 0;
   mikrotikLogins.length = 0;
+  redeemedVouchers.clear();
 }
 
 function readBody(req) {
@@ -160,6 +170,8 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/_e2e/state" && req.method === "GET") {
     sendJson(res, 200, {
       checkoutRequests,
+      voucherRequests,
+      claimRequests,
       mikrotikLogins,
       intentCount: intents.size,
     });
@@ -236,7 +248,9 @@ const server = http.createServer(async (req, res) => {
 
     const redirectUrl = control.forceUntrustedRedirect
       ? "https://evil.attacker.test/phish"
-      : `https://cybqa.pesapal.com/pesapalv3/ui/redirect?OrderTrackingId=trk-${intentId.slice(0, 8)}&tenant=${encodeURIComponent(slug)}`;
+      : control.forceNonStandardPortRedirect
+        ? `https://cybqa.pesapal.com:8443/pesapalv3/ui/redirect?OrderTrackingId=trk-${intentId.slice(0, 8)}`
+        : `https://cybqa.pesapal.com/pesapalv3/ui/redirect?OrderTrackingId=trk-${intentId.slice(0, 8)}&tenant=${encodeURIComponent(slug)}`;
 
     sendJson(res, 201, {
       payment_intent_id: intentId,
@@ -263,6 +277,9 @@ const server = http.createServer(async (req, res) => {
     const tenant = TENANTS[slug];
     const raw = await readBody(req);
     const body = JSON.parse(raw || "{}");
+    if (control.checkoutDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, control.checkoutDelayMs));
+    }
     checkoutRequests.push({ slug, provider: "MPESA", body, idem: req.headers["idempotency-key"] });
     const pkg = tenant?.packages.find((p) => p.id === body.internet_package_id);
     if (!tenant || !pkg) {
@@ -346,6 +363,49 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // POST /api/v1/portal/:slug/vouchers/redeem
+  const voucherMatch = pathname.match(/^\/api\/v1\/portal\/([^/]+)\/vouchers\/redeem$/);
+  if (voucherMatch && req.method === "POST") {
+    const slug = decodeURIComponent(voucherMatch[1]);
+    const raw = await readBody(req);
+    const body = JSON.parse(raw || "{}");
+    if (control.voucherDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, control.voucherDelayMs));
+    }
+    const normalizedCode = String(body.code || "").trim().toUpperCase();
+    voucherRequests.push({ slug, code: normalizedCode, body });
+
+    if (normalizedCode !== "WF-VALID-100") {
+      sendJson(res, 404, {
+        detail: { code: "VOUCHER_NOT_FOUND", message: "Invalid or expired voucher code." },
+      });
+      return;
+    }
+
+    const voucherKey = `${slug}:${normalizedCode}`;
+    if (redeemedVouchers.has(voucherKey)) {
+      sendJson(res, 409, {
+        detail: {
+          code: "VOUCHER_ALREADY_REDEEMED",
+          message: "This voucher has already been redeemed.",
+        },
+      });
+      return;
+    }
+
+    redeemedVouchers.add(voucherKey);
+    sendJson(res, 200, {
+      hotspot_username: `vch_${slug}_100`,
+      hotspot_password: `vpw_${slug}_100`,
+      package_name: "1 Hour Express",
+      rate_limit: "5M/10M",
+      session_timeout_seconds: 3600,
+      expires_at: new Date(Date.now() + 3600 * 1000).toISOString(),
+      message: "Voucher verified. Completing Wi-Fi hotspot login...",
+    });
+    return;
+  }
+
   // POST /api/v1/portal/:slug/payments/intents/:id/claim-credentials
   const claimMatch = pathname.match(
     /^\/api\/v1\/portal\/([^/]+)\/payments\/intents\/([^/]+)\/claim-credentials$/,
@@ -354,6 +414,7 @@ const server = http.createServer(async (req, res) => {
     const slug = decodeURIComponent(claimMatch[1]);
     const intentId = decodeURIComponent(claimMatch[2]);
     const token = req.headers["x-portal-claim-token"];
+    claimRequests.push({ slug, intentId });
     const record = intents.get(intentId);
     if (!record || record.tenantSlug !== slug || record.claimToken !== token) {
       sendJson(res, 401, {

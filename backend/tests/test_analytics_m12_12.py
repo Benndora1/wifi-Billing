@@ -384,6 +384,7 @@ def test_analytics_overview_metrics_isolation_currencies_and_immutability(analyt
             validity_minutes=pkg.validity_minutes,
             data_allowance_mb=pkg.data_allowance_mb,
             is_unlimited=pkg.is_unlimited,
+            concurrent_session_limit=pkg.concurrent_session_limit,
             renewal_policy=pkg.renewal_policy,
             bandwidth_profile_id=bw.id,
             bandwidth_profile_code=bw.code,
@@ -462,16 +463,21 @@ def test_analytics_overview_metrics_isolation_currencies_and_immutability(analyt
             status="FAILED",
             expires_at=now + timedelta(minutes=5),
         )
+        session.add_all([pi_pending, pi_failed])
+        session.flush()
         # Confirmed payment
         payment = Payment(
             tenant_id=tenant_a_id,
             payment_intent_id=pi_pending.id,
+            gateway_account_id=gw.id,
+            provider_code="MPESA_DARAJA",
+            provider_transaction_ref=f"MPE-{uuid4().hex[:10].upper()}",
             amount=Decimal("500.00"),
             currency_code="KES",
             settlement_status="CONFIRMED",
             payer_phone_e164="+254712345678",
         )
-        session.add_all([pi_pending, pi_failed, payment])
+        session.add(payment)
         session.flush()
 
     # Query the analytics endpoint

@@ -70,6 +70,7 @@ def _make_settings(**overrides: Any) -> Settings:
         "database_url": base.database_url,
         "redis_url": base.redis_url,
         "app_secret_key": "test-secret-key-at-least-32-bytes-long-012345",
+        "credential_encryption_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
     }
     kwargs.update(overrides)
     return Settings(**kwargs)

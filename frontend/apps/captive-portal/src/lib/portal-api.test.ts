@@ -175,6 +175,12 @@ describe("portal-api helpers", () => {
     expect(isSafePesapalRedirectUrl("https://pay.pesapal.com/pesapalv3/ui/redirect?id=2")).toBe(
       true,
     );
+    expect(isSafePesapalRedirectUrl("https://pay.pesapal.com:443/pesapalv3/ui/redirect?id=2")).toBe(
+      true,
+    );
+    expect(isSafePesapalRedirectUrl("https://cybqa.pesapal.com:8443/pesapalv3/ui/redirect")).toBe(
+      false,
+    );
     expect(isSafePesapalRedirectUrl("http://cybqa.pesapal.com/pesapalv3/ui/redirect")).toBe(false);
     expect(isSafePesapalRedirectUrl("https://evil.pesapal.com.attacker.test/phish")).toBe(false);
     expect(isSafePesapalRedirectUrl("https://user:pass@pay.pesapal.com/redirect")).toBe(false);

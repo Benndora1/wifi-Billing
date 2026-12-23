@@ -25,6 +25,8 @@ import {
   listCustomers,
 } from "@/lib/api/customers";
 
+import { RadiusAccountSyncModal } from "./RadiusAccountSyncModal";
+
 const PAGE_SIZE = 10;
 const E164_RE = /^\+[1-9]\d{6,14}$/;
 const USERNAME_RE = /^[a-zA-Z0-9._@-]+$/;
@@ -68,8 +70,10 @@ export default function CustomersPage() {
   const [accountType, setAccountType] = useState<"HOTSPOT" | "PPPOE">("HOTSPOT");
   const [accountUsername, setAccountUsername] = useState("");
   const [submittingDetail, setSubmittingDetail] = useState(false);
+  const [syncAccount, setSyncAccount] = useState<NetworkAccount | null>(null);
 
   const loadCustomers = useCallback(async () => {
+    if (!canRead) return;
     setLoading(true);
     setError(null);
     const res = await listCustomers();
@@ -79,7 +83,7 @@ export default function CustomersPage() {
       return;
     }
     setCustomers(res.data);
-  }, []);
+  }, [canRead]);
 
   useEffect(() => {
     if (!canRead) return;
@@ -536,38 +540,100 @@ export default function CustomersPage() {
           {detailError && <ErrorBanner message={detailError} className="mb-4" />}
 
           {detailLoading ? (
-            <p className="py-6 text-center text-sm text-slate-500">
+            <p className="py-6 text-center text-sm text-ink-muted">
               Loading customer contacts and network accounts...
             </p>
           ) : (
             <div className="space-y-6">
+              {/* Read-only Customer Profile Summary */}
+              {selectedCustomer && (
+                <section
+                  aria-label="Customer profile summary"
+                  className="rounded-xl border border-border-subtle bg-surface-subtle p-3.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-ink-primary">
+                      Profile (Read-Only)
+                    </span>
+                    <StatusBadge
+                      label={selectedCustomer.status}
+                      tone={toneForStatus(selectedCustomer.status)}
+                      dot
+                    />
+                  </div>
+                  <dl className="mt-2.5 grid gap-2 sm:grid-cols-2">
+                    <div>
+                      <dt className="text-ink-muted">Customer Code</dt>
+                      <dd className="font-mono text-ink-primary">
+                        {selectedCustomer.customer_code || "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-ink-muted">Email</dt>
+                      <dd className="text-ink-primary">
+                        {selectedCustomer.email || "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-ink-muted">Primary Phone</dt>
+                      <dd className="font-mono text-ink-primary">
+                        {selectedCustomer.primary_phone_e164 || "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-ink-muted">Registered</dt>
+                      <dd className="text-ink-secondary">
+                        {new Date(selectedCustomer.created_at).toLocaleDateString()}
+                      </dd>
+                    </div>
+                  </dl>
+                  {selectedCustomer.notes && (
+                    <p className="mt-2 border-t border-border-subtle pt-2 text-ink-secondary">
+                      {selectedCustomer.notes}
+                    </p>
+                  )}
+                </section>
+              )}
+
               {/* Network Accounts */}
               <section className="space-y-3">
                 <div className="flex items-center gap-2">
-                  <Wifi className="h-4 w-4 text-sky-600" aria-hidden="true" />
-                  <h3 className="text-sm font-semibold text-slate-900">
+                  <Wifi className="h-4 w-4 text-brand-600 dark:text-brand-500" aria-hidden="true" />
+                  <h3 className="text-sm font-semibold text-ink-primary">
                     Network Accounts ({accounts.length})
                   </h3>
                 </div>
 
                 {accounts.length === 0 ? (
-                  <p className="text-xs text-slate-500">No PPPoE or Hotspot accounts assigned.</p>
+                  <p className="text-xs text-ink-muted">No PPPoE or Hotspot accounts assigned.</p>
                 ) : (
-                  <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+                  <div className="divide-y divide-border-subtle rounded-lg border border-border-subtle bg-surface-card">
                     {accounts.map((acc) => (
                       <div
                         key={acc.id}
-                        className="flex items-center justify-between px-3 py-2 text-sm"
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm"
                       >
                         <div>
-                          <p className="font-mono font-medium text-slate-900">{acc.username}</p>
-                          <p className="text-xs text-slate-500">{acc.account_type}</p>
+                          <p className="font-mono font-medium text-ink-primary">{acc.username}</p>
+                          <p className="text-xs text-ink-muted">{acc.account_type}</p>
                         </div>
-                        <StatusBadge
-                          label={acc.status}
-                          tone={toneForStatus(acc.status)}
-                          dot
-                        />
+                        <div className="flex items-center gap-2">
+                          <StatusBadge
+                            label={acc.status}
+                            tone={toneForStatus(acc.status)}
+                            dot
+                          />
+                          {canManage && (
+                            <button
+                              type="button"
+                              onClick={() => setSyncAccount(acc)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-border-strong bg-surface-subtle px-2.5 py-1 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+                            >
+                              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                              Sync RADIUS
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -668,6 +734,16 @@ export default function CustomersPage() {
             </div>
           )}
         </Modal>
+
+        <RadiusAccountSyncModal
+          account={syncAccount}
+          onClose={() => setSyncAccount(null)}
+          onSynced={(res) => {
+            setNotice(
+              `Synced RADIUS account ${res.username} (${res.check_attributes_count} check / ${res.reply_attributes_count} reply attributes).`
+            );
+          }}
+        />
       </div>
     </PermissionGate>
   );

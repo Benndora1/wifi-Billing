@@ -1100,12 +1100,16 @@ def test_pesapal_gateway_readiness_rotation_and_production_gate(
     )
     assert prod_ck_blocked.status_code == 403
 
-    # Explicitly grant SaaS production approval via settings override -> PRODUCTION_READY.
+    # Grant SaaS production approval via settings override -> register IPN -> PRODUCTION_READY.
     approved_settings = m133_env["settings"].model_copy(
         update={"pesapal_production_saas_approval_granted": True}
     )
     app.dependency_overrides[get_settings] = lambda: approved_settings
     try:
+        prod_ipn_ok = client.post(
+            f"/api/v1/payments/pesapal/gateways/{prod_gw_id}/register-ipn", headers=hdr_a
+        )
+        assert prod_ipn_ok.status_code == 200
         r_prod_ok = client.get(
             f"/api/v1/payments/pesapal/gateways/{prod_gw_id}/readiness", headers=hdr_a
         )

@@ -120,6 +120,7 @@ export function isSafePesapalRedirectUrl(rawUrl: string | null): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:") return false;
+    if (parsed.port !== "" && parsed.port !== "443") return false;
     if (parsed.username || parsed.password) return false;
     return ALLOWED_PESAPAL_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {
@@ -163,6 +164,26 @@ export function normalizePhoneToE164(raw: string): string | null {
   }
 
   return /^\+[1-9]\d{6,14}$/.test(candidate) ? candidate : null;
+}
+
+/**
+ * Build a safe `tel:` href from a tenant-configured E.164 support phone number.
+ * Returns null if the number is missing or invalid.
+ */
+export function buildSafeTelHref(rawPhone: string | null | undefined): string | null {
+  if (!rawPhone) return null;
+  const e164 = normalizePhoneToE164(rawPhone);
+  return e164 ? `tel:${e164}` : null;
+}
+
+/**
+ * Build a safe WhatsApp `https://wa.me/<digits>` href from a valid E.164 support number.
+ * Returns null if the number is missing or invalid.
+ */
+export function buildSafeWhatsAppHref(rawPhone: string | null | undefined): string | null {
+  if (!rawPhone) return null;
+  const e164 = normalizePhoneToE164(rawPhone);
+  return e164 ? `https://wa.me/${e164.slice(1)}` : null;
 }
 
 export function generateOpaqueIdempotencyKey(prefix: string): string {

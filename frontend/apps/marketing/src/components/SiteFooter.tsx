@@ -14,8 +14,9 @@ export function SiteFooter() {
               <span className="text-lg font-bold tracking-tight">WiFlow</span>
             </Link>
             <p className="mt-3 max-w-md text-sm leading-relaxed text-slate-400">
-              Multi-tenant Wi-Fi billing, M-Pesa checkout, MikroTik and FreeRADIUS automation,
-              financial reconciliation, and NOC operations in one unified platform for modern ISPs.
+              Multi-tenant Wi-Fi billing, M-Pesa and Pesapal checkout, MikroTik and FreeRADIUS
+              automation, financial reconciliation, and NOC operations in one unified platform for
+              modern ISPs.
             </p>
           </div>
 
@@ -49,7 +50,7 @@ export function SiteFooter() {
 
           <div>
             <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-              Commercial
+              Commercial &amp; Trust
             </h2>
             <ul className="mt-3 space-y-2 text-sm">
               <li>
@@ -63,8 +64,18 @@ export function SiteFooter() {
                 </Link>
               </li>
               <li>
-                <Link href="/contact" className="text-slate-400 transition hover:text-white">
-                  Contact Sales
+                <Link href="/security" className="text-slate-400 transition hover:text-white">
+                  Security &amp; Isolation
+                </Link>
+              </li>
+              <li>
+                <Link href="/privacy" className="text-slate-400 transition hover:text-white">
+                  Privacy Policy
+                </Link>
+              </li>
+              <li>
+                <Link href="/terms" className="text-slate-400 transition hover:text-white">
+                  Terms of Service
                 </Link>
               </li>
             </ul>

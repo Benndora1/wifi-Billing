@@ -9,14 +9,29 @@ import type {
   PaymentReconciliation,
   PaymentRecord,
   PaymentRefund,
+  PesapalGatewayReadiness,
+  PesapalOperationsSummary,
+  PesapalVerificationJob,
 } from "@wiflow/types";
-import { AlertTriangle, Copy, CreditCard, Plus, RefreshCw, Send } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  Copy,
+  CreditCard,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
+  AlertBannerStrip,
   ConfirmDialog,
   DataTable,
   ErrorBanner,
+  KpiCard,
   Modal,
   PageHeader,
   PermissionGate,
@@ -27,19 +42,31 @@ import {
 } from "@/components/ui";
 import { useAuth } from "@/context/auth-context";
 import {
+  getPesapalOperationsSummary,
   initiateStkPush,
   listGatewayAccounts,
   listPaymentAllocations,
   listPaymentOutbox,
   listPaymentReconciliations,
   listPayments,
+  listPesapalReversals,
+  listPesapalVerificationJobs,
   recordManualReconciliation,
   recordPaymentRefund,
   registerGatewayAccount,
 } from "@/lib/api/payments";
 import { createAllocatedRefund } from "@/lib/api/subscriptions";
+import { PAYMENTS_ROUTE_PERMISSIONS } from "@/lib/navigation";
 
-type PaymentsTab = "ledger" | "reconciliations" | "gateways" | "outbox";
+import {
+  PesapalReadinessModal,
+  RegisterPesapalGatewayModal,
+  RotatePesapalCredentialsModal,
+} from "./PesapalGatewayModals";
+import { PesapalOpsPanel } from "./PesapalOpsPanel";
+import { ReconciliationReviewModal } from "./ReconciliationReviewModal";
+
+type PaymentsTab = "ledger" | "pesapal" | "reconciliations" | "gateways" | "outbox";
 
 function generateIdempotencyKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -66,7 +93,19 @@ export default function PaymentsPage() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const [search, setSearch] = useState("");
+  const [providerFilter, setProviderFilter] = useState("ALL");
   const [settlementFilter, setSettlementFilter] = useState("ALL");
+  const [reconStatusFilter, setReconStatusFilter] = useState("ALL");
+
+  // Pesapal Operations & Gateway Management state (M14.3)
+  const [pesapalSummary, setPesapalSummary] = useState<PesapalOperationsSummary | null>(null);
+  const [verificationJobs, setVerificationJobs] = useState<PesapalVerificationJob[]>([]);
+  const [reversals, setReversals] = useState<PaymentRefund[]>([]);
+  const [jobStatusFilter, setJobStatusFilter] = useState("ALL");
+  const [pesapalGwOpen, setPesapalGwOpen] = useState(false);
+  const [readinessGateway, setReadinessGateway] = useState<GatewayAccount | null>(null);
+  const [rotateGateway, setRotateGateway] = useState<GatewayAccount | null>(null);
+  const [reviewRecon, setReviewRecon] = useState<PaymentReconciliation | null>(null);
 
   // Payment Detail + Allocations + Refund workflow
   const [selectedPayment, setSelectedPayment] = useState<PaymentRecord | null>(null);
@@ -125,15 +164,23 @@ export default function PaymentsPage() {
   const [reconError, setReconError] = useState<string | null>(null);
   const [reconSubmitting, setReconSubmitting] = useState(false);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (nextJobStatus?: string) => {
+    if (!canRead) return;
+    const effectiveJobStatus = nextJobStatus ?? jobStatusFilter;
     setLoading(true);
     setError(null);
-    const [payRes, reconRes, gwRes, outboxRes] = await Promise.all([
-      listPayments(),
-      listPaymentReconciliations(),
-      listGatewayAccounts(),
-      listPaymentOutbox(),
-    ]);
+    const [payRes, reconRes, gwRes, outboxRes, pesapalSumRes, jobsRes, revRes] =
+      await Promise.all([
+        listPayments(),
+        listPaymentReconciliations(),
+        listGatewayAccounts(),
+        listPaymentOutbox(),
+        getPesapalOperationsSummary(),
+        listPesapalVerificationJobs({
+          status: effectiveJobStatus !== "ALL" ? effectiveJobStatus : undefined,
+        }),
+        listPesapalReversals(),
+      ]);
     setLoading(false);
 
     const errs: string[] = [];
@@ -149,25 +196,36 @@ export default function PaymentsPage() {
     if (outboxRes.ok && outboxRes.data) setOutbox(outboxRes.data);
     else errs.push(outboxRes.error || "Unable to load payment outbox.");
 
+    if (pesapalSumRes?.ok && pesapalSumRes.data) setPesapalSummary(pesapalSumRes.data);
+    if (jobsRes?.ok && jobsRes.data) setVerificationJobs(jobsRes.data);
+    if (revRes?.ok && revRes.data) setReversals(revRes.data);
+
     if (errs.length > 0) setError(errs.join(" · "));
-  }, []);
+  }, [canRead, jobStatusFilter]);
 
   useEffect(() => {
     if (!canRead) return;
     let active = true;
     async function init() {
-      const [payRes, reconRes, gwRes, outboxRes] = await Promise.all([
-        listPayments(),
-        listPaymentReconciliations(),
-        listGatewayAccounts(),
-        listPaymentOutbox(),
-      ]);
+      const [payRes, reconRes, gwRes, outboxRes, pesapalSumRes, jobsRes, revRes] =
+        await Promise.all([
+          listPayments(),
+          listPaymentReconciliations(),
+          listGatewayAccounts(),
+          listPaymentOutbox(),
+          getPesapalOperationsSummary(),
+          listPesapalVerificationJobs(),
+          listPesapalReversals(),
+        ]);
       if (!active) return;
       setLoading(false);
       if (payRes.ok && payRes.data) setPayments(payRes.data);
       if (reconRes.ok && reconRes.data) setReconciliations(reconRes.data);
       if (gwRes.ok && gwRes.data) setGateways(gwRes.data);
       if (outboxRes.ok && outboxRes.data) setOutbox(outboxRes.data);
+      if (pesapalSumRes?.ok && pesapalSumRes.data) setPesapalSummary(pesapalSumRes.data);
+      if (jobsRes?.ok && jobsRes.data) setVerificationJobs(jobsRes.data);
+      if (revRes?.ok && revRes.data) setReversals(revRes.data);
       const firstErr =
         (!payRes.ok && payRes.error) ||
         (!reconRes.ok && reconRes.error) ||
@@ -182,19 +240,79 @@ export default function PaymentsPage() {
     };
   }, [canRead]);
 
+  async function handleJobStatusFilterChange(nextStatus: string) {
+    setJobStatusFilter(nextStatus);
+    if (!canRead) return;
+    const res = await listPesapalVerificationJobs({
+      status: nextStatus !== "ALL" ? nextStatus : undefined,
+    });
+    if (res?.ok && res.data) {
+      setVerificationJobs(res.data);
+    }
+  }
+
+  const providerOptions = useMemo(() => {
+    const codes = new Set<string>(["MPESA_DARAJA", "PESAPAL_V3"]);
+    payments.forEach((p) => {
+      if (p.provider_code) codes.add(p.provider_code);
+    });
+    return Array.from(codes);
+  }, [payments]);
+
   const filteredPayments = useMemo(() => {
     const q = search.trim().toLowerCase();
     return payments.filter((p) => {
+      if (providerFilter !== "ALL" && p.provider_code !== providerFilter) return false;
       if (settlementFilter !== "ALL" && p.settlement_status !== settlementFilter) return false;
       if (!q) return true;
       return (
         p.provider_transaction_ref.toLowerCase().includes(q) ||
         (p.callback_receipt_number || "").toLowerCase().includes(q) ||
         (p.payer_phone_e164 || "").toLowerCase().includes(q) ||
+        p.provider_code.toLowerCase().includes(q) ||
         p.id.toLowerCase().includes(q)
       );
     });
-  }, [payments, search, settlementFilter]);
+  }, [payments, search, providerFilter, settlementFilter]);
+
+  const filteredReconciliations = useMemo(() => {
+    if (reconStatusFilter === "ALL") return reconciliations;
+    return reconciliations.filter((r) => r.status === reconStatusFilter);
+  }, [reconciliations, reconStatusFilter]);
+
+  const readinessByGatewayId = useMemo(() => {
+    const map = new Map<string, PesapalGatewayReadiness>();
+    for (const g of pesapalSummary?.gateways ?? []) {
+      map.set(g.gateway_account_id, g);
+    }
+    return map;
+  }, [pesapalSummary]);
+
+  const kpiStats = useMemo(() => {
+    const settledCount = payments.filter((p) => p.settlement_status === "SETTLED").length;
+    const mpesaCount = payments.filter((p) => p.provider_code.includes("MPESA")).length;
+    const pesapalCount = payments.filter((p) => p.provider_code.includes("PESAPAL")).length;
+    const openRecons = reconciliations.filter(
+      (r) => r.status === "OPEN" || r.status === "INVESTIGATING"
+    ).length;
+    const pendingJobs =
+      (pesapalSummary?.verification_jobs.PENDING ?? 0) +
+      (pesapalSummary?.verification_jobs.RUNNING ?? 0);
+    const failedJobs =
+      (pesapalSummary?.verification_jobs.FAILED ?? 0) +
+      (pesapalSummary?.verification_jobs.DEAD_LETTER ?? 0) +
+      (pesapalSummary?.verification_jobs.stale_running ?? 0);
+    const reversalsCount = pesapalSummary?.provider_reversals_count ?? reversals.length;
+    return {
+      settledCount,
+      mpesaCount,
+      pesapalCount,
+      openRecons,
+      pendingJobs,
+      failedJobs,
+      reversalsCount,
+    };
+  }, [payments, reconciliations, pesapalSummary, reversals]);
 
   async function inspectPayment(payment: PaymentRecord) {
     setSelectedPayment(payment);
@@ -289,7 +407,10 @@ export default function PaymentsPage() {
     setStkAmbiguous(false);
     setStkResult(null);
     setStkCurrency(defaultCurrency);
-    if (!stkGatewayId && gateways[0]) setStkGatewayId(gateways[0].id);
+    const firstDaraja = gateways.find(
+      (g) => g.is_active && g.provider_code === "MPESA_DARAJA"
+    );
+    if (!stkGatewayId && firstDaraja) setStkGatewayId(firstDaraja.id);
     // Generate a fresh Idempotency-Key ONLY for a genuinely new payment attempt.
     setStkIdempotencyKey(generateIdempotencyKey());
     setStkOpen(true);
@@ -402,10 +523,10 @@ export default function PaymentsPage() {
       header: "Transaction Reference",
       render: (p) => (
         <div>
-          <p className="font-mono text-xs font-medium text-slate-900">
+          <p className="font-mono text-xs font-medium text-ink-primary">
             {p.provider_transaction_ref}
           </p>
-          <p className="text-[11px] text-slate-500">
+          <p className="text-[11px] text-ink-muted">
             {p.payer_phone_e164 || "—"} · {p.provider_code}
           </p>
         </div>
@@ -416,7 +537,7 @@ export default function PaymentsPage() {
       header: "Amount",
       align: "right",
       render: (p) => (
-        <span className="font-semibold text-slate-900">
+        <span className="font-semibold text-ink-primary">
           {p.currency_code} {p.amount}
         </span>
       ),
@@ -436,14 +557,22 @@ export default function PaymentsPage() {
       key: "verification",
       header: "Receipt Verification",
       render: (p) => (
-        <StatusBadge label={p.receipt_verification_status} tone="neutral" />
+        <StatusBadge
+          label={p.receipt_verification_status}
+          tone={
+            p.receipt_verification_status.includes("VERIFIED") &&
+            !p.receipt_verification_status.includes("UNVERIFIED")
+              ? "success"
+              : "neutral"
+          }
+        />
       ),
     },
     {
       key: "received",
       header: "Received",
       render: (p) => (
-        <span className="text-xs text-slate-500">
+        <span className="text-xs text-ink-muted">
           {new Date(p.received_at).toLocaleString()}
         </span>
       ),
@@ -456,7 +585,7 @@ export default function PaymentsPage() {
         <button
           type="button"
           onClick={() => void inspectPayment(p)}
-          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          className="rounded-lg border border-border-strong bg-surface-card px-2.5 py-1 text-xs font-medium text-ink-primary hover:bg-surface-hover"
         >
           Inspect
         </button>
@@ -470,8 +599,8 @@ export default function PaymentsPage() {
       header: "Reconciliation",
       render: (r) => (
         <div>
-          <p className="font-medium text-slate-900">{r.reconciliation_type}</p>
-          <p className="max-w-xs truncate text-xs text-slate-500">{r.reason}</p>
+          <p className="font-medium text-ink-primary">{r.reconciliation_type}</p>
+          <p className="max-w-xs truncate text-xs text-ink-muted">{r.reason}</p>
         </div>
       ),
     },
@@ -485,7 +614,7 @@ export default function PaymentsPage() {
       header: "Discrepancy",
       align: "right",
       render: (r) => (
-        <span className="font-mono text-xs">
+        <span className="font-mono text-xs text-ink-primary">
           {r.discrepancy_amount !== null ? `${r.currency_code} ${r.discrepancy_amount}` : "—"}
         </span>
       ),
@@ -494,23 +623,48 @@ export default function PaymentsPage() {
       key: "created",
       header: "Recorded",
       render: (r) => (
-        <span className="text-xs text-slate-500">{new Date(r.created_at).toLocaleString()}</span>
+        <span className="text-xs text-ink-muted">{new Date(r.created_at).toLocaleString()}</span>
+      ),
+    },
+    {
+      key: "actions",
+      header: "Action",
+      align: "right",
+      render: (r) => (
+        <button
+          type="button"
+          onClick={() => setReviewRecon(r)}
+          className="rounded-lg border border-border-strong bg-surface-card px-2.5 py-1 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+        >
+          {canReconcile ? "Review" : "View"}
+        </button>
       ),
     },
   ];
 
   const gatewayColumns: DataTableColumn<GatewayAccount>[] = [
     {
-      key: "shortcode",
-      header: "Shortcode",
-      render: (g) => (
-        <div>
-          <p className="font-mono font-medium text-slate-900">{g.shortcode}</p>
-          <p className="text-xs text-slate-500">
-            {g.provider_code} · {g.shortcode_type}
-          </p>
-        </div>
-      ),
+      key: "provider",
+      header: "Provider / Identifier",
+      render: (g) => {
+        const isPesapal = g.provider_code.toUpperCase().includes("PESAPAL");
+        const branch =
+          typeof g.provider_config_json?.branch === "string"
+            ? g.provider_config_json.branch
+            : null;
+        return (
+          <div>
+            <p className="font-mono font-medium text-ink-primary">
+              {g.shortcode || branch || g.provider_code}
+            </p>
+            <p className="text-xs text-ink-muted">
+              {g.provider_code}
+              {g.shortcode_type ? ` · ${g.shortcode_type}` : ""}
+              {isPesapal ? ` · ${g.callback_base_url}` : ""}
+            </p>
+          </div>
+        );
+      },
     },
     {
       key: "env",
@@ -523,21 +677,74 @@ export default function PaymentsPage() {
       ),
     },
     {
-      key: "active",
-      header: "Status",
-      render: (g) => (
-        <StatusBadge
-          label={g.is_active ? "ACTIVE" : "INACTIVE"}
-          tone={g.is_active ? "success" : "neutral"}
-          dot
-        />
-      ),
+      key: "readiness",
+      header: "Status / Readiness",
+      render: (g) => {
+        const readiness = readinessByGatewayId.get(g.id);
+        if (readiness) {
+          return (
+            <StatusBadge
+              label={readiness.status}
+              tone={
+                readiness.checkout_allowed
+                  ? "success"
+                  : readiness.status === "PRODUCTION_PENDING_APPROVAL"
+                    ? "warning"
+                    : "danger"
+              }
+              dot
+            />
+          );
+        }
+        return (
+          <StatusBadge
+            label={g.is_active ? "ACTIVE" : "INACTIVE"}
+            tone={g.is_active ? "success" : "neutral"}
+            dot
+          />
+        );
+      },
     },
     {
       key: "keyVersion",
       header: "Key Version",
       align: "center",
-      render: (g) => <span className="font-mono text-xs">v{g.key_version}</span>,
+      render: (g) => <span className="font-mono text-xs text-ink-secondary">v{g.key_version}</span>,
+    },
+    {
+      key: "actions",
+      header: "Operations",
+      align: "right",
+      render: (g) => {
+        const isPesapal = g.provider_code.toUpperCase().includes("PESAPAL");
+        if (!isPesapal) {
+          return <span className="text-xs text-ink-muted">Daraja</span>;
+        }
+        return (
+          <div className="flex items-center justify-end gap-1.5">
+            {canRead && (
+              <button
+                type="button"
+                onClick={() => setReadinessGateway(g)}
+                className="inline-flex items-center gap-1 rounded-lg border border-border-strong bg-surface-card px-2.5 py-1 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                Readiness
+              </button>
+            )}
+            {canManage && (
+              <button
+                type="button"
+                onClick={() => setRotateGateway(g)}
+                className="inline-flex items-center gap-1 rounded-lg border border-border-strong bg-surface-card px-2.5 py-1 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+              >
+                <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                Rotate Keys
+              </button>
+            )}
+          </div>
+        );
+      },
     },
   ];
 
@@ -545,7 +752,7 @@ export default function PaymentsPage() {
     {
       key: "event",
       header: "Event Type",
-      render: (o) => <span className="font-mono text-xs font-medium">{o.event_type}</span>,
+      render: (o) => <span className="font-mono text-xs font-medium text-ink-primary">{o.event_type}</span>,
     },
     {
       key: "status",
@@ -556,42 +763,44 @@ export default function PaymentsPage() {
       key: "attempts",
       header: "Attempts",
       align: "center",
-      render: (o) => <span className="font-mono text-xs">{o.attempts}</span>,
+      render: (o) => <span className="font-mono text-xs text-ink-secondary">{o.attempts}</span>,
     },
     {
       key: "created",
       header: "Created",
       render: (o) => (
-        <span className="text-xs text-slate-500">{new Date(o.created_at).toLocaleString()}</span>
+        <span className="text-xs text-ink-muted">{new Date(o.created_at).toLocaleString()}</span>
       ),
     },
   ];
 
   return (
     <PermissionGate
-      anyOf={["payments.read", "payments.manage", "payments.refund", "payments.reconcile"]}
+      anyOf={[...PAYMENTS_ROUTE_PERMISSIONS]}
       showForbidden
     >
       <div className="space-y-6">
         <PageHeader
-          eyebrow="Financial Ledger"
-          title="Payments, M-Pesa & Reconciliations"
-          description="Immutable payment ledger, allocation inspection, idempotent STK Push, refunds, and manual reconciliations."
+          eyebrow="Financial Ledger & Gateway Operations"
+          title="Payments, M-Pesa & Pesapal"
+          description="Immutable payment ledger, M-Pesa Daraja & Pesapal v3 gateways, authoritative verification jobs, reversals, and reconciliations."
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void loadAll()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                Refresh
-              </button>
+              {canRead && (
+                <button
+                  type="button"
+                  onClick={() => void loadAll()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-surface-card px-3 py-2 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Refresh
+                </button>
+              )}
               {canManage && (
                 <button
                   type="button"
                   onClick={openNewStkPushModal}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-brand-700"
                 >
                   <Send className="h-3.5 w-3.5" aria-hidden="true" />
                   Initiate STK Push
@@ -605,24 +814,34 @@ export default function PaymentsPage() {
                     setReconCurrency(defaultCurrency);
                     setReconOpen(true);
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-surface-card px-3 py-2 text-xs font-medium text-ink-primary hover:bg-surface-hover"
                 >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   Manual Reconciliation
                 </button>
               )}
               {canManage && activeTab === "gateways" && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGwError(null);
-                    setGwOpen(true);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  <CreditCard className="h-3.5 w-3.5" aria-hidden="true" />
-                  Register Gateway
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGwError(null);
+                      setGwOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-surface-card px-3 py-2 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+                  >
+                    <CreditCard className="h-3.5 w-3.5" aria-hidden="true" />
+                    Register Gateway
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPesapalGwOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3 py-2 text-xs font-medium text-white hover:bg-brand-700"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Register Pesapal Gateway
+                  </button>
+                </>
               )}
             </div>
           }
@@ -630,20 +849,80 @@ export default function PaymentsPage() {
 
         {error && <ErrorBanner message={error} onRetry={() => void loadAll()} />}
         {notice && (
-          <div
-            role="status"
-            className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800"
-          >
-            {notice}
+          <AlertBannerStrip
+            variant="success"
+            title={notice}
+            onDismiss={() => setNotice(null)}
+          />
+        )}
+
+        {!canRead && (
+          <AlertBannerStrip
+            variant="info"
+            title="Limited payment ledger visibility"
+            description="Your role grants specialized payment actions without payments.read. Ledger listings are hidden; authorized actions remain available."
+          />
+        )}
+
+        {/* Payment Overview KPI Strip */}
+        {canRead && (
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <KpiCard
+              title="Settled Payments"
+              value={kpiStats.settledCount}
+              subtitle={`${payments.length} total immutable ledger records`}
+              icon={<CreditCard className="h-4 w-4" aria-hidden="true" />}
+              loading={loading && payments.length === 0}
+            />
+            <KpiCard
+              title="Provider Mix"
+              value={`${kpiStats.mpesaCount} / ${kpiStats.pesapalCount}`}
+              subtitle="M-Pesa Daraja / Pesapal v3 transactions"
+              icon={<Activity className="h-4 w-4" aria-hidden="true" />}
+              loading={loading && payments.length === 0}
+            />
+            <KpiCard
+              title="Open Reconciliations"
+              value={kpiStats.openRecons}
+              subtitle={`${reconciliations.length} total reconciliation findings`}
+              badge={
+                kpiStats.openRecons > 0
+                  ? { label: "Action needed", tone: "warning" }
+                  : { label: "Clear", tone: "success" }
+              }
+              icon={<ShieldCheck className="h-4 w-4" aria-hidden="true" />}
+              loading={loading && reconciliations.length === 0}
+            />
+            <KpiCard
+              title="Pesapal Queue & Reversals"
+              value={`${kpiStats.pendingJobs} / ${kpiStats.reversalsCount}`}
+              subtitle={
+                kpiStats.failedJobs > 0
+                  ? `${kpiStats.failedJobs} failed/stale verification jobs`
+                  : "Pending jobs / provider reversals"
+              }
+              badge={
+                kpiStats.failedJobs > 0 || kpiStats.reversalsCount > 0
+                  ? { label: "Inspect", tone: "danger" }
+                  : undefined
+              }
+              icon={<AlertTriangle className="h-4 w-4" aria-hidden="true" />}
+              loading={loading && !pesapalSummary}
+            />
           </div>
         )}
 
-        <div role="tablist" aria-label="Payment sections" className="flex flex-wrap gap-2 border-b border-slate-200">
+        <div
+          role="tablist"
+          aria-label="Payment sections"
+          className="flex flex-wrap gap-2 border-b border-border-subtle"
+        >
           {(
             [
               ["ledger", `Payment Ledger (${payments.length})`],
+              ["pesapal", `Pesapal Ops (${verificationJobs.length})`],
               ["reconciliations", `Reconciliations (${reconciliations.length})`],
-              ["gateways", `M-Pesa Gateways (${gateways.length})`],
+              ["gateways", `Gateways (${gateways.length})`],
               ["outbox", `Outbox (${outbox.length})`],
             ] as const
           ).map(([key, label]) => (
@@ -655,8 +934,8 @@ export default function PaymentsPage() {
               onClick={() => setActiveTab(key)}
               className={`border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
                 activeTab === key
-                  ? "border-sky-600 text-sky-700"
-                  : "border-transparent text-slate-600 hover:text-slate-900"
+                  ? "border-brand-600 text-brand-600 dark:border-brand-500 dark:text-brand-500"
+                  : "border-transparent text-ink-secondary hover:text-ink-primary"
               }`}
             >
               {label}
@@ -669,8 +948,21 @@ export default function PaymentsPage() {
             <SearchFilterBar
               searchValue={search}
               onSearchChange={setSearch}
-              searchPlaceholder="Search by M-Pesa ref, receipt, phone, or payment ID..."
+              searchPlaceholder="Search by provider ref, receipt, phone, or payment ID..."
               filters={[
+                {
+                  id: "provider",
+                  label: "Filter by payment provider",
+                  value: providerFilter,
+                  onChange: setProviderFilter,
+                  options: [
+                    { label: "All providers", value: "ALL" },
+                    ...providerOptions.map((code) => ({
+                      label: code,
+                      value: code,
+                    })),
+                  ],
+                },
                 {
                   id: "settlement",
                   label: "Filter by settlement status",
@@ -685,9 +977,12 @@ export default function PaymentsPage() {
                   ],
                 },
               ]}
-              hasActiveFilters={Boolean(search || settlementFilter !== "ALL")}
+              hasActiveFilters={Boolean(
+                search || providerFilter !== "ALL" || settlementFilter !== "ALL"
+              )}
               onReset={() => {
                 setSearch("");
+                setProviderFilter("ALL");
                 setSettlementFilter("ALL");
               }}
             />
@@ -698,22 +993,56 @@ export default function PaymentsPage() {
               rowKey={(p) => p.id}
               loading={loading}
               emptyTitle="No payments recorded"
-              emptyDescription="Settled M-Pesa payments appear here as immutable ledger entries."
+              emptyDescription="Settled M-Pesa and Pesapal payments appear here as immutable ledger entries."
               caption="Immutable payment ledger"
             />
           </div>
         )}
 
-        {activeTab === "reconciliations" && (
-          <DataTable
-            columns={reconColumns}
-            rows={reconciliations}
-            rowKey={(r) => r.id}
+        {activeTab === "pesapal" && (
+          <PesapalOpsPanel
+            summary={pesapalSummary}
+            verificationJobs={verificationJobs}
+            reversals={reversals}
             loading={loading}
-            emptyTitle="No payment reconciliations"
-            emptyDescription="Manual and automated Daraja status reconciliations appear here."
-            caption="Payment reconciliations"
+            jobStatusFilter={jobStatusFilter}
+            onJobStatusFilterChange={(next) => void handleJobStatusFilterChange(next)}
+            onRefresh={() => void loadAll()}
           />
+        )}
+
+        {activeTab === "reconciliations" && (
+          <div className="space-y-4">
+            <SearchFilterBar
+              filters={[
+                {
+                  id: "recon-status",
+                  label: "Filter reconciliations by status",
+                  value: reconStatusFilter,
+                  onChange: setReconStatusFilter,
+                  options: [
+                    { label: "All reconciliation statuses", value: "ALL" },
+                    { label: "Open", value: "OPEN" },
+                    { label: "Investigating", value: "INVESTIGATING" },
+                    { label: "Resolved", value: "RESOLVED" },
+                    { label: "Dismissed", value: "DISMISSED" },
+                    { label: "Disputed", value: "DISPUTED" },
+                  ],
+                },
+              ]}
+              hasActiveFilters={reconStatusFilter !== "ALL"}
+              onReset={() => setReconStatusFilter("ALL")}
+            />
+            <DataTable
+              columns={reconColumns}
+              rows={filteredReconciliations}
+              rowKey={(r) => r.id}
+              loading={loading}
+              emptyTitle="No payment reconciliations"
+              emptyDescription="Manual and automated M-Pesa/Pesapal status reconciliations appear here."
+              caption="Payment reconciliations"
+            />
+          </div>
         )}
 
         {activeTab === "gateways" && (
@@ -722,9 +1051,9 @@ export default function PaymentsPage() {
             rows={gateways}
             rowKey={(g) => g.id}
             loading={loading}
-            emptyTitle="No M-Pesa gateways configured"
-            emptyDescription="Register a Daraja Paybill or Till gateway account to enable STK Push."
-            caption="M-Pesa gateway accounts"
+            emptyTitle="No payment gateways configured"
+            emptyDescription="Register an M-Pesa Daraja or Pesapal API 3.0 gateway account to accept payments."
+            caption="Payment gateway accounts"
           />
         )}
 
@@ -806,31 +1135,196 @@ export default function PaymentsPage() {
             </div>
           )}
 
+          {/* Payment Lifecycle, Verification & Reconciliation Context (M14.3) */}
+          {selectedPayment && (() => {
+            const linkedGateway = gateways.find(
+              (g) => g.id === selectedPayment.gateway_account_id
+            );
+            const linkedRecons = reconciliations.filter(
+              (r) =>
+                r.payment_id === selectedPayment.id ||
+                (selectedPayment.payment_intent_id !== null &&
+                  r.payment_intent_id === selectedPayment.payment_intent_id)
+            );
+            const linkedJobs = selectedPayment.payment_intent_id
+              ? verificationJobs.filter(
+                  (j) => j.payment_intent_id === selectedPayment.payment_intent_id
+                )
+              : [];
+            const linkedReversals = reversals.filter(
+              (rev) => rev.payment_id === selectedPayment.id
+            );
+
+            return (
+              <section
+                aria-label="Payment lifecycle summary"
+                className="mb-5 space-y-3 rounded-xl border border-border-subtle bg-surface-subtle p-4 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+                    Lifecycle &amp; Verification State
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <StatusBadge
+                      label={selectedPayment.settlement_status}
+                      tone={toneForStatus(selectedPayment.settlement_status)}
+                      dot
+                    />
+                    <StatusBadge
+                      label={selectedPayment.receipt_verification_status}
+                      tone={
+                        selectedPayment.receipt_verification_status.includes("VERIFIED") &&
+                        !selectedPayment.receipt_verification_status.includes("UNVERIFIED")
+                          ? "success"
+                          : "neutral"
+                      }
+                    />
+                  </div>
+                </div>
+
+                <dl className="grid gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <dt className="text-ink-muted">Provider &amp; Channel</dt>
+                    <dd className="mt-0.5 font-medium text-ink-primary">
+                      {selectedPayment.provider_code}
+                      {linkedGateway ? ` (${linkedGateway.environment})` : ""}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-muted">Provider Reference</dt>
+                    <dd className="mt-0.5 font-mono text-ink-primary">
+                      {selectedPayment.provider_transaction_ref}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-muted">Callback Receipt</dt>
+                    <dd className="mt-0.5 font-mono text-ink-primary">
+                      {selectedPayment.callback_receipt_number || "—"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-muted">Payer Contact</dt>
+                    <dd className="mt-0.5 text-ink-primary">
+                      {selectedPayment.payer_phone_e164 || "—"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-muted">Payment Intent ID</dt>
+                    <dd className="mt-0.5 font-mono text-ink-secondary">
+                      {selectedPayment.payment_intent_id || "—"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-muted">Received / Settled At</dt>
+                    <dd className="mt-0.5 text-ink-secondary">
+                      {new Date(selectedPayment.received_at).toLocaleString()}
+                    </dd>
+                  </div>
+                </dl>
+
+                {linkedJobs.length > 0 && (
+                  <div className="border-t border-border-subtle pt-2.5">
+                    <p className="font-medium text-ink-primary">
+                      Verification Jobs ({linkedJobs.length})
+                    </p>
+                    <ul className="mt-1.5 space-y-1">
+                      {linkedJobs.map((job) => (
+                        <li
+                          key={job.id}
+                          className="flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span className="font-mono text-[11px] text-ink-secondary">
+                            {job.provider_checkout_id} · {job.attempts}/{job.max_attempts} attempts
+                          </span>
+                          <StatusBadge
+                            label={job.last_provider_status || job.status}
+                            tone={toneForStatus(job.status)}
+                          />
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {linkedRecons.length > 0 && (
+                  <div className="border-t border-border-subtle pt-2.5">
+                    <p className="font-medium text-ink-primary">
+                      Reconciliation Issues ({linkedRecons.length})
+                    </p>
+                    <ul className="mt-1.5 space-y-1.5">
+                      {linkedRecons.map((rec) => (
+                        <li
+                          key={rec.id}
+                          className="flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span className="truncate text-ink-secondary">
+                            {rec.reconciliation_type}: {rec.reason}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <StatusBadge
+                              label={rec.status}
+                              tone={toneForStatus(rec.status)}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedPayment(null);
+                                setReviewRecon(rec);
+                              }}
+                              className="rounded border border-border-strong bg-surface-card px-2 py-0.5 text-[11px] font-medium text-ink-primary hover:bg-surface-hover"
+                            >
+                              Inspect
+                            </button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {linkedReversals.length > 0 && (
+                  <div className="border-t border-border-subtle pt-2.5">
+                    <p className="font-medium text-[var(--wf-status-danger-fg)]">
+                      Provider Reversals ({linkedReversals.length})
+                    </p>
+                    <ul className="mt-1 space-y-1">
+                      {linkedReversals.map((rev) => (
+                        <li key={rev.id} className="text-ink-secondary">
+                          {rev.currency_code} {rev.amount} — {rev.reason}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </section>
+            );
+          })()}
+
           {/* Immutable Allocations */}
           <section className="space-y-2">
-            <h3 className="text-sm font-semibold text-slate-900">
+            <h3 className="text-sm font-semibold text-ink-primary">
               Payment Allocations ({allocations.length})
             </h3>
             {allocLoading ? (
-              <p className="text-xs text-slate-500">Loading allocations...</p>
+              <p className="text-xs text-ink-muted">Loading allocations...</p>
             ) : allocations.length === 0 ? (
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-ink-muted">
                 No subscription allocations recorded for this payment.
               </p>
             ) : (
-              <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+              <div className="divide-y divide-border-subtle rounded-lg border border-border-subtle bg-surface-card">
                 {allocations.map((a) => (
                   <div
                     key={a.id}
                     className="flex items-center justify-between px-3 py-2 text-xs"
                   >
                     <div>
-                      <p className="font-medium text-slate-900">{a.allocation_type}</p>
-                      <p className="font-mono text-slate-500">
+                      <p className="font-medium text-ink-primary">{a.allocation_type}</p>
+                      <p className="font-mono text-ink-muted">
                         {a.target_resource_type || "ledger"}: {a.target_resource_id || a.id.slice(0, 8)}
                       </p>
                     </div>
-                    <span className="font-semibold text-slate-900">
+                    <span className="font-semibold text-ink-primary">
                       {a.currency_code} {a.amount}
                     </span>
                   </div>
@@ -1039,7 +1533,7 @@ export default function PaymentsPage() {
                 >
                   <option value="">Select gateway...</option>
                   {gateways
-                    .filter((g) => g.is_active)
+                    .filter((g) => g.is_active && g.provider_code === "MPESA_DARAJA")
                     .map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.shortcode} ({g.environment})
@@ -1278,20 +1772,20 @@ export default function PaymentsPage() {
         {/* One-Time Gateway Callback URL Modal (ephemeral) */}
         <Modal
           open={oneTimeCallbackUrl !== null}
-          title="One-Time Daraja Callback URL"
+          title="One-Time Gateway Callback URL"
           description="Copy this callback URL now. Its embedded secret is hashed on the server and cleared when you close this modal."
           onClose={() => setOneTimeCallbackUrl(null)}
         >
           {oneTimeCallbackUrl && (
             <div className="space-y-4">
-              <div className="break-all rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs text-slate-800">
+              <div className="break-all rounded-lg border border-border-subtle bg-surface-subtle p-3 font-mono text-xs text-ink-primary">
                 {oneTimeCallbackUrl}
               </div>
-              <div className="flex justify-end">
+              <div className="flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => void navigator.clipboard?.writeText(oneTimeCallbackUrl)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-brand-700"
                 >
                   <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                   Copy URL
@@ -1379,6 +1873,50 @@ export default function PaymentsPage() {
             </div>
           </form>
         </Modal>
+
+        {/* Pesapal Gateway Onboarding, Readiness, Credential Rotation & Reconciliation Review (M14.3) */}
+        <RegisterPesapalGatewayModal
+          open={pesapalGwOpen}
+          onClose={() => setPesapalGwOpen(false)}
+          onCreated={(created) => {
+            setOneTimeCallbackUrl(created.callback_url);
+            setNotice(`Pesapal ${created.environment} gateway registered.`);
+            void loadAll();
+          }}
+        />
+
+        <PesapalReadinessModal
+          gateway={readinessGateway}
+          initialReadiness={
+            readinessGateway ? readinessByGatewayId.get(readinessGateway.id) ?? null : null
+          }
+          canManage={canManage}
+          onClose={() => setReadinessGateway(null)}
+          onUpdated={() => void loadAll()}
+        />
+
+        <RotatePesapalCredentialsModal
+          gateway={rotateGateway}
+          onClose={() => setRotateGateway(null)}
+          onRotated={(updated) => {
+            setNotice(
+              `Pesapal credentials rotated (key version v${updated.key_version}).`
+            );
+            void loadAll();
+          }}
+        />
+
+        <ReconciliationReviewModal
+          reconciliation={reviewRecon}
+          canReconcile={canReconcile}
+          onClose={() => setReviewRecon(null)}
+          onUpdated={(updated) => {
+            setReconciliations((prev) =>
+              prev.map((item) => (item.id === updated.id ? updated : item))
+            );
+            setNotice(`Reconciliation updated to ${updated.status}.`);
+          }}
+        />
       </div>
     </PermissionGate>
   );

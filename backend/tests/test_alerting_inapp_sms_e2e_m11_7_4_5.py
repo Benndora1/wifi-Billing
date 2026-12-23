@@ -199,7 +199,7 @@ def test_m11_7_4_5_in_app_shared_noc_inbox_read_state_and_cross_scope_isolation(
         )
 
     # Platform IN_APP inbox & isolation from tenant notifications.
-    create_platform_alert_channel(
+    p_ch = create_platform_alert_channel(
         m11_7_4_5_session_factory,
         settings=settings,
         name=f"Platform Inbox {uuid4().hex[:6]}",
@@ -210,49 +210,62 @@ def test_m11_7_4_5_in_app_shared_noc_inbox_read_state_and_cross_scope_isolation(
         worker_name="m11745-worker", task_name="deliver_platform_notifications"
     )
     comp = f"redis-m11745-{uuid4().hex[:6]}"
-    detect_platform_incidents(
-        m11_7_4_5_session_factory,
-        settings=settings,
-        worker_ctx=wctx,
-        component_health=[
-            ComponentHealth(
-                name=comp,
-                status="UNAVAILABLE",
-                latency_ms=10.0,
-                last_successful_check=None,
-                error="down",
+    try:
+        detect_platform_incidents(
+            m11_7_4_5_session_factory,
+            settings=settings,
+            worker_ctx=wctx,
+            component_health=[
+                ComponentHealth(
+                    name=comp,
+                    status="UNAVAILABLE",
+                    latency_ms=10.0,
+                    last_successful_check=None,
+                    error="down",
+                )
+            ],
+        )
+        total_sent = 0
+        for _ in range(20):
+            p_res = deliver_platform_notifications(
+                m11_7_4_5_session_factory, settings=settings, worker_ctx=wctx, batch_size=100
             )
-        ],
-    )
-    p_res = deliver_platform_notifications(
-        m11_7_4_5_session_factory, settings=settings, worker_ctx=wctx
-    )
-    assert p_res["sent"] >= 1
+            total_sent += int(p_res["sent"])
+            if p_res["claimed"] == 0:
+                break
+        assert total_sent >= 1
 
-    plat_inbox = list_platform_in_app_notifications(
-        m11_7_4_5_session_factory, unread_only=True
-    )
-    assert len(plat_inbox) >= 1
-    assert all(n.scope == "PLATFORM" and n.tenant_id is None for n in plat_inbox)
-    plat_nid = plat_inbox[0].id
+        plat_inbox = list_platform_in_app_notifications(
+            m11_7_4_5_session_factory, unread_only=True
+        )
+        assert len(plat_inbox) >= 1
+        assert all(n.scope == "PLATFORM" and n.tenant_id is None for n in plat_inbox)
+        plat_nid = plat_inbox[0].id
 
-    # Platform mark_read works on platform notification and rejects tenant notification IDs.
-    p_read = mark_platform_in_app_notification_read(
-        m11_7_4_5_session_factory, notification_id=plat_nid, actor_user_id=plat_admin
-    )
-    assert p_read.read_at is not None and p_read.read_by_user_id == plat_admin
-    with pytest.raises(AuthError):
-        mark_platform_in_app_notification_read(
-            m11_7_4_5_session_factory, notification_id=notif_a_id, actor_user_id=plat_admin
+        # Platform mark_read works on platform notification and rejects tenant notification IDs.
+        p_read = mark_platform_in_app_notification_read(
+            m11_7_4_5_session_factory, notification_id=plat_nid, actor_user_id=plat_admin
         )
-    # Tenant cannot mark read a PLATFORM notification.
-    with pytest.raises(AuthError):
-        mark_tenant_in_app_notification_read(
-            m11_7_4_5_session_factory, tenant_ctx=ctx_a1, notification_id=plat_nid
-        )
-    plat_audit = list_platform_incident_notifications(m11_7_4_5_session_factory)
-    assert any(n.id == plat_nid for n in plat_audit)
-    assert all(n.scope == "PLATFORM" for n in plat_audit)
+        assert p_read.read_at is not None and p_read.read_by_user_id == plat_admin
+        with pytest.raises(AuthError):
+            mark_platform_in_app_notification_read(
+                m11_7_4_5_session_factory, notification_id=notif_a_id, actor_user_id=plat_admin
+            )
+        # Tenant cannot mark read a PLATFORM notification.
+        with pytest.raises(AuthError):
+            mark_tenant_in_app_notification_read(
+                m11_7_4_5_session_factory, tenant_ctx=ctx_a1, notification_id=plat_nid
+            )
+        plat_audit = list_platform_incident_notifications(m11_7_4_5_session_factory)
+        assert any(n.id == plat_nid for n in plat_audit)
+        assert all(n.scope == "PLATFORM" for n in plat_audit)
+    finally:
+        with m11_7_4_5_session_factory() as session, session.begin():
+            session.execute(text("SELECT set_config('app.platform_admin_mode', 'true', true)"))
+            session.execute(
+                text("UPDATE public.alert_channels SET is_enabled = false WHERE id = :cid"),
+                {"cid": p_ch.id},
+            )
 
 
 def test_m11_7_4_5_sms_stub_never_sent_and_pluggable_sms_adapter_contract(
